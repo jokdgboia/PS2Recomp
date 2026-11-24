@@ -394,21 +394,43 @@ struct Vu1Aot
         return vaddvq_u32(vandq_u32(m, weights));
     }
 #endif
-    // Flags of an FMAC result when every Dest lane is an ordinary float below
-    // FLT_MAX (sign only); false when a lane needs the exact path.
-    template <uint8_t Dest>
-    static VU1AOT_INLINE bool flags4(F4 r, uint32_t &mac, uint32_t &status)
+    // Flags of an FMAC result on four lanes, or false when a Dest lane needs
+    // the exact path (normalizeFmacResult). Ordinary floats below FLT_MAX give
+    // sign only. A lane that is exactly +-0 is decided here too when its exact
+    // value is certainly zero: ZeroRule 1 (add/sub of normal operands: a
+    // nonzero exact sum is at least 2^-149, so it cannot round to zero) or
+    // ZeroRule 2 (mul, madd, msub: when a product operand lane is zero, the
+    // product is exactly zero). Its flags are Z plus the zero's sign, which
+    // follows the same IEEE rules in float and in double.
+    template <uint8_t Dest, int ZeroRule>
+    static VU1AOT_INLINE bool flags4(F4 r, F4 x, F4 y, uint32_t &mac, uint32_t &status)
     {
 #if VU1AOT_NEON
         const uint32x4_t b = vreinterpretq_u32_f32(r.v);
+        const uint32x4_t magnitude = vandq_u32(b, vdupq_n_u32(0x7FFFFFFFu));
         const uint32x4_t exponent = vandq_u32(b, vdupq_n_u32(0x7F800000u));
+        const uint32x4_t zero = vceqzq_u32(magnitude);
         uint32x4_t special = vorrq_u32(vceqzq_u32(exponent), vceqq_u32(exponent, vdupq_n_u32(0x7F800000u)));
-        special = vorrq_u32(special, vceqq_u32(vandq_u32(b, vdupq_n_u32(0x7FFFFFFFu)), vdupq_n_u32(0x7F7FFFFFu)));
-        if ((laneBits(special) & Dest) != 0u)
+        special = vorrq_u32(special, vceqq_u32(magnitude, vdupq_n_u32(0x7F7FFFFFu)));
+        const uint32_t zeroLanes = laneBits(zero) & Dest;
+        if ((laneBits(vbicq_u32(special, zero)) & Dest) != 0u)
             return false;
+        if (zeroLanes != 0u)
+        {
+            if constexpr (ZeroRule == 0)
+                return false;
+            if constexpr (ZeroRule == 2)
+            {
+                const uint32x4_t operandZero =
+                    vorrq_u32(vceqzq_u32(vandq_u32(vreinterpretq_u32_f32(x.v), vdupq_n_u32(0x7FFFFFFFu))),
+                              vceqzq_u32(vandq_u32(vreinterpretq_u32_f32(y.v), vdupq_n_u32(0x7FFFFFFFu))));
+                if ((zeroLanes & ~laneBits(operandZero)) != 0u)
+                    return false;
+            }
+        }
         const uint32_t signs = laneBits(vcltzq_s32(vreinterpretq_s32_u32(b))) & Dest;
-        mac = signs << 4;
-        status = signs != 0u ? 0x2u : 0u;
+        mac = (signs << 4) | zeroLanes;
+        status = (signs != 0u ? 0x2u : 0u) | (zeroLanes != 0u ? 0x1u : 0u);
         return true;
 #else
         mac = 0u;
@@ -420,8 +442,18 @@ struct Vu1Aot
                 continue;
             const uint32_t bb = bits(r.v[c]);
             const uint32_t e = (bb >> 23) & 0xFFu;
-            if (e == 0u || e == 0xFFu || (bb & 0x7FFFFFFFu) == 0x7F7FFFFFu)
+            const bool isZero = (bb & 0x7FFFFFFFu) == 0u;
+            if (!isZero && (e == 0u || e == 0xFFu || (bb & 0x7FFFFFFFu) == 0x7F7FFFFFu))
                 return false;
+            if (isZero)
+            {
+                if (ZeroRule == 0)
+                    return false;
+                if (ZeroRule == 2 && (bits(x.v[c]) & 0x7FFFFFFFu) != 0u && (bits(y.v[c]) & 0x7FFFFFFFu) != 0u)
+                    return false;
+                mac |= lane;
+                status |= 0x1u;
+            }
             if (bb & 0x80000000u)
             {
                 mac |= lane << 4;
@@ -431,6 +463,7 @@ struct Vu1Aot
         return true;
 #endif
     }
+
     // prodSticky when every Dest lane's product is zero (an operand is zero)
     // or inside [FLT_MIN, FLT_MAX) by its exponents; false otherwise.
     template <uint8_t Dest>
