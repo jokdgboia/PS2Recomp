@@ -135,23 +135,16 @@ struct Vu1Aot
     // commitReadyPipelines, inline for what fast mode queues: flags, Q and P
     // in the same order; a due store (or exact-mode leftovers) hands over to
     // the interpreter's function, which recomputes the next commit cycle.
-    static VU1AOT_INLINE void commit(V &vu)
+    // Applies every flag entry whose FMAC latency has passed, in issue order
+    // (what commitReadyPipelines does for flags at each cycle).
+    static VU1AOT_INLINE void popReadyFlags(V &vu)
     {
-        if ((vu.m_vfQueued | vu.m_viQueued | vu.m_accQueued) != 0u)
-        {
-            vu.commitReadyPipelines();
-            return;
-        }
         const uint64_t now = vu.m_cycle;
-        uint64_t next = UINT64_MAX;
         while (vu.m_flagCount != 0u)
         {
             V::FlagPipelineEntry &entry = vu.m_flagPipeline[vu.m_flagHead];
             if (entry.readyCycle > now)
-            {
-                next = entry.readyCycle;
                 break;
-            }
             if (entry.writesMac)
                 vu.m_state.mac = entry.mac;
             if (entry.writesStatus)
@@ -167,6 +160,30 @@ struct Vu1Aot
             vu.m_flagHead = (vu.m_flagHead + 1u) & (V::kMaxFlagEntries - 1u);
             --vu.m_flagCount;
         }
+    }
+
+    // Lazy flags: inside a translated block, FMAC flag entries do not wake the
+    // per-cycle commit. They are applied (in order, before anything else that
+    // commits) when a commit runs anyway, when an instruction reads MAC,
+    // status or clip flags, when the queue fills, and at the end of the block,
+    // where blockEnd() leaves exactly the interpreter's state.
+    static VU1AOT_INLINE void blockEnd(V &vu)
+    {
+        popReadyFlags(vu);
+        if (vu.m_flagCount != 0u)
+            vu.m_nextCommitCycle = std::min(vu.m_nextCommitCycle, vu.m_flagPipeline[vu.m_flagHead].readyCycle);
+    }
+
+    static VU1AOT_INLINE void commit(V &vu)
+    {
+        if ((vu.m_vfQueued | vu.m_viQueued | vu.m_accQueued) != 0u)
+        {
+            vu.commitReadyPipelines();
+            return;
+        }
+        const uint64_t now = vu.m_cycle;
+        uint64_t next = UINT64_MAX;
+        popReadyFlags(vu);
         if (vu.m_fdiv.valid)
         {
             if (vu.m_fdiv.readyCycle > now)
@@ -475,6 +492,8 @@ struct Vu1Aot
     // (the same entry contents, without clearing it first).
     static VU1AOT_INLINE void pushFmacFlags(V &vu, uint32_t mac, uint32_t status, uint32_t sticky)
     {
+        if (vu.m_flagCount >= 8u)
+            popReadyFlags(vu);
         if (vu.m_flagCount >= V::kMaxFlagEntries)
         {
             vu.reportReservedInstruction(true, 0xFFFFFFFFu);
@@ -493,7 +512,7 @@ struct Vu1Aot
         entry.writesStatus = true;
         entry.writesSticky = false;
         entry.writesClip = false;
-        vu.noteCommitCycle(entry.readyCycle);
+        // No noteCommitCycle: lazy flags (see blockEnd).
     }
 
     // normalizeFmacExactResult: flags (and the stored value) of a lane whose
@@ -696,6 +715,14 @@ struct Vu1Aot
         uint32_t ignored = 0u;
         result = vu.normalizeResult(result, ignored);
         vu.queueQ(result, 13u, statusDi);
+    }
+
+    // Runs a rarely taken path out of line (its body is compiled into a cold
+    // function), keeping the hot translated code compact.
+    template <typename Fn>
+    static __attribute__((noinline, cold)) void cold(const Fn &fn)
+    {
+        fn();
     }
 
     // Anything rarely used goes through the interpreter's own code.
