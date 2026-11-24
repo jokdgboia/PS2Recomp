@@ -5,6 +5,8 @@
 
 #include <cstdint>
 #include <memory>
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,6 +42,10 @@ namespace ps2x::iop::detail
         [[nodiscard]] uint64_t instructions() const noexcept;
         [[nodiscard]] uint32_t loadedModuleCount() const noexcept;
         [[nodiscard]] uint32_t threadCount() const noexcept;
+        // One line per IOP thread (state, pc, ra, wait object) for diagnostics.
+        [[nodiscard]] std::string describeThreads() const;
+        // Interleaved 48 kHz stereo frames mixed by the emulated SPU2.
+        size_t takeAudioSamples(int16_t *out, size_t maxFrames);
         [[nodiscard]] uint32_t rpcServerCount() const noexcept;
 
     private:

@@ -23,6 +23,12 @@ namespace ps2x::iop::detail
         {
             return {};
         }
+        // Active even when no matching IOP module is loaded: a stand-in for a
+        // driver whose real IRX cannot run here (no emulated hardware for it).
+        [[nodiscard]] virtual bool alwaysActive() const
+        {
+            return false;
+        }
         virtual void reset() = 0;
 
         [[nodiscard]] virtual RpcAbi selectRpcAbi(const RpcAbiRequest &request) const

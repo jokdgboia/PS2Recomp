@@ -1,3 +1,4 @@
+#include "runtime/ps2_private_arena.h"
 #include "Common.h"
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
@@ -16,6 +17,8 @@ extern "C"
 }
 #endif
 
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <memory>
 
@@ -493,6 +496,7 @@ namespace ps2_stubs
             uint32_t imageBufferAddr = 0u;
             bool sawInput = false;
             bool sawSequenceEnd = false;
+            bool sawProgramEnd = false;   // MPEG program end code (00 00 01 B9): the movie is over
             bool streamEnded = false;
             bool decoderFailed = false;
             uint64_t cdStreamGeneration = 0u;
@@ -561,6 +565,7 @@ namespace ps2_stubs
         constexpr uint8_t kMpegPrivateStream1 = 0xBDu;
         constexpr size_t kStartCodeNotFound = std::numeric_limits<size_t>::max();
         constexpr uint32_t kMpegCallbackDataSize = 0x20u;
+        constexpr uint32_t kMpegCbNodata = 1u;   // sceMpegCbNodata
 
         uint64_t mpegPictureIntervalQ32(uint8_t frameRateCode, uint8_t frameRateExtensionN = 0u, uint8_t frameRateExtensionD = 0u)
         {
@@ -1217,6 +1222,9 @@ namespace ps2_stubs
                 if (streamId == kMpegProgramEnd)
                 {
                     playback.streamEnded = true;
+                    playback.sawProgramEnd = true;
+                    std::cerr << "[MPEG:programEnd] mpeg=0x" << std::hex << mpegAddr << std::dec
+                              << " decoded=" << playback.decodedFrames.size() << std::endl;
                     playback.cdStreamGeneration = g_mpeg_stub_state.cdStreamGeneration;
                     flushDecoderIfEnded(playback);
                     erasePssPrefix(playback, buffer.size());
@@ -1590,7 +1598,9 @@ namespace ps2_stubs
                 return;
             }
 
-            const uint32_t cbDataAddr = runtime->guestMalloc(kMpegCallbackDataSize, 16u);
+            uint32_t cbDataAddr = ps2PrivateMalloc(kMpegCallbackDataSize, 16u);
+            if (cbDataAddr == 0u)
+                cbDataAddr = runtime->guestMalloc(kMpegCallbackDataSize, 16u);
             if (cbDataAddr == 0u)
             {
                 return;
@@ -2307,7 +2317,68 @@ namespace ps2_stubs
                     });
                     ++g_mpeg_stub_state.getPictureWaitTraceCount;
                 }
+
+                // Sony's libmpeg calls the game's "no data" callback from
+                // inside sceMpegGetPicture whenever the decoder runs out of
+                // bitstream; the callback reads the next chunk and feeds it
+                // (sceMpegDemuxPssRing / sceMpegAddBs). Games that only feed
+                // data from there (Manhunt) wait forever unless we make that
+                // call, so make it on this thread, then try again.
+                MpegRegisteredCallback nodata{};
+                bool haveNodata = false;
+                auto callbacks = g_mpeg_stub_state.callbacksByMpeg.find(mpegAddr);
+                if (callbacks != g_mpeg_stub_state.callbacksByMpeg.end())
+                {
+                    for (const MpegRegisteredCallback &callback : callbacks->second)
+                    {
+                        if (!callback.stream && callback.type == kMpegCbNodata && callback.func != 0u)
+                        {
+                            nodata = callback;
+                            haveNodata = true;
+                            break;
+                        }
+                    }
+                }
                 lock.unlock();
+
+                const uint32_t cbDataAddr = (haveNodata && runtime->hasFunction(nodata.func))
+                                                ? ps2PrivateMalloc(kMpegCallbackDataSize, 16u)
+                                                : 0u;
+                if (uint8_t *cbData = cbDataAddr ? getMemPtr(rdram, cbDataAddr) : nullptr)
+                {
+                    std::memset(cbData, 0, kMpegCallbackDataSize);
+                    const uint32_t type = kMpegCbNodata;   // sceMpegCbData.type
+                    std::memcpy(cbData, &type, sizeof(type));
+
+                    EeScheduler &scheduler = runtime->eeScheduler();
+                    scheduler.bindMainContextForSyscall(*ctx, rdram);
+                    GuestInvocation invocation{};
+                    invocation.kind = GuestInvocationKind::HleCall;
+                    invocation.context = *ctx;
+                    invocation.context.pc = nodata.func;
+                    SET_GPR_U32(&invocation.context, 4, mpegAddr);
+                    SET_GPR_U32(&invocation.context, 5, cbDataAddr);
+                    SET_GPR_U32(&invocation.context, 6, nodata.data);
+                    SET_GPR_U32(&invocation.context, 29, 0u);
+                    SET_GPR_U32(&invocation.context, 31, 0u);
+                    invocation.onComplete = [rdram, runtime, mpegAddr, cbDataAddr](const R5900Context &done, R5900Context &parent)
+                    {
+                        runtime->guestFree(cbDataAddr);
+                        if (static_cast<int32_t>(getRegU32(&done, 2)) <= 0)
+                        {
+                            // The game asked to stop: end the movie instead of asking again.
+                            std::lock_guard<std::mutex> endLock(g_mpeg_stub_mutex);
+                            getPlaybackState(mpegAddr).streamEnded = true;
+                        }
+                        sceMpegGetPicture(rdram, &parent, runtime);
+                    };
+                    scheduler.invokeCurrent(std::move(invocation));
+                }
+                else if (cbDataAddr)
+                {
+                    runtime->guestFree(cbDataAddr);
+                }
+
                 runtime->eeScheduler().waitExternal(
                     EeWaitReason::Mpeg,
                     kMpegPictureWaitType,
@@ -2369,7 +2440,7 @@ namespace ps2_stubs
                 playback.nextPictureTickQ32 = presentationTargetQ32 + frameIntervalQ32;
                 playback.presentationEndTickQ32 = playback.nextPictureTickQ32;
                 haveFrame = true;
-                if (g_mpeg_stub_state.pictureTraceCount < 32u)
+                if (g_mpeg_stub_state.pictureTraceCount < 32u || frameCount % 300u == 0u)
                 {
                     PS2_IF_AGRESSIVE_LOGS({
                         std::cerr << "[MPEG:GetPicture:FRAME] mpeg=0x" << std::hex << mpegAddr
@@ -2461,8 +2532,11 @@ namespace ps2_stubs
         const bool producerEnded =
             g_mpeg_stub_state.currentCdStreamEofSeen &&
             playback.cdStreamGeneration == g_mpeg_stub_state.cdStreamGeneration;
-        const bool ended = producerEnded &&
-                           (playback.streamEnded || (playback.decoderFailed && playback.sawInput));
+        // Games that stream movies through their own IOP module (Manhunt) never
+        // signal producer EOF here; the program end code in the PSS is just as final.
+        const bool ended = (producerEnded &&
+                            (playback.streamEnded || (playback.decoderFailed && playback.sawInput))) ||
+                           playback.sawProgramEnd;
         const uint64_t presentationEnd = playback.presentationEndTickQ32;
         const uint64_t currentTickQ32 = runtime != nullptr
                                             ? (runtime->eeScheduler().currentVSyncTick() << 32u)
@@ -2486,6 +2560,17 @@ namespace ps2_stubs
             ++g_mpeg_stub_state.isEndTraceCount;
         }
 
+        // PS2X_SKIP_MOVIES=1: report every movie as finished, to test what comes after them.
+        static const bool s_skipMovies = []
+        {
+            const char *value = std::getenv("PS2X_SKIP_MOVIES");
+            return value && value[0] != '\0' && value[0] != '0';
+        }();
+        if (s_skipMovies)
+        {
+            setReturnS32(ctx, 1);
+            return;
+        }
         setReturnS32(ctx, (ended && playback.decodedFrames.empty() && presentationComplete) ? 1 : 0);
     }
 

@@ -7,6 +7,30 @@
 
 namespace
 {
+    // normalizeOperand on four lanes: denormals become signed zero, infinities
+    // and NaNs the largest finite value. Ordinary values (the usual case) are
+    // detected with one pass and copied unchanged.
+    inline void normalizeVector(const float *in, float *out)
+    {
+        uint32_t bits[4];
+        std::memcpy(bits, in, sizeof(bits));
+        uint32_t special = 0u;
+        for (int c = 0; c < 4; ++c)
+            special |= static_cast<uint32_t>((((bits[c] >> 23) & 0xFFu) - 1u) >= 254u);
+        if (special != 0u)
+        {
+            for (int c = 0; c < 4; ++c)
+            {
+                const uint32_t exponent = (bits[c] >> 23) & 0xFFu;
+                if (exponent == 0u)
+                    bits[c] &= 0x80000000u;
+                else if (exponent == 0xFFu)
+                    bits[c] = (bits[c] & 0x80000000u) | 0x7F7FFFFFu;
+            }
+        }
+        std::memcpy(out, bits, sizeof(bits));
+    }
+
     int32_t vuFloatToInt(float value, float scale)
     {
         const double scaled = static_cast<double>(value) * static_cast<double>(scale);
@@ -23,6 +47,9 @@ namespace
 // ============================================================================
 void VU1Interpreter::execUpper(uint32_t instr)
 {
+    // NOP (special group, selector 0x2F) is the most common upper instruction.
+    if ((instr & 0x3Fu) == 0x3Fu && ((instr >> 6) & 0x1Fu) == 0x0Bu)
+        return;
     m_currentUpperInstruction = instr;
     uint8_t dest = DEST(instr);
     uint8_t ft = FT(instr);
@@ -34,12 +61,9 @@ void VU1Interpreter::execUpper(uint32_t instr)
     float normalizedVs[4];
     float normalizedVt[4];
     float normalizedAcc[4];
-    for (uint32_t component = 0; component < 4u; ++component)
-    {
-        normalizedVs[component] = normalizeOperand(m_state.vf[fs][component]);
-        normalizedVt[component] = normalizeOperand(m_state.vf[ft][component]);
-        normalizedAcc[component] = normalizeOperand(m_state.acc[component]);
-    }
+    normalizeVector(m_state.vf[fs], normalizedVs);
+    normalizeVector(m_state.vf[ft], normalizedVt);
+    normalizeVector(m_state.acc, normalizedAcc);
     const float *vs = normalizedVs;
     const float *vt = normalizedVt;
     const float *acc = normalizedAcc;

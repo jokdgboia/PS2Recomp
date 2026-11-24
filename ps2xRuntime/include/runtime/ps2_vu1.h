@@ -3,9 +3,15 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 
 class GS;
 class PS2Memory;
+
+// Ahead-of-time translated VU1 code (runtime/ps2_vu1_aot.h): each generated
+// part is a specialization of this template, which VU1Interpreter befriends.
+template <int Part>
+struct Vu1AotPart;
 
 struct VU1State
 {
@@ -63,6 +69,13 @@ public:
     const VU1State &state() const { return m_state; }
 
 private:
+    template <int Part>
+    friend struct Vu1AotPart;
+    friend struct Vu1Aot;
+    // Translated-block lookup, capture and checking state (ps2_vu1_aot.cpp).
+    struct AotState;
+    std::shared_ptr<AotState> m_aot;
+
     enum Pipeline : uint8_t
     {
         PipelineNone = 0,
@@ -193,8 +206,8 @@ private:
 
     static constexpr uint32_t kFmacLatency = 4u;
     static constexpr uint32_t kAccForwardLatency = 1u;
-    static constexpr uint32_t kMaxFlagEntries = 8u;
-    static constexpr uint32_t kMaxPendingStores = 8u;
+    static constexpr uint32_t kMaxFlagEntries = 16u;   // ring; power of two
+    static constexpr uint32_t kMaxPendingStores = 8u;  // ring; power of two
     static constexpr uint32_t kMaxPendingVfWrites = 16u;
     static constexpr uint32_t kMaxPendingViWrites = 8u;
     static constexpr uint32_t kMaxPendingAccWrites = 8u;
@@ -213,11 +226,22 @@ private:
     ScalarPipelineEntry m_fdiv{};
     std::array<ScalarPipelineEntry, 2> m_efu{};
     std::array<PendingStore, kMaxPendingStores> m_storePipeline{};
+    // Flags and stores have fixed latencies, so both queues are FIFO rings.
+    uint32_t m_flagHead = 0u;
+    uint32_t m_flagCount = 0u;
+    uint32_t m_storeHead = 0u;
+    uint32_t m_storeCount = 0u;
+    // Entries queued in the VF/VI/ACC delayed-write arrays (exact mode).
+    uint32_t m_vfQueued = 0u;
+    uint32_t m_viQueued = 0u;
+    uint32_t m_accQueued = 0u;
     std::array<PendingVfWrite, kMaxPendingVfWrites> m_vfWritePipeline{};
     std::array<PendingViWrite, kMaxPendingViWrites> m_viWritePipeline{};
     std::array<PendingAccWrite, kMaxPendingAccWrites> m_accWritePipeline{};
     XgkickPipeline m_xgkick{};
     std::array<std::array<uint64_t, 4>, 32> m_vfReady{};
+    std::array<uint64_t, 32> m_vfReadyMax{}; // latest ready cycle of any lane
+    uint64_t m_accReadyMax = 0;
     std::array<uint64_t, 16> m_viReady{};
     std::array<uint64_t, 4> m_accReady{};
     std::array<std::array<uint64_t, 4>, 32> m_vfLatestWrite{};
@@ -225,6 +249,8 @@ private:
     std::array<uint64_t, 4> m_accLatestWrite{};
 
     uint64_t m_cycle = 0;
+    // Earliest readyCycle among queued pipeline entries (UINT64_MAX if none).
+    uint64_t m_nextCommitCycle = UINT64_MAX;
     uint64_t m_nextWriteSequence = 0;
     uint64_t m_efuResourceReady = 0;
     uint32_t m_workingClip = 0;
@@ -250,12 +276,14 @@ private:
     static void addVfWrite(InstructionUsage &usage, uint8_t reg, uint8_t lanes);
     static uint8_t vfReadLanes(const InstructionUsage &usage, uint8_t reg);
     DecodedInstructionPair decodeInstructionPair(const uint8_t *vuCode, uint32_t pc) const;
-    DecodedInstructionPair getDecodedInstructionPairForPc(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc);
+    const DecodedInstructionPair &getDecodedInstructionPairForPc(const uint8_t *vuCode, uint32_t codeSize, PS2Memory *memory, uint32_t pc);
+    DecodedInstructionPair m_decodedScratch{};
     void rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize, const PS2Memory *memory, uint64_t generation);
 
     void execUpper(uint32_t instr);
     void execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory, uint32_t upperInstr);
 
+    bool queueFmacFlagsFast(const float *result, uint8_t dest);
     void applyDest(float *dst, const float *result, uint8_t dest);
     void applyDestAcc(const float *result, uint8_t dest);
     void applyFmacDest(float *dst, float *result, uint8_t dest);
@@ -278,6 +306,21 @@ private:
 
     void resetScheduler();
     void commitReadyPipelines();
+    FlagPipelineEntry *pushFlagEntry()
+    {
+        if (m_flagCount >= kMaxFlagEntries)
+            return nullptr;
+        FlagPipelineEntry &entry = m_flagPipeline[(m_flagHead + m_flagCount) & (kMaxFlagEntries - 1u)];
+        ++m_flagCount;
+        entry = {};
+        entry.valid = true;
+        return &entry;
+    }
+    void noteCommitCycle(uint64_t readyCycle)
+    {
+        if (readyCycle < m_nextCommitCycle)
+            m_nextCommitCycle = readyCycle;
+    }
     void advanceOneCycle();
     void advanceTo(uint64_t targetCycle);
     void flushPipelines();

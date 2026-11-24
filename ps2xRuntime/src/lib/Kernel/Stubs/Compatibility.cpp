@@ -114,6 +114,16 @@ namespace ps2_stubs
                 std::memcpy(dst, &out, sizeof(out));
             }
         }
+        static uint32_t s_traceCount = 0u;
+        static uint32_t s_movieFmtTrace = 0u;
+        const bool movieFormat = strAddr >= 0x5476b0u && strAddr < 0x5476c0u && s_movieFmtTrace++ < 12u;
+        if (s_traceCount < 16u || movieFormat)
+        {
+            ++s_traceCount;
+            RUNTIME_LOG("[mbtowc_r] s=0x" << std::hex << strAddr << " ch=0x" << static_cast<uint32_t>(ch)
+                                          << " n=" << std::dec << n << " ra=0x" << std::hex << getRegU32(ctx, 31)
+                                          << std::dec << std::endl);
+        }
         setReturnS32(ctx, (ch == 0u) ? 0 : 1);
     }
 

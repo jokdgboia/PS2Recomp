@@ -1,0 +1,219 @@
+// Game-specific adjustments for Manhunt (NTSC-U, SLUS-208.27).
+//
+// GS memory layout. Manhunt asks RenderWare for 512x448, 32-bit, interlaced
+// (video mode 76). For interlaced modes RenderWare reserves the first
+// 512x448x32 buffer (GS pages 0-111) and places the two draw buffers at
+// pages 112 and 224, the 16-bit Z buffer at 336 and the texture cache at
+// 392-511 (960 KB). Every frame the game then locks its full-screen effects
+// render target (512x448x32, 896 KB) into that texture cache, followed by
+// the 256x256x32 ped shadow target. With the effects target locked only
+// 64 KB of cache remain, so the shadow lock fails (the shadow pass is drawn
+// untextured: a white sheet over the ground) and ordinary 256x256 textures
+// can never be uploaded (surfaces drawn without their textures).
+//
+// Pages 0-111 are not drawn to or displayed during play, so the effects
+// target is placed there instead: the lock/unlock helpers are intercepted for
+// that one raster and record it as resident at GS address 0, the way
+// RenderWare's own lock records a locked raster, without taking space from
+// the texture cache. Everything else goes through the game's code as before.
+// PS2X_MANHUNT_VRAM=0 turns this off.
+
+#include "game_overrides.h"
+#include "ps2_runtime.h"
+#include "runtime/ps2_private_arena.h"
+#include "runtime/ps2_idle_loops.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+double ps2xHostSeconds(); // ps2_pad.cpp
+
+namespace
+{
+    // RenderWare (as linked into Manhunt) addresses.
+    constexpr uint32_t kLockRasterHelper = 0x117ad0u;   // j RpSkyTexCacheRasterLock(a0, TRUE)
+    constexpr uint32_t kUnlockRasterHelper = 0x117ae0u; // j RpSkyTexCacheRasterLock(a0, FALSE)
+    constexpr uint32_t kRasterPluginOffsetAddr = 0x54dc70u - 0x4230u; // gp-0x4230
+    constexpr uint32_t kTexCacheCurrentRaster = 0x526c24u;
+
+    // RwRaster fields.
+    constexpr uint32_t kRasterPixels = 0x04u;
+    constexpr uint32_t kRasterWidth = 0x0Cu;
+    constexpr uint32_t kRasterHeight = 0x10u;
+    constexpr uint32_t kRasterDepth = 0x14u;
+    constexpr uint32_t kRasterType = 0x20u;
+    // PS2 raster extension fields.
+    constexpr uint32_t kExtTex0Lo = 0x08u;
+    constexpr uint32_t kExtTex0Hi = 0x0Cu;
+    constexpr uint32_t kExtClutOffset = 0x10u;
+    constexpr uint32_t kExtLocked = 0x17u;
+    constexpr uint32_t kExtSize = 0x30u;
+    constexpr uint32_t kExtCacheEntry = 0x58u;
+
+    // PS2X_MANHUNT_LOCKLOG=seconds: after that time log the first 60 lock and
+    // unlock calls (any raster), to see which render targets are in use.
+    bool lockLogActive()
+    {
+        static const double s_after = []()
+        {
+            const char *text = std::getenv("PS2X_MANHUNT_LOCKLOG");
+            return text ? std::strtod(text, nullptr) : -1.0;
+        }();
+        static uint32_t s_count = 0u;
+        if (s_after < 0.0 || s_count >= 60u || ps2xHostSeconds() < s_after)
+            return false;
+        ++s_count;
+        return true;
+    }
+
+    PS2Runtime::RecompiledFunction g_originalLock = nullptr;
+    PS2Runtime::RecompiledFunction g_originalUnlock = nullptr;
+    uint32_t g_entry = 0u; // guest address of our 12-byte cache entry {raster, start, size}
+
+    uint32_t read32(const uint8_t *rdram, uint32_t address)
+    {
+        uint32_t value = 0u;
+        std::memcpy(&value, rdram + (address & 0x1FFFFFCu), sizeof(value));
+        return value;
+    }
+
+    void write32(uint8_t *rdram, uint32_t address, uint32_t value)
+    {
+        std::memcpy(rdram + (address & 0x1FFFFFCu), &value, sizeof(value));
+    }
+
+    uint32_t argument(const R5900Context *ctx, int reg)
+    {
+        return static_cast<uint32_t>(_mm_cvtsi128_si32(ctx->r[reg]));
+    }
+
+    void setResult(R5900Context *ctx, uint32_t value)
+    {
+        ctx->r[2] = _mm_set_epi64x(0, static_cast<int64_t>(static_cast<int32_t>(value)));
+    }
+
+    bool isEffectsTarget(const uint8_t *rdram, uint32_t raster)
+    {
+        if (raster == 0u)
+            return false;
+        return read32(rdram, raster + kRasterWidth) == 512u &&
+               read32(rdram, raster + kRasterHeight) == 448u &&
+               read32(rdram, raster + kRasterDepth) == 32u &&
+               (rdram[(raster + kRasterType) & 0x1FFFFFFu] & 0x7u) == 5u && // camera texture
+               read32(rdram, raster + kRasterPixels) == 0u;                  // lives in GS memory only
+    }
+
+    void lockRaster(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t raster = argument(ctx, 4);
+        if (lockLogActive())
+            std::fprintf(stderr, "[manhunt:lock] raster=0x%x %ux%ux%u ra=0x%x%s\n", raster, read32(rdram, raster + kRasterWidth),
+                         read32(rdram, raster + kRasterHeight), read32(rdram, raster + kRasterDepth), argument(ctx, 31),
+                         isEffectsTarget(rdram, raster) ? " (effects target)" : "");
+        if (g_entry == 0u || !isEffectsTarget(rdram, raster))
+        {
+            g_originalLock(rdram, ctx, runtime);
+            return;
+        }
+        const uint32_t ext = raster + read32(rdram, kRasterPluginOffsetAddr);
+        static bool s_announced = false;
+        if (!s_announced)
+        {
+            s_announced = true;
+            std::fprintf(stderr, "[manhunt] effects render target 0x%x (512x448x32) kept at GS page 0, outside the texture cache\n", raster);
+        }
+        // What RpSkyTexCacheRasterLock records for a locked raster, with the
+        // start address 0 instead of the top of the texture cache.
+        write32(rdram, g_entry + 0u, raster);
+        write32(rdram, g_entry + 4u, 0u);
+        write32(rdram, g_entry + 8u, read32(rdram, ext + kExtSize));
+        write32(rdram, ext + kExtCacheEntry, g_entry);
+        rdram[(ext + kExtLocked) & 0x1FFFFFFu] = 1u;
+        const uint32_t tbp = 0u;
+        write32(rdram, ext + kExtTex0Lo, (read32(rdram, ext + kExtTex0Lo) & 0xFFFFC000u) | (tbp & 0x3FFFu));
+        const uint32_t cbp = (tbp + read32(rdram, ext + kExtClutOffset)) & 0x3FFFu;
+        write32(rdram, ext + kExtTex0Hi, (read32(rdram, ext + kExtTex0Hi) & 0xFFF8001Fu) | (cbp << 5));
+        setResult(ctx, 1u);
+    }
+
+    void unlockRaster(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t raster = argument(ctx, 4);
+        if (lockLogActive())
+            std::fprintf(stderr, "[manhunt:unlock] raster=0x%x %ux%ux%u ra=0x%x\n", raster, read32(rdram, raster + kRasterWidth),
+                         read32(rdram, raster + kRasterHeight), read32(rdram, raster + kRasterDepth), argument(ctx, 31));
+        if (g_entry != 0u && raster != 0u)
+        {
+            const uint32_t ext = raster + read32(rdram, kRasterPluginOffsetAddr);
+            if (read32(rdram, ext + kExtCacheEntry) == g_entry)
+            {
+                rdram[(ext + kExtLocked) & 0x1FFFFFFu] = 0u;
+                write32(rdram, g_entry + 0u, 0u);
+                write32(rdram, ext + kExtCacheEntry, 0u);
+                if (read32(rdram, kTexCacheCurrentRaster) == raster)
+                    write32(rdram, kTexCacheCurrentRaster, 0u);
+                setResult(ctx, 1u);
+                return;
+            }
+        }
+        g_originalUnlock(rdram, ctx, runtime);
+    }
+
+    // RenderWare's DMA flush (0x4328d0) waits at 0x4329a8 for the frame's
+    // packet queue to drain (read pointer -0x4250(gp) reaching the write pointer
+    // -0x424C(gp)) and for the busy byte -0x4258(gp) to clear, both set by its
+    // interrupt handlers, calling the optional wait callback -0x5314(gp) each
+    // pass. With no callback the loop only polls, so the scheduler may run the
+    // EE clock ahead to the next event instead of spinning (ps2_idle_loops.h).
+    constexpr uint32_t kRwFlushWaitLoop = 0x4329a8u;
+
+    uint32_t rdramWord(const uint8_t *rdram, uint32_t address)
+    {
+        uint32_t value;
+        std::memcpy(&value, rdram + (address & 0x1FFFFFCu), sizeof(value));
+        return value;
+    }
+
+    bool rwFlushStillWaiting(const R5900Context &context, const uint8_t *rdram)
+    {
+        const uint32_t gp = getRegU32(&context, 28);
+        if (rdramWord(rdram, gp - 0x5314u) != 0u)
+            return false;
+        const bool queued = rdramWord(rdram, gp - 0x4250u) != rdramWord(rdram, gp - 0x424Cu);
+        const bool busy = rdram[(gp - 0x4258u) & 0x1FFFFFFu] != 0u;
+        return queued || busy;
+    }
+
+    void applyManhunt(PS2Runtime &runtime)
+    {
+        {
+            const char *idle = std::getenv("PS2X_MANHUNT_IDLE");
+            if (!(idle && idle[0] == '0'))
+            {
+                ps2xRegisterIdleLoop(kRwFlushWaitLoop, &rwFlushStillWaiting);
+                std::fprintf(stderr, "[manhunt] RenderWare flush wait at 0x%x skips to the next event\n", kRwFlushWaitLoop);
+            }
+        }
+        const char *vram = std::getenv("PS2X_MANHUNT_VRAM");
+        if (vram && vram[0] == '0')
+            return;
+        g_originalLock = runtime.lookupFunction(kLockRasterHelper);
+        g_originalUnlock = runtime.lookupFunction(kUnlockRasterHelper);
+        if (!g_originalLock || !g_originalUnlock)
+        {
+            std::fprintf(stderr, "[manhunt] texture cache lock helpers not found; GS memory fix not applied\n");
+            return;
+        }
+        g_entry = ps2PrivateMalloc(16u, 16u);
+        if (g_entry == 0u)
+            return;
+        std::memset(runtime.memory().getRDRAM() + g_entry, 0, 16u);
+        runtime.registerFunction(kLockRasterHelper, &lockRaster);
+        runtime.registerFunction(kUnlockRasterHelper, &unlockRaster);
+        std::fprintf(stderr, "[manhunt] GS memory fix applied (effects target outside the texture cache)\n");
+    }
+}
+
+PS2_REGISTER_GAME_OVERRIDE("Manhunt (NTSC-U)", "SLUS_208.27", 0u, 0u, &applyManhunt)

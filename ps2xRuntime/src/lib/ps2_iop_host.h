@@ -83,6 +83,14 @@ public:
                              uint32_t a3,
                              uint32_t *resultAddress) override;
     bool sendSifCommand(uint32_t commandId, const void *packet, size_t packetSize) override;
+    void rpcPending(uint64_t callToken) override;
+    void rpcCompleted(uint64_t callToken) override;
+    bool findEeRpcServer(uint32_t sid, EeRpcServerInfo &info) override;
+    bool callEeRpc(uint32_t sid,
+                   uint32_t function,
+                   std::vector<uint8_t> sendData,
+                   uint32_t receiveSize,
+                   std::function<void(const std::vector<uint8_t> &)> done) override;
 
     void log(ps2x::iop::LogLevel level, std::string_view message) override;
 

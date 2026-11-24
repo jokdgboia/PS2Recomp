@@ -1,4 +1,6 @@
 #include "iop_emulator.h"
+
+#include <functional>
 #include "imports/iop_cdvd.h"
 #include "core/iop_cpu.h"
 #include "imports/iop_heaplib.h"
@@ -8,6 +10,7 @@
 #include "core/iop_kernel.h"
 #include "imports/iop_loadcore.h"
 #include "core/iop_memory.h"
+#include "core/iop_spu2.h"
 #include "services/iop_module_loader.h"
 #include "services/iop_rpc.h"
 #include "imports/iop_stdio.h"
@@ -110,12 +113,14 @@ namespace ps2x::iop::detail
               imports(memory),
               loadcore(memory, imports)
         {
+            memory.attachSpu2(&spu2);
             reset();
         }
 
         void reset()
         {
             memory.reset();
+            spu2.reset();
             kernel.reset();
             modules.clear();
             imports.reset();
@@ -286,6 +291,7 @@ namespace ps2x::iop::detail
             }
             if (iequals(call.library, "sifcmd"))
             {
+                rpc.setCurrentCycle(totalCycles);
                 return rpc.dispatchSifCmdImport(call.ordinal, cpu)
                            ? ImportDisposition::Handled
                            : ImportDisposition::Missing;
@@ -365,6 +371,14 @@ namespace ps2x::iop::detail
             if (cpu.pc == kThreadReturnSentinel || cpu.pc == kCallReturnSentinel)
             {
                 cpu.stopped = true;
+                return false;
+            }
+            if (cpu.pc == kRpcReturnSentinel)
+            {
+                // A server thread finished an RPC handler: reply and go back
+                // to waiting in sceSifRpcLoop.
+                if (!rpc.finishThreadHandler(cpu))
+                    cpu.stopped = true;
                 return false;
             }
             if (physicalAddress(cpu.pc) >= kRamSize)
@@ -480,6 +494,22 @@ namespace ps2x::iop::detail
             return callFunction(address, a0, a1, a2, a3, gp, instructionBudget);
         }
 
+        bool runSchedulerUntil(const std::function<bool()> &done, uint64_t maxCycles) override
+        {
+            // Small chunks so done() is checked often; idle stretches are
+            // still skipped inside runCycles.
+            constexpr uint64_t kChunk = 4096u;
+            const uint64_t limit = totalCycles + maxCycles;
+            while (!done() && totalCycles < limit)
+                runCycles(std::min<uint64_t>(kChunk, limit - totalCycles));
+            return done();
+        }
+
+        bool schedulerActive() const noexcept override
+        {
+            return inScheduler || activeCpu != nullptr;
+        }
+
         // Not that good to use exception handling for control flow but will do for now
         void servicePendingDmaInterrupts()
         {
@@ -510,6 +540,27 @@ namespace ps2x::iop::detail
                 throw;
             }
             servicingDmaInterrupts = false;
+        }
+
+        // The sound processor runs on the IOP clock; its interrupt (line 9)
+        // goes to the handler libsd registered, like the DMA interrupts.
+        void serviceSpu2()
+        {
+            if (servicingSpu2)
+                return;
+            if (!spu2.advanceTo(totalCycles))
+                return;
+            servicingSpu2 = true;
+            try
+            {
+                (void)intrman.dispatchInterrupt(IopSpu2::kInterruptLine, *this);
+            }
+            catch (...)
+            {
+                servicingSpu2 = false;
+                throw;
+            }
+            servicingSpu2 = false;
         }
 
         void servicePendingGuestCallbacks()
@@ -555,11 +606,20 @@ namespace ps2x::iop::detail
 
         void runCycles(uint64_t cycles) noexcept
         {
+            struct SchedulerGuard
+            {
+                bool &flag;
+                bool previous;
+                ~SchedulerGuard() { flag = previous; }
+            };
+            const SchedulerGuard schedulerGuard{inScheduler, inScheduler};
+            inScheduler = true;
             try
             {
                 const uint64_t target = totalCycles + cycles;
                 while (totalCycles < target)
                 {
+                    serviceSpu2();
                     servicePendingDmaInterrupts();
                     servicePendingGuestCallbacks();
                     timrman.serviceDue(totalCycles, *this);
@@ -654,8 +714,11 @@ namespace ps2x::iop::detail
 
         ModuleLoadResult loadModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize)
         {
+            // The address is normally in IOP memory (where the game DMA'd the
+            // module); fall back to EE memory for callers that pass one.
             std::vector<uint8_t> image;
-            if (!IopModuleLoader::readElfFromGuest(host, guestAddress, image))
+            if (!IopModuleLoader::readElfFromIop(memory, guestAddress, image) &&
+                !IopModuleLoader::readElfFromGuest(host, guestAddress, image))
                 return {true, -1, -1};
             std::ostringstream tag;
             tag << "buffer@0x" << std::hex << guestAddress;
@@ -680,6 +743,7 @@ namespace ps2x::iop::detail
 
         IopHost &host;
         IopMemory memory;
+        IopSpu2 spu2;
         IopSysmem sysmem;
         IopKernel kernel;
         IopCdvd cdvd;
@@ -706,6 +770,8 @@ namespace ps2x::iop::detail
         std::string lastError;
         bool servicingDmaInterrupts = false;
         bool servicingGuestCallbacks = false;
+        bool inScheduler = false;
+        bool servicingSpu2 = false;
         uint32_t callDepth = 0u;
         GuestCallback secrMcCommandHandler;
         GuestCallback secrMcDevIdHandler;
@@ -815,6 +881,16 @@ namespace ps2x::iop::detail
     uint32_t IopEmulator::loadedModuleCount() const noexcept
     {
         return static_cast<uint32_t>(m_impl->modules.size());
+    }
+
+    size_t IopEmulator::takeAudioSamples(int16_t *out, size_t maxFrames)
+    {
+        return m_impl->spu2.takeSamples(out, maxFrames);
+    }
+
+    std::string IopEmulator::describeThreads() const
+    {
+        return m_impl->kernel.describeThreads();
     }
 
     uint32_t IopEmulator::threadCount() const noexcept

@@ -14,6 +14,62 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#endif
+
+// Seconds since the runner started (ps2_pad.cpp); for time-gated diagnostics.
+double ps2xHostSeconds();
+// Sequence number shared by the GS order diagnostics (draws and uploads).
+static uint64_t g_gsEventSeq = 0;
+extern uint8_t g_gifCurrentPath;
+
+namespace
+{
+    // Runs fn(bandY0, bandY1) over [y0, y1] in parallel row bands when a
+    // primitive is large enough to be worth it. Bands are 16 rows high and
+    // aligned to absolute rows, so no two bands touch the same VRAM word in
+    // any pixel format (blocks are 8 or 16 rows tall). Each primitive still
+    // finishes completely before the next one starts, so the result is the
+    // same as drawing it serially. 4-bit targets (byte shared by two pixels)
+    // always draw serially.
+    template <typename Fn>
+    void forEachRowBand(int y0, int y1, int64_t pixelCount, uint32_t framePsm, Fn &&fn)
+    {
+        constexpr int64_t kParallelMinPixels = 8192;
+        constexpr int kBandRows = 16;
+        const bool fourBitTarget = framePsm == 0x14u || framePsm == 0x24u || framePsm == 0x2Cu;
+        if (y1 < y0)
+            return;
+        if (pixelCount < kParallelMinPixels || (y1 - y0 + 1) < 2 * kBandRows || fourBitTarget || y0 < 0)
+        {
+            fn(y0, y1);
+            return;
+        }
+#if defined(__APPLE__)
+        struct Job
+        {
+            Fn *fn;
+            int y0;
+            int y1;
+            int firstBand;
+        } job{&fn, y0, y1, y0 / kBandRows};
+        const size_t bands = static_cast<size_t>(y1 / kBandRows - y0 / kBandRows + 1);
+        dispatch_apply_f(bands, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job,
+                         [](void *context, size_t index)
+                         {
+                             const Job &j = *static_cast<const Job *>(context);
+                             const int band = j.firstBand + static_cast<int>(index);
+                             const int by0 = std::max(j.y0, band * kBandRows);
+                             const int by1 = std::min(j.y1, band * kBandRows + kBandRows - 1);
+                             if (by0 <= by1)
+                                 (*j.fn)(by0, by1);
+                         });
+#else
+        fn(y0, y1);
+#endif
+    }
+}
 
 using namespace GSInternal;
 
@@ -818,6 +874,28 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
         }
     });
 
+    // PS2X_GSLOAD: every 2 s of host time, print where the renderer's time went,
+    // grouped by primitive kind, target frame buffer and texturing. Diagnostic.
+    static const bool s_gsLoad = std::getenv("PS2X_GSLOAD") != nullptr;
+    struct LoadKey
+    {
+        uint64_t value;
+        bool operator==(const LoadKey &other) const { return value == other.value; }
+    };
+    struct LoadKeyHash
+    {
+        size_t operator()(const LoadKey &key) const { return std::hash<uint64_t>()(key.value); }
+    };
+    struct LoadEntry
+    {
+        uint64_t count = 0;
+        uint64_t area = 0;
+        uint64_t nanoseconds = 0;
+    };
+    static std::unordered_map<LoadKey, LoadEntry, LoadKeyHash> s_load;
+    static auto s_loadStart = std::chrono::steady_clock::now();
+    const auto drawStart = s_gsLoad ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
     switch (state.prim.type)
     {
     case GS_PRIM_SPRITE:
@@ -843,6 +921,222 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
     }
     default:
         break;
+    }
+
+    // PS2X_TBPTRACE=tbp,seconds: after that time, log the first 200 draws
+    // that sample from that texture base and (with PS2X_UPLOADPROBE covering
+    // it) the uploads, with a shared sequence number, to check their order.
+    {
+        static const std::pair<uint32_t, double> s_trace = []()
+        {
+            uint32_t tbp = UINT32_MAX;
+            double after = 0.0;
+            if (const char *text = std::getenv("PS2X_TBPTRACE"))
+                std::sscanf(text, "%u,%lf", &tbp, &after);
+            return std::make_pair(tbp, after);
+        }();
+        static uint32_t s_logged = 0u;
+        if (s_trace.first != UINT32_MAX && state.prim.tme && ctx.tex0.tbp0 == s_trace.first && s_logged < 200u &&
+            ps2xHostSeconds() >= s_trace.second)
+        {
+            ++s_logged;
+            std::fprintf(stderr, "[tbptrace] seq=%llu draw type=%u tbp=%u tbw=%u psm=0x%x tw=%u th=%u cbp=%u fbp=%u\n",
+                         static_cast<unsigned long long>(g_gsEventSeq++), static_cast<uint32_t>(state.prim.type),
+                         ctx.tex0.tbp0, ctx.tex0.tbw, ctx.tex0.psm, ctx.tex0.tw, ctx.tex0.th, ctx.tex0.cbp, ctx.frame.fbp);
+        }
+    }
+
+    // PS2X_TEXDUMP=psm,seconds (psm in hex, e.g. 14 for 4-bit): after that
+    // many seconds, save the next 8 distinct textures of that format that are
+    // drawn with, decoded through the current CLUT exactly as the sampler
+    // sees them, as texdump_<tbp>_<psm>.bmp in the working directory.
+    {
+        struct TexDump
+        {
+            bool on = false;
+            uint32_t psm = 0;
+            double after = 0.0;
+        };
+        static const TexDump s_dump = []()
+        {
+            TexDump d;
+            if (const char *text = std::getenv("PS2X_TEXDUMP"))
+                d.on = std::sscanf(text, "%x,%lf", &d.psm, &d.after) == 2;
+            return d;
+        }();
+        static std::vector<uint32_t> s_dumped;
+        if (s_dump.on && state.prim.tme && ctx.tex0.psm == s_dump.psm && s_dumped.size() < 8u &&
+            ps2xHostSeconds() >= s_dump.after &&
+            std::find(s_dumped.begin(), s_dumped.end(), ctx.tex0.tbp0) == s_dumped.end())
+        {
+            s_dumped.push_back(ctx.tex0.tbp0);
+            const int w = state.textureWidth;
+            const int h = state.textureHeight;
+            std::vector<uint8_t> bgr(static_cast<size_t>(w) * h * 3u);
+            for (int y = 0; y < h; ++y)
+            {
+                for (int x = 0; x < w; ++x)
+                {
+                    const uint32_t raw = ReadTextureVramUnlocked(ctx.tex0.psm, ctx.tex0.tbp0, ctx.tex0.tbw, x, y);
+                    uint32_t rgba = raw;
+                    if (isFourBitIndexedPsm(ctx.tex0.psm) || isEightBitIndexedPsm(ctx.tex0.psm))
+                        rgba = LookupCLUT(state, static_cast<u8>(raw), ctx.tex0.cpsm, ctx.tex0.csm, ctx.tex0.csa, ctx.tex0.psm);
+                    uint8_t *px = &bgr[(static_cast<size_t>(h - 1 - y) * w + x) * 3u]; // BMP rows go bottom-up
+                    px[0] = static_cast<uint8_t>(rgba >> 16);
+                    px[1] = static_cast<uint8_t>(rgba >> 8);
+                    px[2] = static_cast<uint8_t>(rgba);
+                }
+            }
+            char name[64];
+            std::snprintf(name, sizeof(name), "texdump_%u_%02x.bmp", ctx.tex0.tbp0, ctx.tex0.psm);
+            if (std::FILE *f = std::fopen(name, "wb"))
+            {
+                const uint32_t rowBytes = static_cast<uint32_t>(w) * 3u; // w is a power of two >= 4: rows are 4-byte aligned
+                const uint32_t dataBytes = rowBytes * static_cast<uint32_t>(h);
+                uint8_t header[54] = {'B', 'M'};
+                auto put32 = [&](int at, uint32_t v) { std::memcpy(header + at, &v, 4); };
+                put32(2, 54u + dataBytes);
+                put32(10, 54u);
+                put32(14, 40u);
+                put32(18, static_cast<uint32_t>(w));
+                put32(22, static_cast<uint32_t>(h));
+                header[26] = 1;
+                header[28] = 24;
+                put32(34, dataBytes);
+                std::fwrite(header, 1, sizeof(header), f);
+                std::fwrite(bgr.data(), 1, bgr.size(), f);
+                std::fclose(f);
+                std::fprintf(stderr, "[texdump] %s %dx%d tbw=%u cbp=%u cpsm=0x%x csa=%u\n", name, w, h, ctx.tex0.tbw, ctx.tex0.cbp, ctx.tex0.cpsm, ctx.tex0.csa);
+            }
+        }
+    }
+
+    // PS2X_PROBE=x,y,seconds: after that many seconds, log the next 60
+    // primitives whose bounding box covers framebuffer pixel (x, y), with the
+    // state that decides their colour. Finds what draws a wrong-looking spot.
+    {
+        struct Probe
+        {
+            bool on = false;
+            int x = 0, y = 0;
+            double after = 0.0;
+        };
+        static const Probe s_probe = []()
+        {
+            Probe p;
+            if (const char *text = std::getenv("PS2X_PROBE"))
+                p.on = std::sscanf(text, "%d,%d,%lf", &p.x, &p.y, &p.after) == 3;
+            return p;
+        }();
+        static uint32_t s_probed = 0u;
+        if (s_probe.on && s_probed < 60u && batch.vertexCount > 0u && ps2xHostSeconds() >= s_probe.after)
+        {
+            const int pofx = ctx.xyoffset.ofx >> 4;
+            const int pofy = ctx.xyoffset.ofy >> 4;
+            const uint32_t count = std::min<uint32_t>(batch.vertexCount, 3u);
+            float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                minX = std::min(minX, batch.vertices[i].x - pofx);
+                maxX = std::max(maxX, batch.vertices[i].x - pofx);
+                minY = std::min(minY, batch.vertices[i].y - pofy);
+                maxY = std::max(maxY, batch.vertices[i].y - pofy);
+            }
+            if (s_probe.x >= minX && s_probe.x <= maxX && s_probe.y >= minY && s_probe.y <= maxY)
+            {
+                ++s_probed;
+                std::fprintf(stderr,
+                             "[probe] t=%.2f type=%u iip=%u tme=%u fge=%u abe=%u fst=%u fbp=%u fpsm=0x%x fbmsk=0x%x zbp=%u zmsk=%u "
+                             "tex=(tbp=%u tbw=%u psm=0x%x tw=%u th=%u tcc=%u tfx=%u cbp=%u cpsm=0x%x csa=%u) "
+                             "tex1=0x%llx clamp=0x%llx alpha=0x%llx test=0x%llx fba=0x%llx texa=(%u,%u,%u) fog=(%u,%u,%u)\n",
+                             ps2xHostSeconds(), static_cast<uint32_t>(state.prim.type), state.prim.iip, state.prim.tme, state.prim.fge,
+                             state.prim.abe, state.prim.fst, ctx.frame.fbp, ctx.frame.psm, ctx.frame.fbmsk, ctx.zbuf.zbp, static_cast<uint32_t>(ctx.zbuf.zmask),
+                             ctx.tex0.tbp0, ctx.tex0.tbw, ctx.tex0.psm, ctx.tex0.tw, ctx.tex0.th, ctx.tex0.tcc, ctx.tex0.tfx,
+                             ctx.tex0.cbp, ctx.tex0.cpsm, ctx.tex0.csa,
+                             static_cast<unsigned long long>(ctx.tex1), static_cast<unsigned long long>(ctx.clamp),
+                             static_cast<unsigned long long>(ctx.alpha), static_cast<unsigned long long>(ctx.test),
+                             static_cast<unsigned long long>(ctx.fba), state.texa.ta0, state.texa.aem, state.texa.ta1,
+                             state.fogR, state.fogG, state.fogB);
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    const GSVertex &vx = batch.vertices[i];
+                    std::fprintf(stderr, "[probe]   v%u xy=(%.1f,%.1f) z=%.0f stq=(%g,%g,%g) uv=(%u,%u) rgba=(%u,%u,%u,%u) fog=%u\n",
+                                 i, vx.x - pofx, vx.y - pofy, static_cast<double>(vx.z), vx.s, vx.t, vx.q, vx.u >> 4, vx.v >> 4,
+                                 vx.r, vx.g, vx.b, vx.a, vx.fog);
+                }
+            }
+        }
+    }
+
+    if (s_gsLoad)
+    {
+        const auto drawEnd = std::chrono::steady_clock::now();
+        const int ofx = ctx.xyoffset.ofx >> 4;
+        const int ofy = ctx.xyoffset.ofy >> 4;
+        const uint32_t vertexCount = std::min<uint32_t>(batch.vertexCount, 3u);
+        float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+        for (uint32_t i = 0; i < vertexCount; ++i)
+        {
+            minX = std::min(minX, batch.vertices[i].x - ofx);
+            maxX = std::max(maxX, batch.vertices[i].x - ofx);
+            minY = std::min(minY, batch.vertices[i].y - ofy);
+            maxY = std::max(maxY, batch.vertices[i].y - ofy);
+        }
+        const float x0 = std::max(minX, static_cast<float>(ctx.scissor.x0));
+        const float x1 = std::min(maxX, static_cast<float>(ctx.scissor.x1));
+        const float y0 = std::max(minY, static_cast<float>(ctx.scissor.y0));
+        const float y1 = std::min(maxY, static_cast<float>(ctx.scissor.y1));
+        const uint64_t area = (x1 >= x0 && y1 >= y0) ? static_cast<uint64_t>((x1 - x0 + 1.0f) * (y1 - y0 + 1.0f)) : 0u;
+        const uint64_t key = (static_cast<uint64_t>(state.prim.type) << 40) |
+                             (static_cast<uint64_t>(ctx.frame.fbp & 0x1FFu) << 24) |
+                             (static_cast<uint64_t>(state.prim.tme) << 20) |
+                             (static_cast<uint64_t>(state.prim.abe) << 16) |
+                             (static_cast<uint64_t>(state.linearFilter ? 1u : 0u) << 12) |
+                             (static_cast<uint64_t>(ctx.tex0.psm) << 4);
+        static uint32_t s_bigDumped = 0u;
+        if (area > 100000u && s_bigDumped < 24u && state.prim.type == GS_PRIM_TRISTRIP)
+        {
+            ++s_bigDumped;
+            std::fprintf(stderr, "[gs:big] fbp=%u fbw=%u fpsm=0x%x scissor=(%d,%d)-(%d,%d) ofs=(%d,%d) tex=(tbp=%u tbw=%u psm=0x%x tw=%u th=%u) fst=%u\n",
+                         ctx.frame.fbp, ctx.frame.fbw, ctx.frame.psm, ctx.scissor.x0, ctx.scissor.y0, ctx.scissor.x1, ctx.scissor.y1,
+                         ofx, ofy, ctx.tex0.tbp0, ctx.tex0.tbw, ctx.tex0.psm, ctx.tex0.tw, ctx.tex0.th, state.prim.fst);
+            for (uint32_t i = 0; i < vertexCount; ++i)
+            {
+                const GSVertex &vx = batch.vertices[i];
+                std::fprintf(stderr, "[gs:big]   v%u xy=(%.1f,%.1f) z=%.0f stq=(%g,%g,%g) uv=(%u,%u) rgba=(%u,%u,%u,%u)\n",
+                             i, vx.x, vx.y, static_cast<double>(vx.z), vx.s, vx.t, vx.q, vx.u >> 4, vx.v >> 4, vx.r, vx.g, vx.b, vx.a);
+            }
+        }
+        LoadEntry &entry = s_load[LoadKey{key}];
+        ++entry.count;
+        entry.area += area;
+        entry.nanoseconds += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(drawEnd - drawStart).count());
+        if (drawEnd - s_loadStart >= std::chrono::seconds(2))
+        {
+            s_loadStart = drawEnd;
+            std::vector<std::pair<uint64_t, LoadEntry>> ranked;
+            uint64_t totalNs = 0;
+            for (const auto &[k, e] : s_load)
+            {
+                ranked.emplace_back(k.value, e);
+                totalNs += e.nanoseconds;
+            }
+            std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b)
+                      { return a.second.nanoseconds > b.second.nanoseconds; });
+            std::fprintf(stderr, "[gs:load] %.0f ms drawing in 2 s:\n", totalNs / 1e6);
+            for (size_t i = 0; i < ranked.size() && i < 10u; ++i)
+            {
+                const uint64_t k = ranked[i].first;
+                const LoadEntry &e = ranked[i].second;
+                std::fprintf(stderr, "[gs:load]  type=%u fbp=%u tme=%u abe=%u linear=%u tpsm=0x%02x prims=%llu area=%llu ms=%.1f ns/px=%.1f\n",
+                             static_cast<unsigned>((k >> 40) & 0xFF), static_cast<unsigned>((k >> 24) & 0x1FF),
+                             static_cast<unsigned>((k >> 20) & 1), static_cast<unsigned>((k >> 16) & 1),
+                             static_cast<unsigned>((k >> 12) & 1), static_cast<unsigned>((k >> 4) & 0x3F),
+                             static_cast<unsigned long long>(e.count), static_cast<unsigned long long>(e.area),
+                             e.nanoseconds / 1e6, e.area ? static_cast<double>(e.nanoseconds) / static_cast<double>(e.area) : 0.0);
+            }
+            s_load.clear();
+        }
     }
 }
 
@@ -1234,7 +1528,9 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
         if (spriteH < 1.0f)
             spriteH = 1.0f;
 
-        for (int y = drawY0; y <= drawY1; ++y)
+        const int64_t spritePixels = static_cast<int64_t>(drawX1 - drawX0 + 1) * (drawY1 - drawY0 + 1);
+        forEachRowBand(drawY0, drawY1, spritePixels, ctx.frame.psm, [&](int bandY0, int bandY1) {
+        for (int y = bandY0; y <= bandY1; ++y)
         {
             float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
             float texVf = v0f + (v1f - v0f) * ty;
@@ -1266,12 +1562,16 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
                 WritePixel(state, x, y, z1, color.r, color.g, color.b, color.a, v1.fog);
             }
         }
+        });
     }
     else
     {
-        for (int y = drawY0; y <= drawY1; ++y)
+        const int64_t spritePixels = static_cast<int64_t>(drawX1 - drawX0 + 1) * (drawY1 - drawY0 + 1);
+        forEachRowBand(drawY0, drawY1, spritePixels, ctx.frame.psm, [&](int bandY0, int bandY1) {
+        for (int y = bandY0; y <= bandY1; ++y)
             for (int x = drawX0; x <= drawX1; ++x)
                 WritePixel(state, x, y, z1, r, g, b, a, v1.fog);
+        });
     }
 }
 
@@ -1311,10 +1611,44 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
     const float invAbsDenom = 1.0f / std::fabs(denom);
     constexpr float kEdgeEpsilon = 1.0e-4f;
 
-    for (int y = minY; y <= maxY; ++y)
+    const int64_t boxPixels = static_cast<int64_t>(maxX - minX + 1) * (maxY - minY + 1);
+    // Each barycentric weight is linear in x along a row (w = a*px + b), so the
+    // pixels a row can cover form one span. Visiting only that span (plus a
+    // pixel of margin; the per-pixel test below still decides coverage) avoids
+    // walking the empty part of the bounding box, which for thin triangles and
+    // ones reaching far off-screen is most of it.
+    const float edgeScale = winding * invAbsDenom;
+    const float a0 = (fy1 - fy2) * edgeScale;
+    const float a1 = (fy2 - fy0) * edgeScale;
+    const float a2 = -a0 - a1;
+    forEachRowBand(minY, maxY, boxPixels, ctx.frame.psm, [&](int bandY0, int bandY1) {
+    for (int y = bandY0; y <= bandY1; ++y)
     {
         float py = static_cast<float>(y) + 0.5f;
-        for (int x = minX; x <= maxX; ++x)
+        const float b0 = ((fy1 - fy2) * (-fx2) + (fx2 - fx1) * (py - fy2)) * edgeScale;
+        const float b1 = ((fy2 - fy0) * (-fx2) + (fx0 - fx2) * (py - fy2)) * edgeScale;
+        const float b2 = 1.0f - b0 - b1;
+        float spanLo = static_cast<float>(minX) + 0.5f;
+        float spanHi = static_cast<float>(maxX) + 0.5f;
+        bool rowEmpty = false;
+        auto clipSpan = [&](float a, float b)
+        {
+            const float limit = -kEdgeEpsilon - b;
+            if (a > 0.0f)
+                spanLo = std::max(spanLo, limit / a);
+            else if (a < 0.0f)
+                spanHi = std::min(spanHi, limit / a);
+            else if (b < -kEdgeEpsilon)
+                rowEmpty = true;
+        };
+        clipSpan(a0, b0);
+        clipSpan(a1, b1);
+        clipSpan(a2, b2);
+        if (rowEmpty || !(spanLo <= spanHi + 2.0f))
+            continue;
+        const int spanX0 = std::max(minX, static_cast<int>(std::floor(spanLo - 0.5f)) - 1);
+        const int spanX1 = std::min(maxX, static_cast<int>(std::ceil(spanHi - 0.5f)) + 1);
+        for (int x = spanX0; x <= spanX1; ++x)
         {
             float px = static_cast<float>(x) + 0.5f;
 
@@ -1391,6 +1725,7 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
             WritePixel(state, x, y, static_cast<u32>(z + 0.5), r, g, b, a, fog);
         }
     }
+    });
 }
 
 void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
@@ -1470,6 +1805,34 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
     m_transferState.copiedPixels = 0u;
     m_transferState.direction = command.direction;
     m_transferState.localToHostPendingBytes = 0u;
+
+    // PS2X_UPLOADPROBE=lo,hi: log the first 40 transfers whose destination
+    // block pointer is in [lo, hi] (decimal GS block numbers, as TEX0.TBP0).
+    {
+        static const std::pair<uint32_t, uint32_t> s_range = []()
+        {
+            uint32_t lo = 1u, hi = 0u;
+            if (const char *text = std::getenv("PS2X_UPLOADPROBE"))
+                std::sscanf(text, "%u,%u", &lo, &hi);
+            return std::make_pair(lo, hi);
+        }();
+        // PS2X_UPLOADPROBE_AFTER=seconds: start logging only after that time.
+        static const double s_after = []()
+        {
+            const char *text = std::getenv("PS2X_UPLOADPROBE_AFTER");
+            return text ? std::strtod(text, nullptr) : 0.0;
+        }();
+        static uint32_t s_logged = 0u;
+        if (s_range.first <= s_range.second && s_logged < 40u && ps2xHostSeconds() >= s_after &&
+            command.bitbltbuf.dbp >= s_range.first && command.bitbltbuf.dbp <= s_range.second)
+        {
+            ++s_logged;
+            std::fprintf(stderr, "[uploadprobe] path=%u seq=%llu t=%.2f dir=%u dbp=%u dbw=%u dpsm=0x%x sbp=%u spsm=0x%x pos=(%u,%u) size=%ux%u\n",
+                         static_cast<unsigned>(g_gifCurrentPath), static_cast<unsigned long long>(g_gsEventSeq++), ps2xHostSeconds(), command.direction, command.bitbltbuf.dbp, command.bitbltbuf.dbw,
+                         command.bitbltbuf.dpsm, command.bitbltbuf.sbp, command.bitbltbuf.spsm,
+                         command.trxpos.dsax, command.trxpos.dsay, command.trxreg.rrw, command.trxreg.rrh);
+        }
+    }
 
     if (command.direction == 2u)
         PerformLocalToLocalTransfer();

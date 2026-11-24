@@ -4,6 +4,7 @@
 #include "../iop_emulator_const.h"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace ps2x::iop::detail
 {
@@ -715,6 +716,27 @@ namespace ps2x::iop::detail
             thread.state = IopThreadState::Ready;
         m_currentThread = nullptr;
         cleanupDeadThreads();
+    }
+
+    std::string IopKernel::describeThreads() const
+    {
+        static const char *const kStates[] = {"dormant", "ready", "running", "sleep", "delay", "sema", "evflag", "suspended", "dead"};
+        std::string out;
+        for (const auto &[id, thread] : m_threads)
+        {
+            char line[200];
+            std::snprintf(line, sizeof(line), "  thread %d %s pc=0x%x ra=0x%x sp=0x%x wait=%d prio=%u entry=0x%x wake=%llu\n",
+                          id, kStates[static_cast<int>(thread.state)], thread.cpu.pc, thread.cpu.gpr[31], thread.cpu.gpr[29],
+                          thread.waitId, thread.priority, thread.entry, static_cast<unsigned long long>(thread.wakeCycle));
+            out += line;
+        }
+        for (const auto &[id, semaphore] : m_semaphores)
+        {
+            char line[96];
+            std::snprintf(line, sizeof(line), "  sema %d count=%d max=%d\n", id, semaphore.current, semaphore.maximum);
+            out += line;
+        }
+        return out;
     }
 
     void IopKernel::cleanupDeadThreads()

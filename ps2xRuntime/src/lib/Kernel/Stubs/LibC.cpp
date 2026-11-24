@@ -45,12 +45,33 @@ namespace ps2_stubs
             return (offset < PS2_RAM_SIZE) ? (PS2_RAM_SIZE - offset) : 0u;
         }
 
+        // Diagnostic: report bulk writes into the loaded program image
+        // (0x100000-0x549000), which holds the game's constants and strings.
+        void guardProgramImage(const char *op, uint32_t dst, uint32_t size, const R5900Context *ctx)
+        {
+            constexpr uint32_t kImageStart = 0x00100000u, kImageEnd = 0x00549000u;
+            const uint32_t phys = dst & PS2_RAM_MASK;
+            if (size < 0x1000u || phys >= kImageEnd || phys + size <= kImageStart)
+                return;
+            static std::atomic<uint32_t> s_reports{0u};
+            if (s_reports.fetch_add(1u, std::memory_order_relaxed) >= 16u)
+                return;
+            std::cerr << "[guard:image] " << op << " dst=0x" << std::hex << dst << " size=0x" << size
+                      << " pc=0x" << ctx->pc << " ra=0x" << getRegU32(ctx, 31)
+                      << " sp=0x" << getRegU32(ctx, 29) << std::dec << std::endl;
+        }
+
     }
 
     void malloc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t size = getRegU32(ctx, 4); // $a0
         const uint32_t guestAddr = runtime ? runtime->guestMalloc(size) : 0u;
+        if (size >= 0x100000u || (guestAddr != 0u && (guestAddr & PS2_RAM_MASK) < 0x00549000u))
+        {
+            std::cerr << "[guard:malloc] size=0x" << std::hex << size << " -> 0x" << guestAddr
+                      << " ra=0x" << getRegU32(ctx, 31) << std::dec << std::endl;
+        }
         setReturnU32(ctx, guestAddr);
     }
 
@@ -93,6 +114,24 @@ namespace ps2_stubs
         uint32_t srcAddr = getRegU32(ctx, 5);  // $a1
         uint32_t size = getRegU32(ctx, 6);     // $a2
         size = sanitizeMemTransferSize(size, "memcpy");
+        guardProgramImage("memcpy", destAddr, size, ctx);
+        {
+            // Diagnostic: copies made by RenderWare's stream read (Manhunt 0x41cf70).
+            const uint32_t ra = getRegU32(ctx, 31);
+            static uint32_t s_rwReadTrace = 0u;
+            if (ra >= 0x41cf70u && ra < 0x41d140u && s_rwReadTrace++ < 24u)
+            {
+                std::string text;
+                for (uint32_t i = 0; i < std::min<uint32_t>(size, 40u); ++i)
+                {
+                    const uint8_t *b = getConstMemPtr(rdram, srcAddr + i);
+                    const uint8_t c = b ? *b : 0u;
+                    text += (c >= 0x20u && c < 0x7Fu) ? static_cast<char>(c) : '.';
+                }
+                std::cerr << "[memcpy:rwread] dst=0x" << std::hex << destAddr << " src=0x" << srcAddr
+                          << " size=0x" << size << " ra=0x" << ra << std::dec << " src=[" << text << "]" << std::endl;
+            }
+        }
 
         uint32_t copied = 0u;
         uint32_t curDst = destAddr;
@@ -135,6 +174,7 @@ namespace ps2_stubs
         int value = (int)(getRegU32(ctx, 5) & 0xFF); // $a1 (char value)
         uint32_t size = getRegU32(ctx, 6);           // $a2
         size = sanitizeMemTransferSize(size, "memset");
+        guardProgramImage("memset", destAddr, size, ctx);
 
         uint32_t written = 0u;
         uint32_t curDst = destAddr;
@@ -172,6 +212,7 @@ namespace ps2_stubs
         uint32_t destAddr = getRegU32(ctx, 4); // $a0
         uint32_t size = getRegU32(ctx, 5);     // $a1
         size = sanitizeMemTransferSize(size, "memclr");
+        guardProgramImage("memclr", destAddr, size, ctx);
 
         uint32_t written = 0u;
         uint32_t curDst = destAddr;
@@ -209,6 +250,7 @@ namespace ps2_stubs
         uint32_t srcAddr = getRegU32(ctx, 5);  // $a1
         uint32_t size = getRegU32(ctx, 6);     // $a2
         size = sanitizeMemTransferSize(size, "memmove");
+        guardProgramImage("memmove", destAddr, size, ctx);
 
         uint32_t copied = 0u;
         std::vector<uint8_t> tmp;
@@ -237,6 +279,21 @@ namespace ps2_stubs
         if (copied != 0u)
         {
             ps2TraceGuestRangeWrite(rdram, destAddr, copied, "memmove", ctx);
+        }
+
+        static uint32_t s_traceCount = 0u;
+        static uint32_t s_movieBufTrace = 0u;
+        const bool movieBuffer = destAddr >= 0x1fe8a50u && destAddr < 0x1fe8b50u && s_movieBufTrace++ < 8u;
+        if (s_traceCount < 24u || movieBuffer)
+        {
+            ++s_traceCount;
+            std::string text;
+            for (uint32_t i = 0u; i < std::min<uint32_t>(copied, 40u); ++i)
+                text += (tmp[i] >= 0x20u && tmp[i] < 0x7Fu) ? static_cast<char>(tmp[i]) : '.';
+            RUNTIME_LOG("[memmove] dst=0x" << std::hex << destAddr << " src=0x" << srcAddr
+                                           << " size=0x" << size << " copied=0x" << copied
+                                           << " ra=0x" << getRegU32(ctx, 31) << std::dec
+                                           << " text=[" << text << "]" << std::endl);
         }
 
         // returns dest pointer ($v0 = $a0)
@@ -359,6 +416,17 @@ namespace ps2_stubs
             result = (hostStr1 == nullptr) - (hostStr2 == nullptr);
             if (result == 0 && hostStr1 == nullptr)
                 result = 1; // Both null -> treat as different? Or 0? Let's say different.
+        }
+        if (getRegU32(ctx, 31) == 0x33ac7cu)   // Manhunt's movie open routine: device prefix check
+        {
+            static uint32_t s_movieTrace = 0u;
+            if (s_movieTrace++ < 4u)
+            {
+                RUNTIME_LOG("[strcmp:movie] a=\"" << (hostStr1 ? hostStr1 : "<null>") << "\" b=\""
+                                                  << (hostStr2 ? hostStr2 : "<null>") << "\" result=" << result
+                                                  << " a0=0x" << std::hex << str1Addr << " a1=0x" << str2Addr
+                                                  << std::dec << std::endl);
+            }
         }
         setReturnS32(ctx, result);
     }
@@ -519,6 +587,25 @@ namespace ps2_stubs
 
         // returns PS2 address or 0 (NULL)
         setReturnU32(ctx, resultAddr);
+    }
+
+    // A game's own debug print, compiled to an empty function in retail builds.
+    // With PS2X_DEBUGPRINT=<address> the runtime installs this in its place,
+    // so the game's progress messages reach the log. Diagnostic only.
+    void gameDebugPrint(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ctx->pc = getRegU32(ctx, 31);
+        const uint32_t formatAddr = getRegU32(ctx, 4);
+        if (formatAddr == 0u)
+            return;
+        static uint32_t s_count = 0u;
+        if (s_count++ >= 4000u)
+            return;
+        const std::string format = readPs2CStringBounded(rdram, runtime, formatAddr, 1024);
+        std::string text = formatPs2StringWithArgs(rdram, ctx, runtime, format.c_str(), 1);
+        if (text.size() > 400u)
+            text.resize(400u);
+        std::cerr << "[game:debug] " << sanitizeForLog(text) << std::endl;
     }
 
     void printf(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

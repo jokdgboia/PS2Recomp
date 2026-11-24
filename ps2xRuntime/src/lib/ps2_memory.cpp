@@ -10,6 +10,12 @@
 #include <string>
 #include <vector>
 
+// Set by the runtime while GS drawing runs on a worker thread (ps2_runtime.cpp).
+extern void (*g_ps2GsSyncHook)();
+bool ps2Path3TraceActive();
+// VU1 program starts (MSCAL/MSCNT) seen by VIF1; diagnostics for PS2X_PATH3TRACE.
+uint64_t g_vif1ProgramStarts = 0;
+
 namespace
 {
     inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
@@ -744,6 +750,8 @@ uint32_t PS2Memory::read32(uint32_t address)
 
     if (isGsPrivReg(address))
     {
+        if (g_ps2GsSyncHook)
+            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
@@ -792,6 +800,8 @@ uint64_t PS2Memory::read64(uint32_t address)
 
     if (isGsPrivReg(address))
     {
+        if (g_ps2GsSyncHook)
+            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
@@ -953,6 +963,8 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
 
     if (isGsPrivReg(address))
     {
+        if (g_ps2GsSyncHook)
+            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
@@ -1013,6 +1025,8 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
 
     if (isGsPrivReg(address))
     {
+        if (g_ps2GsSyncHook)
+            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
         if (regOff == kGsCsrRegOffset)
         {
@@ -1124,6 +1138,19 @@ void PS2Memory::write128(uint32_t address, __m128i value)
 
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
+    if ((address == 0x10009000u || address == 0x1000A000u) && (value & 0x100u) != 0u)
+    {
+        // Diagnostic: DMA starts on VIF1 (0x10009000) / GIF (0x1000A000) by register write.
+        static uint32_t s_vif1 = 0u, s_gif = 0u;
+        uint32_t &count = (address == 0x10009000u) ? s_vif1 : s_gif;
+        if (count++ < (address == 0x10009000u ? 200u : 40u))
+        {
+            auto reg = [&](uint32_t a) { return m_ioRegisters.count(a) ? m_ioRegisters[a] : 0u; };
+            std::cerr << "[dma:start] ch=" << (address == 0x10009000u ? "VIF1" : "GIF") << " chcr=0x" << std::hex << value
+                      << " madr=0x" << reg(address + 0x10) << " qwc=0x" << reg(address + 0x20)
+                      << " tadr=0x" << reg(address + 0x30) << std::dec << std::endl;
+        }
+    }
     size_t timerIndex = 0u;
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
@@ -1160,6 +1187,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
     if (isGsPrivReg(address))
     {
+        if (g_ps2GsSyncHook)
+            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         // NB: unreachable from write8/16/32/64 today since those all funnel IO
         // register writes through addresses in PS2_IO_BASE's range, which is
         // disjoint from PS2_GS_PRIV_REG_BASE; kept correct for direct callers.
@@ -1323,7 +1352,13 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     pt.srcAddr = srcAddr;
                     pt.qwc = qwCount;
                     if (channelBase == 0x1000A000u)
+                    {
+                        if (ps2Path3TraceActive())
+                            std::fprintf(stderr, "[path3] GIF DMA kick chcr=0x%x madr=0x%x qwc=%u tadr=0x%x after %llu VU1 starts\n", value,
+                                         m_ioRegisters[channelBase + 0x10u], m_ioRegisters[channelBase + 0x20u], m_ioRegisters[channelBase + 0x30u],
+                                         static_cast<unsigned long long>(g_vif1ProgramStarts));
                         m_pendingGifTransfers.push_back(pt);
+                    }
                     else if (channelBase == 0x10009000u)
                         m_pendingVif1Transfers.push_back(pt);
                     else if (channelBase == 0x10008000u)
@@ -1907,6 +1942,9 @@ void PS2Memory::processPendingTransfers()
 
 void PS2Memory::queueCompletedDmacCause(uint32_t cause)
 {
+    static uint32_t s_logged[16] = {};
+    if (cause < 16u && s_logged[cause]++ < (cause == 1u ? 200u : 20u))
+        std::cerr << "[dma:complete] cause=" << cause << std::endl;
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     m_completedDmacCauses.push_back(cause);
 }
@@ -1917,6 +1955,27 @@ std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
     std::vector<uint32_t> causes;
     causes.swap(m_completedDmacCauses);
     return causes;
+}
+
+// PS2X_PATH3TRACE=seconds: after that host time, log the first 400 events
+// that decide when texture uploads (GIF PATH3) reach the GS relative to the
+// VIF1 geometry stream: GIF DMA kicks, PATH3 packets (held while masked or
+// sent), releases on unmask, and the VIF1 MSKPATH3/FLUSH/MSCAL/DIRECT codes.
+bool ps2Path3TraceActive()
+{
+    static const double s_after = []()
+    {
+        const char *text = std::getenv("PS2X_PATH3TRACE");
+        return text ? std::strtod(text, nullptr) : -1.0;
+    }();
+    static uint32_t s_count = 0u;
+    if (s_after < 0.0 || s_count >= 400u)
+        return false;
+    extern double ps2xHostSeconds();
+    if (ps2xHostSeconds() < s_after)
+        return false;
+    ++s_count;
+    return true;
 }
 
 void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
@@ -1932,6 +1991,13 @@ void PS2Memory::flushMaskedPath3Packets(bool drainImmediately)
             m_gifPacketCallback(packetData, packetSize);
     };
 
+    if (ps2Path3TraceActive())
+    {
+        size_t bytes = 0;
+        for (const auto &packet : m_path3MaskedFifo)
+            bytes += packet.size();
+        std::fprintf(stderr, "[path3] release %zu held packet(s), %zu bytes\n", m_path3MaskedFifo.size(), bytes);
+    }
     for (const auto &packet : m_path3MaskedFifo)
     {
         if (packet.size() >= 16u)
@@ -1950,6 +2016,15 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
 
     if (pathId == GifPathId::Path3)
     {
+        if (ps2Path3TraceActive())
+        {
+            uint64_t tag = 0;
+            std::memcpy(&tag, data, sizeof(tag));
+            std::fprintf(stderr, "[path3] packet %u bytes %s (first tag nloop=%u eop=%u flg=%u) after %llu VU1 starts\n", sizeBytes,
+                         m_path3Masked ? "held (masked)" : "sent", static_cast<unsigned>(tag & 0x7FFF),
+                         static_cast<unsigned>((tag >> 15) & 1), static_cast<unsigned>((tag >> 58) & 3),
+                         static_cast<unsigned long long>(g_vif1ProgramStarts));
+        }
         if (m_path3Masked)
         {
             m_path3MaskedFifo.emplace_back(data, data + sizeBytes);
@@ -2302,6 +2377,8 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
 
     if (isGsPrivReg(address))
     {
+        if (g_ps2GsSyncHook)
+            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         // NB: unreachable from read8/16/32/64 today, same reasoning as the write
         // path above; kept correct for direct callers.
         const uint32_t off = address & 7u;

@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "ps2x/iop/iop_subsystem.h"
 
 #include "iop_service.h"
@@ -23,13 +24,14 @@ namespace ps2x::iop
             coreServices.emplace_back(detail::createMcservService(host));
             coreServices.emplace_back(detail::createDbcmanService(host));
             coreServices.emplace_back(detail::createLibSdService(host));
+            coreServices.emplace_back(detail::createLgaudService(host));
             refreshServiceModuleKeys();
             rebuildRoutes();
         }
 
         bool serviceActive(const detail::IopService &service) const
         {
-            return moduleManager.isLoaded(service.moduleAliases());
+            return service.alwaysActive() || moduleManager.isLoaded(service.moduleAliases());
         }
 
         void refreshServiceModuleKeys()
@@ -169,6 +171,11 @@ namespace ps2x::iop
         m_impl->emulator.runEeCycles(eeCycles);
     }
 
+    size_t IopSubsystem::takeAudioSamples(int16_t *out, size_t maxFrames)
+    {
+        return m_impl->emulator.takeAudioSamples(out, maxFrames);
+    }
+
     RpcAbi IopSubsystem::selectRpcAbi(const RpcAbiRequest &request) const
     {
         for (const auto &service : m_impl->coreServices)
@@ -262,6 +269,10 @@ namespace ps2x::iop
         {
             snapshot.diagnostics.push_back(m_impl->lastError);
         }
+        // PS2X_IOPTHREADS: the IOP thread table goes last, for the runtime's tick log.
+        static const bool s_describeThreads = std::getenv("PS2X_IOPTHREADS") != nullptr;
+        if (s_describeThreads)
+            snapshot.diagnostics.push_back(m_impl->emulator.describeThreads());
 
         for (const auto &service : m_impl->coreServices)
         {

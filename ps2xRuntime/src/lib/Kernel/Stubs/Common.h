@@ -1,5 +1,7 @@
 #pragma once
 
+// GS drawing may run on a worker thread; this waits for queued drawing (ps2_runtime.cpp).
+extern void (*g_ps2GsSyncHook)();
 #include "ps2_stubs.h"
 #include "ps2_log.h"
 #include "ps2_runtime.h"

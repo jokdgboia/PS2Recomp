@@ -5,8 +5,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ps2x::iop
 {
@@ -127,6 +129,42 @@ namespace ps2x::iop
             (void)commandId;
             (void)packet;
             (void)packetSize;
+            return false;
+        }
+
+        // EE -> IOP RPC whose handler is still running on its IOP server
+        // thread: rpcPending() is called before handleRpc returns, and
+        // rpcCompleted() once the reply has been written to EE memory.
+        virtual void rpcPending(uint64_t callToken) { (void)callToken; }
+        virtual void rpcCompleted(uint64_t callToken) { (void)callToken; }
+
+        // IOP -> EE RPC: an IOP module binding to and calling a server that
+        // the EE registered with sceSifRegisterRpc.
+        struct EeRpcServerInfo
+        {
+            uint32_t serverData = 0;
+            uint32_t buffer = 0;
+            uint32_t callbackBuffer = 0;
+        };
+        virtual bool findEeRpcServer(uint32_t sid, EeRpcServerInfo &info)
+        {
+            (void)sid;
+            (void)info;
+            return false;
+        }
+        // Queues the EE server's handler; done(reply) runs later, on the EE
+        // side, with receiveSize bytes of the handler's reply.
+        virtual bool callEeRpc(uint32_t sid,
+                               uint32_t function,
+                               std::vector<uint8_t> sendData,
+                               uint32_t receiveSize,
+                               std::function<void(const std::vector<uint8_t> &)> done)
+        {
+            (void)sid;
+            (void)function;
+            (void)sendData;
+            (void)receiveSize;
+            (void)done;
             return false;
         }
 

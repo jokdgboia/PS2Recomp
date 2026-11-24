@@ -38,6 +38,52 @@ namespace ps2_syscalls
         }
 
         const int32_t descriptor = runtime->vfs().open(ps2Path, static_cast<uint32_t>(flags), currentVfsMounts(), runtime->romDevice());
+        static std::atomic<uint32_t> s_openTraceCount{0u};
+        if (s_openTraceCount.fetch_add(1u, std::memory_order_relaxed) < 64u)
+        {
+            std::filesystem::path hostPath;
+            const bool resolved = runtime->vfs().resolveHostPath(ps2Path, currentVfsMounts(), hostPath);
+            // Raw bytes too: an empty path may still have text after a stray NUL.
+            std::ostringstream raw;
+            for (uint32_t i = 0; i < 48u; ++i)
+            {
+                const uint8_t *b = getConstMemPtr(rdram, pathAddr + i);
+                const uint8_t c = b ? *b : 0u;
+                raw << ((c >= 0x20u && c < 0x7Fu) ? static_cast<char>(c) : '.');
+            }
+            RUNTIME_LOG("[fioOpen] path=\"" << ps2Path << "\" flags=0x" << std::hex << flags << std::dec
+                                            << " host=\"" << (resolved ? hostPath.string() : std::string("<unresolved>"))
+                                            << "\" fd=" << descriptor
+                                            << " addr=0x" << std::hex << pathAddr
+                                            << " ra=0x" << getRegU32(ctx, 31) << std::dec
+                                            << " raw=[" << raw.str() << "]" << std::endl);
+            if (getRegU32(ctx, 31) == 0x33ad88u)   // Manhunt's movie open routine (0x33ac10): show its inputs
+            {
+                auto text = [&](uint32_t addr)
+                {
+                    std::string s;
+                    for (uint32_t i = 0; i < 48u; ++i)
+                    {
+                        const uint8_t *b = getConstMemPtr(rdram, addr + i);
+                        const uint8_t c = b ? *b : 0u;
+                        s += (c >= 0x20u && c < 0x7Fu) ? static_cast<char>(c) : '.';
+                    }
+                    return s;
+                };
+                static bool s_dumped = false;
+                if (!s_dumped)
+                {
+                    // One-off snapshot of the loaded program image, to diff against the ELF.
+                    s_dumped = true;
+                    std::ofstream dump("memdump_movie_open.bin", std::ios::binary);
+                    dump.write(reinterpret_cast<const char *>(rdram + 0x100000u), 0x448b00);
+                }
+                const uint32_t name = getRegU32(ctx, 19), state = getRegU32(ctx, 20), sp = getRegU32(ctx, 29);
+                RUNTIME_LOG("[fioOpen:movie] name@0x" << std::hex << name << "=[" << text(name) << "] prefix=["
+                                                      << text(sp + 0x170u) << "] state@0x" << state << "=[" << text(state)
+                                                      << "] sp=0x" << sp << std::dec << std::endl);
+            }
+        }
         setReturnS32(ctx, descriptor);
     }
 
