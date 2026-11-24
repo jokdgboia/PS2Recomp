@@ -1,3 +1,5 @@
+#include "Kernel/Syscalls/IopRpcLink.h"
+#include "runtime/ps2_private_arena.h"
 #include "ps2_iop_host.h"
 
 #include "ps2_runtime.h"
@@ -236,7 +238,8 @@ uint32_t PS2IopHostAdapter::allocateIopHandle(ps2x::iop::IopHandleKind kind)
 
 uint32_t PS2IopHostAdapter::allocateGuest(uint32_t size, uint32_t alignment)
 {
-    return m_runtime.guestMalloc(size, alignment);
+    const uint32_t address = ps2PrivateMalloc(size, alignment);
+    return address != 0u ? address : m_runtime.guestMalloc(size, alignment);
 }
 
 void PS2IopHostAdapter::freeGuest(uint32_t address)
@@ -501,6 +504,32 @@ bool PS2IopHostAdapter::invokeGuestFunction(uint64_t callToken,
         *resultAddress = 0u;
     }
     return false;
+}
+
+void PS2IopHostAdapter::rpcPending(uint64_t callToken)
+{
+    ps2_syscalls::noteIopRpcPending(callToken);
+}
+
+void PS2IopHostAdapter::rpcCompleted(uint64_t callToken)
+{
+    ps2_syscalls::noteIopRpcCompleted(&m_runtime, callToken);
+}
+
+bool PS2IopHostAdapter::findEeRpcServer(uint32_t sid, EeRpcServerInfo &info)
+{
+    uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
+    return ps2_syscalls::findEeRpcServer(rdram, sid, info.serverData, info.buffer, info.callbackBuffer);
+}
+
+bool PS2IopHostAdapter::callEeRpc(uint32_t sid,
+                                  uint32_t function,
+                                  std::vector<uint8_t> sendData,
+                                  uint32_t receiveSize,
+                                  std::function<void(const std::vector<uint8_t> &)> done)
+{
+    uint8_t *const rdram = m_activeRdram ? m_activeRdram : m_runtime.memory().getRDRAM();
+    return ps2_syscalls::dispatchIopToEeRpc(rdram, &m_runtime, sid, function, std::move(sendData), receiveSize, std::move(done));
 }
 
 bool PS2IopHostAdapter::sendSifCommand(uint32_t commandId,

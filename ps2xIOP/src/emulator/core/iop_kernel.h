@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <string>
 
 namespace ps2x::iop::detail
 {
@@ -67,6 +68,14 @@ namespace ps2x::iop::detail
         void terminateThreadsInRange(uint32_t base, uint32_t size);
 
         [[nodiscard]] size_t threadCount() const noexcept { return m_threads.size(); }
+        [[nodiscard]] IopThread *currentThread() const noexcept { return m_currentThread; }
+        // One line per thread (id, state, pc, ra, wait object, priority) for diagnostics.
+        [[nodiscard]] std::string describeThreads() const;
+        [[nodiscard]] IopThread *thread(int id) noexcept
+        {
+            const auto it = m_threads.find(id);
+            return it == m_threads.end() ? nullptr : &it->second;
+        }
 
     private:
         struct Semaphore

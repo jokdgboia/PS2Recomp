@@ -1,6 +1,15 @@
+#include <cstdlib>
+#include <map>
+#include <tuple>
+#include <chrono>
+#include <cstdio>
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
+
+bool ps2Path3TraceActive();
+extern uint64_t g_vif1ProgramStarts;
 #include <cstring>
+#include <iterator>
 
 enum VIFCmd : uint8_t
 {
@@ -283,6 +292,41 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
     }
 }
 
+namespace
+{
+    // Length in bytes of the GIF packet at the start of data: its tags up to
+    // and including the first one with EOP set. 0 when no EOP tag completes
+    // within size.
+    uint32_t gifPacketLength(const uint8_t *data, size_t size)
+    {
+        size_t off = 0;
+        while (off + 16u <= size)
+        {
+            uint64_t tag = 0;
+            std::memcpy(&tag, data + off, sizeof(tag));
+            const uint64_t nloop = tag & 0x7FFFu;
+            const bool eop = ((tag >> 15) & 1u) != 0u;
+            const uint32_t flg = static_cast<uint32_t>((tag >> 58) & 3u);
+            uint64_t nreg = (tag >> 60) & 0xFu;
+            if (nreg == 0u)
+                nreg = 16u;
+            uint64_t bytes = 16u;
+            if (flg == 0u)
+                bytes += nloop * nreg * 16u;
+            else if (flg == 1u)
+                bytes += ((nloop * nreg + 1u) & ~1ull) * 8u;
+            else
+                bytes += nloop * 16u;
+            if (off + bytes > size)
+                return 0u;
+            off += static_cast<size_t>(bytes);
+            if (eop)
+                return static_cast<uint32_t>(off);
+        }
+        return 0u;
+    }
+}
+
 void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
 {
     if (sizeBytes == 0u || srcPhys >= PS2_RAM_SIZE)
@@ -345,6 +389,13 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         vif1_regs.num = num;
         if (irq)
             vif1_regs.stat |= (1u << 11); // INT
+        if (irq || opcode == VIF_MSKPATH3 || opcode == VIF_FLUSHA)
+        {
+            if (ps2Path3TraceActive())
+                std::fprintf(stderr, "[path3] vif1 code=0x%08x op=0x%02x imm=0x%04x%s\n", cmd, opcode, imm, irq ? " IRQ" : "");
+        }
+        else if (opcode == VIF_MSCAL || opcode == VIF_MSCALF || opcode == VIF_MSCNT)
+            ++g_vif1ProgramStarts; // reported with the next PATH3 event
 
         if (opcode == VIF_NOP)
         {
@@ -386,8 +437,58 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             // VIF command docs: MSKPATH3 uses IMMEDIATE bit 15.
             const bool wasMasked = m_path3Masked;
             m_path3Masked = (imm & 0x8000u) != 0u;
-            if (wasMasked && !m_path3Masked)
-                flushMaskedPath3Packets();
+            static const bool s_onePacket = []()
+            {
+                const char *text = std::getenv("PS2X_PATH3_ONEPACKET");
+                return !(text && text[0] == '0');
+            }();
+            if (!s_onePacket)
+            {
+                if (wasMasked && !m_path3Masked)
+                    flushMaskedPath3Packets();
+            }
+            else if (wasMasked && !m_path3Masked && !m_path3MaskedFifo.empty())
+            {
+                // Unmasking lets the GIF start the next PATH3 packet; a mask set
+                // again takes effect only when that packet (its EOP tag) ends.
+                // Games use an unmask/mask pair per texture (RenderWare: one
+                // GIF DMA chain holds every upload of the frame), so release
+                // exactly one packet now. Anything still held when the VIF data
+                // ends with PATH3 unmasked is released then.
+                std::vector<uint8_t> &front = m_path3MaskedFifo.front();
+                const uint32_t length = gifPacketLength(front.data(), front.size());
+                if (length != 0u && length < front.size())
+                {
+                    // Split the held chunk into its GIF packets once.
+                    std::vector<std::vector<uint8_t>> parts;
+                    size_t off = 0;
+                    while (off < front.size())
+                    {
+                        uint32_t partLength = gifPacketLength(front.data() + off, front.size() - off);
+                        if (partLength == 0u)
+                            partLength = static_cast<uint32_t>(front.size() - off);
+                        parts.emplace_back(front.begin() + static_cast<std::ptrdiff_t>(off),
+                                           front.begin() + static_cast<std::ptrdiff_t>(off + partLength));
+                        off += partLength;
+                    }
+                    m_path3MaskedFifo.erase(m_path3MaskedFifo.begin());
+                    m_path3MaskedFifo.insert(m_path3MaskedFifo.begin(),
+                                             std::make_move_iterator(parts.begin()),
+                                             std::make_move_iterator(parts.end()));
+                }
+                std::vector<uint8_t> packet = std::move(m_path3MaskedFifo.front());
+                m_path3MaskedFifo.erase(m_path3MaskedFifo.begin());
+                if (packet.size() >= 16u)
+                {
+                    if (m_gifArbiter)
+                    {
+                        m_gifArbiter->submit(GifPathId::Path3, packet.data(), static_cast<uint32_t>(packet.size()), false);
+                        m_gifArbiter->drain();
+                    }
+                    else if (m_gifPacketCallback)
+                        m_gifPacketCallback(packet.data(), static_cast<uint32_t>(packet.size()));
+                }
+            }
             continue;
         }
         else if (opcode == VIF_MARK)
@@ -476,6 +577,28 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     copyBytes = PS2_VU1_CODE_SIZE - destAddr;
                 if (pos + copyBytes <= sizeBytes)
                 {
+                    // PS2X_MPGSTATS=1: count distinct microcode uploads (address,
+                    // size, content hash) and print the table every 10 s.
+                    static const bool s_mpgStats = std::getenv("PS2X_MPGSTATS") != nullptr;
+                    if (s_mpgStats)
+                    {
+                        uint64_t hash = 1469598103934665603ull;
+                        for (uint32_t i = 0; i < copyBytes; ++i)
+                            hash = (hash ^ data[pos + i]) * 1099511628211ull;
+                        static std::map<std::tuple<uint32_t, uint32_t, uint64_t>, uint64_t> s_uploads;
+                        static auto s_last = std::chrono::steady_clock::now();
+                        ++s_uploads[{destAddr, copyBytes, hash}];
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now - s_last >= std::chrono::seconds(10))
+                        {
+                            s_last = now;
+                            std::fprintf(stderr, "[mpgstats] %zu distinct uploads:\n", s_uploads.size());
+                            for (const auto &[key, count] : s_uploads)
+                                std::fprintf(stderr, "[mpgstats]   addr=0x%04x bytes=%u hash=%016llx count=%llu\n",
+                                             std::get<0>(key), std::get<1>(key), static_cast<unsigned long long>(std::get<2>(key)),
+                                             static_cast<unsigned long long>(count));
+                        }
+                    }
                     std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
                     markVU1CodeModified();
                 }
@@ -766,6 +889,34 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                         lanes[field] = writeVal;
                     }
 
+                    {
+                        // Diagnostic: unpacks into VU1's constant area (0x3f0+).
+                        static uint32_t s_logged = 0u;
+                        static const bool s_vifConst = std::getenv("PS2X_VIFCONST") != nullptr;
+                        if (s_vifConst && destVec >= 0x3F0u && s_logged < 400u)
+                        {
+                            ++s_logged;
+                            static uint32_t s_streamDumps = 0u;
+                            if (destVec == 0x3FCu && s_streamDumps < 2u)
+                            {
+                                ++s_streamDumps;
+                                std::fprintf(stderr, "[vif1:stream] around unpack data at offset %u of %u:\n", pos, sizeBytes);
+                                const uint32_t from = pos >= 96u ? pos - 96u : 0u;
+                                for (uint32_t o = from; o + 4u <= sizeBytes && o < pos + 48u; o += 4u)
+                                {
+                                    uint32_t word = 0u;
+                                    std::memcpy(&word, data + o, 4u);
+                                    std::fprintf(stderr, "[vif1:stream]  %+5d: %08x%s\n", static_cast<int>(o) - static_cast<int>(pos), word, o == pos ? "  <- data" : "");
+                                }
+                            }
+                            float f[4];
+                            std::memcpy(f, lanes, sizeof(f));
+                            std::fprintf(stderr, "[vif1:const] dest=0x%03x vn=%u vl=%u mask=%u mode=%u flg=%u num=%u cl=%u wl=%u -> %08x %08x %08x %08x (%g %g %g %g)\n",
+                                         destVec, vn, vl, maskEnable ? 1u : 0u, vif1_regs.mode & 3u, (imm & 0x8000u) ? 1u : 0u,
+                                         static_cast<unsigned>(writeVectorCount), cl, wl,
+                                         lanes[0], lanes[1], lanes[2], lanes[3], f[0], f[1], f[2], f[3]);
+                        }
+                    }
                     std::memcpy(m_vu1Data + destOff, lanes, sizeof(lanes));
                 }
             }
@@ -780,4 +931,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             continue;
         }
     }
+
+    // PATH3 left unmasked: the GIF keeps taking its packets.
+    if (!m_path3Masked && !m_path3MaskedFifo.empty())
+        flushMaskedPath3Packets();
 }

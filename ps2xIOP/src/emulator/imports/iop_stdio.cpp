@@ -2,6 +2,7 @@
 
 #include "../core/iop_cpu.h"
 #include "../core/iop_memory.h"
+#include "iop_format.h"
 #include "ps2x/iop/iop_host.h"
 
 #include <string>
@@ -30,9 +31,14 @@ namespace ps2x::iop::detail
 
         switch (ordinal)
         {
-        case 4: // printf
-            logString("[IOP printf] ", a0);
+        case 4: // printf(fmt, ...): varargs from a1, a2, a3, then the stack
+        {
+            const std::string text = formatIopGuest(m_memory, m_memory.readString(a0, 2048u),
+                                                    iopVarargSlots(m_memory, cpu.gpr.data(), 1));
+            m_host.log(LogLevel::Info, std::string("[IOP printf] ") + text);
+            setV0(static_cast<uint32_t>(text.size()));
             return true;
+        }
         case 5: // getchar
         case 10:
             setV0(0xFFFFFFFFu);

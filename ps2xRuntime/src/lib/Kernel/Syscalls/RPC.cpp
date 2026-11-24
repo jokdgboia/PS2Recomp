@@ -1,6 +1,16 @@
+#include <set>
 #include "Common.h"
 #include "RPC.h"
 #include "../../ps2_iop_transport.h"
+#include "IopRpcLink.h"
+
+#include <atomic>
+#include <cstdlib>
+#include <sstream>
+#include <algorithm>
+#include <deque>
+#include <memory>
+#include <unordered_set>
 
 namespace ps2_syscalls
 {
@@ -148,7 +158,227 @@ namespace ps2_syscalls
             return runtime->eeScheduler().signalSemaphore(static_cast<int>(semaId), true) >= 0;
         }
 
+        // EE -> IOP calls whose IOP handler did not finish synchronously.
+        constexpr uint32_t kIopRpcWaitType = 0x49525043u; // 'IRPC'
+        struct PendingIopCall
+        {
+            uint32_t clientPtr = 0;
+            uint32_t completionSemaphore = 0;
+            uint32_t mode = 0;
+            uint32_t endFunction = 0;
+            uint32_t endParameter = 0;
+        };
+        std::mutex g_iopRpcMutex;
+        uint64_t g_lastPendingToken = 0;
+        std::unordered_map<uint64_t, PendingIopCall> g_pendingIopCalls;
+        std::unordered_set<uint64_t> g_completedIopCalls;
+
+        // IOP -> EE calls, one handler invocation at a time per server (the
+        // server's receive buffer is shared).
+        struct IopToEeCall
+        {
+            uint32_t function = 0;
+            std::vector<uint8_t> send;
+            uint32_t receiveSize = 0;
+            std::function<void(const std::vector<uint8_t> &)> done;
+        };
+        std::mutex g_iopToEeMutex;
+        std::unordered_map<uint32_t, std::deque<IopToEeCall>> g_iopToEeQueues;
+        std::unordered_set<uint32_t> g_iopToEeActive;
+
+        void startNextIopToEeCall(uint8_t *rdram, PS2Runtime *runtime, uint32_t sid);
+
     } // namespace
+
+    // Completed calls not yet processed (IopRpcLink.h: the scheduler reads it
+    // to skip processIopRpcCompletions on the usual checkpoint).
+    std::atomic<uint32_t> g_completedIopCallCount{0u};
+
+    void noteIopRpcPending(uint64_t callToken)
+    {
+        std::lock_guard<std::mutex> lock(g_iopRpcMutex);
+        g_lastPendingToken = callToken;
+    }
+
+    void noteIopRpcCompleted(PS2Runtime *runtime, uint64_t callToken)
+    {
+        // Runs inside IOP execution: only record it, and nudge the EE
+        // scheduler; processIopRpcCompletions does the work at a safe point.
+        {
+            std::lock_guard<std::mutex> lock(g_iopRpcMutex);
+            g_completedIopCalls.insert(callToken);
+        }
+        g_completedIopCallCount.fetch_add(1u, std::memory_order_release);
+        if (runtime)
+            runtime->eeScheduler().postEvent(EeEvent{EeEventType::ExternalWake, kIopRpcWaitType, callToken});
+    }
+
+    void processIopRpcCompletions(PS2Runtime *runtime)
+    {
+        if (!runtime || g_completedIopCallCount.load(std::memory_order_acquire) == 0u)
+            return;
+        std::vector<std::pair<uint64_t, PendingIopCall>> finished;
+        {
+            std::lock_guard<std::mutex> lock(g_iopRpcMutex);
+            for (auto it = g_completedIopCalls.begin(); it != g_completedIopCalls.end();)
+            {
+                const auto pending = g_pendingIopCalls.find(*it);
+                if (pending == g_pendingIopCalls.end())
+                {
+                    ++it; // not registered yet
+                    continue;
+                }
+                finished.emplace_back(*it, pending->second);
+                g_pendingIopCalls.erase(pending);
+                it = g_completedIopCalls.erase(it);
+            }
+            g_completedIopCallCount.store(static_cast<uint32_t>(g_completedIopCalls.size()), std::memory_order_release);
+        }
+        for (const auto &[token, call] : finished)
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_rpc_mutex);
+                g_rpc_clients[call.clientPtr].busy = false;
+            }
+            if ((call.mode & kSifRpcModeNowait) == 0u)
+            {
+                runtime->eeScheduler().completeExternalWait(kIopRpcWaitType, token, KE_OK);
+                continue;
+            }
+            (void)signalRpcCompletionSema(runtime, call.completionSemaphore);
+            uint32_t callbackFunction = call.endFunction;
+            if (callbackFunction != 0u && !runtime->hasFunction(callbackFunction) && callbackFunction >= 0x10000u &&
+                runtime->hasFunction(callbackFunction - 0x10000u))
+                callbackFunction -= 0x10000u;
+            if (callbackFunction != 0u && runtime->hasFunction(callbackFunction))
+            {
+                GuestInvocation callback{};
+                callback.kind = GuestInvocationKind::RpcCallback;
+                callback.context = runtime->cpu();
+                callback.context.pc = callbackFunction;
+                SET_GPR_U32(&callback.context, 4, call.endParameter);
+                SET_GPR_U32(&callback.context, 29, 0u);
+                SET_GPR_U32(&callback.context, 31, 0u);
+                runtime->eeScheduler().queueInvocation(std::move(callback));
+            }
+        }
+    }
+
+    bool findEeRpcServer(uint8_t *rdram, uint32_t sid, uint32_t &serverData, uint32_t &buffer, uint32_t &callbackBuffer)
+    {
+        std::lock_guard<std::mutex> lock(g_rpc_mutex);
+        const auto it = g_rpc_servers.find(sid);
+        if (it == g_rpc_servers.end() || it->second.sd_ptr == 0u)
+            return false;
+        const auto *sd = reinterpret_cast<const t_SifRpcServerData *>(getConstMemPtr(rdram, it->second.sd_ptr));
+        if (!sd || sd->func == 0u)
+            return false;
+        serverData = it->second.sd_ptr;
+        buffer = sd->buf;
+        callbackBuffer = sd->cbuf;
+        return true;
+    }
+
+    namespace
+    {
+        void startNextIopToEeCall(uint8_t *rdram, PS2Runtime *runtime, uint32_t sid)
+        {
+            IopToEeCall call;
+            {
+                std::lock_guard<std::mutex> lock(g_iopToEeMutex);
+                auto &queue = g_iopToEeQueues[sid];
+                if (queue.empty())
+                {
+                    g_iopToEeActive.erase(sid);
+                    return;
+                }
+                call = std::move(queue.front());
+                queue.pop_front();
+                g_iopToEeActive.insert(sid);
+            }
+            uint32_t function = 0u;
+            uint32_t buffer = 0u;
+            {
+                std::lock_guard<std::mutex> lock(g_rpc_mutex);
+                const auto it = g_rpc_servers.find(sid);
+                if (it != g_rpc_servers.end())
+                {
+                    if (const auto *sd = reinterpret_cast<const t_SifRpcServerData *>(getConstMemPtr(rdram, it->second.sd_ptr)))
+                    {
+                        function = sd->func;
+                        buffer = sd->buf;
+                    }
+                }
+            }
+            if (function == 0u || !runtime->hasFunction(function))
+            {
+                call.done(std::vector<uint8_t>(call.receiveSize, 0u));
+                startNextIopToEeCall(rdram, runtime, sid);
+                return;
+            }
+            if (buffer != 0u)
+            {
+                for (size_t i = 0; i < call.send.size(); ++i)
+                    if (uint8_t *b = getMemPtr(rdram, buffer + static_cast<uint32_t>(i)))
+                        *b = call.send[i];
+            }
+
+            GuestInvocation invocation{};
+            invocation.kind = GuestInvocationKind::SifCommand;
+            invocation.tag = sid;
+            invocation.context = runtime->cpu();
+            invocation.context.pc = function;
+            SET_GPR_U32(&invocation.context, 4, call.function);
+            SET_GPR_U32(&invocation.context, 5, buffer);
+            SET_GPR_U32(&invocation.context, 6, static_cast<uint32_t>(call.send.size()));
+            SET_GPR_U32(&invocation.context, 7, 0u);
+            SET_GPR_U32(&invocation.context, 29, 0u);
+            SET_GPR_U32(&invocation.context, 31, 0u);
+            const uint32_t receiveSize = call.receiveSize;
+            auto done = std::make_shared<std::function<void(const std::vector<uint8_t> &)>>(std::move(call.done));
+            invocation.onComplete = [rdram, runtime, sid, buffer, receiveSize, done](const R5900Context &completed, R5900Context &)
+            {
+                uint32_t reply = getRegU32(&completed, 2);
+                if (reply == 0u)
+                    reply = buffer;
+                std::vector<uint8_t> bytes(receiveSize, 0u);
+                for (uint32_t i = 0; i < receiveSize; ++i)
+                    if (const uint8_t *b = getConstMemPtr(rdram, reply + i))
+                        bytes[i] = *b;
+                (*done)(bytes);
+                startNextIopToEeCall(rdram, runtime, sid);
+            };
+            runtime->eeScheduler().queueInvocation(std::move(invocation));
+        }
+    }
+
+    bool dispatchIopToEeRpc(uint8_t *rdram,
+                            PS2Runtime *runtime,
+                            uint32_t sid,
+                            uint32_t function,
+                            std::vector<uint8_t> sendData,
+                            uint32_t receiveSize,
+                            std::function<void(const std::vector<uint8_t> &)> done)
+    {
+        if (!rdram || !runtime)
+            return false;
+        uint32_t serverData = 0u, buffer = 0u, callbackBuffer = 0u;
+        if (!findEeRpcServer(rdram, sid, serverData, buffer, callbackBuffer))
+            return false;
+        bool start = false;
+        {
+            std::lock_guard<std::mutex> lock(g_iopToEeMutex);
+            g_iopToEeQueues[sid].push_back(IopToEeCall{function, std::move(sendData), receiveSize, std::move(done)});
+            start = g_iopToEeActive.count(sid) == 0u;
+        }
+        if (start)
+            startNextIopToEeCall(rdram, runtime, sid);
+        static uint32_t s_logged = 0u;
+        if (s_logged++ < 40u)
+            std::cerr << "[rpc:iop->ee] sid=0x" << std::hex << sid << " fn=0x" << function << std::dec
+                      << " recv=" << receiveSize << std::endl;
+        return true;
+    }
 
     void SifStopModule(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -537,14 +767,125 @@ namespace ps2_syscalls
             request.serverBuffer = server ? server->buf : 0u;
             request.sid = sid;
             request.function = rpcNum;
+            {
+                // Diagnostic: each distinct (service, function) once, with caller and send bytes.
+                static std::mutex s_rpcSeenMutex;
+                static std::set<uint64_t> s_rpcSeen;
+                const uint64_t key = (static_cast<uint64_t>(sid) << 32) | rpcNum;
+                bool first = false;
+                {
+                    std::lock_guard<std::mutex> seenLock(s_rpcSeenMutex);
+                    first = s_rpcSeen.size() < 80u && s_rpcSeen.insert(key).second;
+                }
+                static uint32_t s_streamCalls = 0u;
+                if (sid == 0x65686577u && s_streamCalls++ < 600u)
+                {
+                    // Diagnostic: every call to Manhunt's streaming service, raw request words.
+                    uint32_t words[4] = {};
+                    for (uint32_t i = 0; i < 4u; ++i)
+                        if (const uint8_t *b = getConstMemPtr(rdram, sendBuf + i * 4u))
+                            std::memcpy(&words[i], b, 4u);
+                    std::cerr << "[rpc:stream] fn=" << rpcNum << " ra=0x" << std::hex << getRegU32(ctx, 31)
+                              << " send=" << words[0] << " " << words[1] << " " << words[2] << " " << words[3]
+                              << " recvBuf=0x" << receiveBuffer << std::dec << " recv=" << receiveSize << std::endl;
+                }
+                if (first)
+                {
+                    std::string text;
+                    for (uint32_t i = 0; i < std::min<uint32_t>(sendSize, 48u); ++i)
+                    {
+                        const uint8_t *b = getConstMemPtr(rdram, sendBuf + i);
+                        const uint8_t c = b ? *b : 0u;
+                        text += (c >= 0x20u && c < 0x7Fu) ? static_cast<char>(c) : '.';
+                    }
+                    std::cerr << "[rpc:new] sid=0x" << std::hex << sid << " fn=0x" << rpcNum
+                              << " ra=0x" << getRegU32(ctx, 31) << std::dec << " send=" << sendSize
+                              << " recv=" << receiveSize << " data=[" << text << "]" << std::endl;
+                }
+            }
             request.mode = mode;
             request.send = {sendBuf, sendSize};
             request.receive = {receiveBuffer, receiveSize};
             request.endFunction = endFunction;
             request.endParameter = endParameter;
 
+            {
+                std::lock_guard<std::mutex> lock(g_iopRpcMutex);
+                g_lastPendingToken = 0u;
+            }
             iopResult = PS2IopTransport::handleRpc(runtime, rdram, ctx, request);
+            uint64_t pendingToken = 0u;
+            {
+                std::lock_guard<std::mutex> lock(g_iopRpcMutex);
+                pendingToken = g_lastPendingToken;
+                g_lastPendingToken = 0u;
+                if (pendingToken != 0u)
+                    g_pendingIopCalls[pendingToken] = PendingIopCall{clientPtr, completionSemaphore, mode, endFunction, endParameter};
+            }
+            if (pendingToken != 0u)
+            {
+                // The IOP handler is still running on its server thread (it
+                // waits on CD reads, vblanks or the EE). The reply is written
+                // to the receive buffer when it returns; processIopRpcCompletions
+                // then clears busy and wakes this thread or runs the end function.
+                static uint32_t s_pendingLogged = 0u;
+                if (s_pendingLogged++ < 40u)
+                    std::cerr << "[rpc:pending] sid=0x" << std::hex << sid << " fn=0x" << rpcNum
+                              << " mode=" << mode << std::dec << std::endl;
+                setReturnS32(ctx, 0);
+                if ((mode & kSifRpcModeNowait) == 0u)
+                {
+                    runtime->eeScheduler().waitExternal(EeWaitReason::External, kIopRpcWaitType, pendingToken,
+                                                        [](R5900Context &resume)
+                                                        { setReturnS32(&resume, 0); });
+                }
+                return;
+            }
 
+            {
+                // PS2X_RPC_TRACE=12345,65686579: log calls to those services
+                // with their first send and reply words (first 3000 calls).
+                static const std::vector<uint32_t> s_traceSids = []()
+                {
+                    std::vector<uint32_t> list;
+                    if (const char *text = std::getenv("PS2X_RPC_TRACE"))
+                    {
+                        const char *cursor = text;
+                        while (*cursor)
+                        {
+                            char *end = nullptr;
+                            const unsigned long value = std::strtoul(cursor, &end, 16);
+                            if (end == cursor)
+                                break;
+                            list.push_back(static_cast<uint32_t>(value));
+                            cursor = (*end == ',') ? end + 1 : end;
+                        }
+                    }
+                    return list;
+                }();
+                static uint32_t s_traced = 0u;
+                if (!s_traceSids.empty() && s_traced < 3000u &&
+                    std::find(s_traceSids.begin(), s_traceSids.end(), sid) != s_traceSids.end())
+                {
+                    ++s_traced;
+                    auto words = [&](uint32_t address, uint32_t size)
+                    {
+                        std::ostringstream out;
+                        out << std::hex;
+                        for (uint32_t i = 0; i < std::min<uint32_t>(size / 4u, 6u); ++i)
+                        {
+                            uint32_t value = 0u;
+                            if (const uint8_t *b = getConstMemPtr(rdram, address + i * 4u))
+                                std::memcpy(&value, b, 4u);
+                            out << value << " ";
+                        }
+                        return out.str();
+                    };
+                    std::cerr << "[rpc:trace] sid=0x" << std::hex << sid << " fn=0x" << rpcNum << " mode=" << mode
+                              << " ra=0x" << getRegU32(ctx, 31) << std::dec << " send=[" << words(sendBuf, sendSize)
+                              << "] reply=[" << words(receiveBuffer, receiveSize) << "]" << std::endl;
+                }
+            }
             if (iopResult.signalNowaitCompletion &&
                 (mode & kSifRpcModeNowait) != 0u)
             {

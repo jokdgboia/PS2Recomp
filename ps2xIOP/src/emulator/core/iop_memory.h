@@ -10,6 +10,8 @@
 
 namespace ps2x::iop::detail
 {
+    class IopSpu2;
+
     class IopMemory
     {
     public:
@@ -72,6 +74,11 @@ namespace ps2x::iop::detail
 
         [[nodiscard]] static uint32_t physicalAddress(uint32_t address) noexcept;
 
+        // The sound processor's registers (0x1F900000..0x1F9007FF) are 16-bit
+        // and have side effects; once attached they are routed to it, and SPU2
+        // DMA (channels 4 and 7) copies into its sound RAM.
+        void attachSpu2(IopSpu2 *spu2) noexcept { m_spu2 = spu2; }
+
     private:
         [[nodiscard]] uint32_t readHardware32(uint32_t address) const;
         void writeHardware32(uint32_t address, uint32_t value);
@@ -87,5 +94,6 @@ namespace ps2x::iop::detail
         uint32_t m_interruptMask = 0;
         uint32_t m_interruptControl = 1;
         std::optional<DmaStart> m_dmaStart;
+        IopSpu2 *m_spu2 = nullptr;
     };
 }

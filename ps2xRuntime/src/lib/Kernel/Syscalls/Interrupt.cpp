@@ -1,6 +1,8 @@
 #include "Common.h"
 #include "Interrupt.h"
 
+#include <iostream>
+
 namespace ps2_syscalls
 {
     namespace
@@ -12,12 +14,23 @@ namespace ps2_syscalls
             return result;
         }
 
+        // Diagnostic: interrupt enable/disable and handler changes are rare;
+        // log the first 200 with their caller.
+        void logIrqCall(const char *what, bool dmac, R5900Context *ctx)
+        {
+            static uint32_t s_logged = 0u;
+            if (s_logged++ < 200u)
+                std::cerr << "[irq:" << what << "] " << (dmac ? "dmac" : "intc") << " cause=" << getRegU32(ctx, 4)
+                          << " a1=0x" << std::hex << getRegU32(ctx, 5) << " ra=0x" << getRegU32(ctx, 31) << std::dec << std::endl;
+        }
+
         void setCauseEnabled(uint8_t *rdram,
                              R5900Context *ctx,
                              PS2Runtime *runtime,
                              bool dmac,
                              bool enabled)
         {
+            logIrqCall(enabled ? "enable" : "disable", dmac, ctx);
             setReturnS32(ctx,
                          scheduler(rdram, ctx, runtime)
                              .setIrqCauseEnabled(dmac, getRegU32(ctx, 4), enabled));
@@ -28,6 +41,7 @@ namespace ps2_syscalls
                         PS2Runtime *runtime,
                         bool dmac)
         {
+            logIrqCall("add", dmac, ctx);
             const int id = scheduler(rdram, ctx, runtime)
                                .addIrqHandler(dmac,
                                               getRegU32(ctx, 4),
@@ -44,6 +58,7 @@ namespace ps2_syscalls
                            PS2Runtime *runtime,
                            bool dmac)
         {
+            logIrqCall("remove", dmac, ctx);
             setReturnS32(ctx,
                          scheduler(rdram, ctx, runtime)
                              .removeIrqHandler(dmac,

@@ -644,8 +644,44 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     if (!data || sizeBytes < 16 || !m_backend)
         return;
 
+    // Diagnostic: what kinds of GIF data reach the GS (summary every 500 packets).
+    static uint64_t s_diagImageNonzero = 0u;
+    static uint64_t s_diagPackets = 0u, s_diagNative = 0u, s_diagFlg[4] = {0u, 0u, 0u, 0u}, s_diagImageQw = 0u, s_diagBytes = 0u;
+    ++s_diagPackets;
+    s_diagBytes += sizeBytes;
+    for (uint32_t off = 0; off + 16u <= sizeBytes;)
+    {
+        const uint64_t lo = loadLE64(data + off);
+        const uint32_t nl = static_cast<uint32_t>(lo & 0x7FFFu);
+        const uint8_t fl = static_cast<uint8_t>((lo >> 58) & 0x3u);
+        uint32_t nr = static_cast<uint32_t>((lo >> 60) & 0xFu);
+        if (nr == 0u)
+            nr = 16u;
+        ++s_diagFlg[fl];
+        off += 16u;
+        const uint64_t qw = (fl == 0u) ? static_cast<uint64_t>(nl) * nr : (fl == 1u) ? (static_cast<uint64_t>(nl) * nr + 1u) / 2u : nl;
+        if (fl >= 2u)
+        {
+            s_diagImageQw += nl;
+            const uint32_t bytes = static_cast<uint32_t>(std::min<uint64_t>(static_cast<uint64_t>(nl) * 16u, sizeBytes - off));
+            for (uint32_t i = 0; i < bytes; ++i)
+                s_diagImageNonzero += data[off + i] != 0u;
+        }
+        off += static_cast<uint32_t>(std::min<uint64_t>(qw * 16u, sizeBytes - off));
+    }
+    if (s_diagPackets % 16u == 0u && s_diagPackets <= 512u)
+    {
+        std::cerr << "[gif:summary] packets=" << s_diagPackets << " nativeImage=" << s_diagNative
+                  << " tags packed/reglist/image/disabled=" << s_diagFlg[0] << "/" << s_diagFlg[1] << "/"
+                  << s_diagFlg[2] << "/" << s_diagFlg[3] << " imageQw=" << s_diagImageQw << " imageNonzeroBytes=" << s_diagImageNonzero
+                  << " bytes=" << s_diagBytes << std::endl;
+    }
+
     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
+    {
+        ++s_diagNative;
         return;
+    }
 
     PS2_IF_AGRESSIVE_LOGS({
         const uint32_t packetIndex = s_debugGifPacketCount.fetch_add(1, std::memory_order_relaxed);

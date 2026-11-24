@@ -320,10 +320,37 @@ namespace ps2x::iop::detail
         return ok;
     }
 
+    namespace
+    {
+        // Reads a whole ELF image through `read(destination, size)`, which
+        // copies `size` bytes from the start of the image.
+        template <typename ReadFn>
+        bool readElfImage(ReadFn &&read, std::vector<uint8_t> &bytes);
+    }
+
     bool IopModuleLoader::readElfFromGuest(IopHost &host, uint32_t guestAddress, std::vector<uint8_t> &bytes)
     {
+        return readElfImage([&](void *destination, size_t size)
+                            { return host.readGuest(guestAddress, destination, size); },
+                            bytes);
+    }
+
+    // sceSifLoadModuleBuffer takes an IOP address: games allocate IOP memory
+    // (sceSifAllocSysMemory), DMA the module there, then pass that address.
+    bool IopModuleLoader::readElfFromIop(const IopMemory &memory, uint32_t iopAddress, std::vector<uint8_t> &bytes)
+    {
+        return readElfImage([&](void *destination, size_t size)
+                            { return memory.readRam(iopAddress, destination, size); },
+                            bytes);
+    }
+
+    namespace
+    {
+    template <typename ReadFn>
+    bool readElfImage(ReadFn &&read, std::vector<uint8_t> &bytes)
+    {
         Elf32Ehdr header{};
-        if (!host.readGuest(guestAddress, &header, sizeof(header)) || !validElfHeader(header))
+        if (!read(&header, sizeof(header)) || !validElfHeader(header))
             return false;
 
         uint64_t required = sizeof(header);
@@ -334,7 +361,7 @@ namespace ps2x::iop::detail
             return false; // Should we log an error here? TODO check later
 
         bytes.resize(static_cast<size_t>(required));
-        if (!host.readGuest(guestAddress, bytes.data(), bytes.size()))
+        if (!read(bytes.data(), bytes.size()))
             return false;
 
         if (header.shnum != 0u && header.shentsize >= sizeof(Elf32Shdr))
@@ -364,7 +391,8 @@ namespace ps2x::iop::detail
             return false;
 
         bytes.resize(static_cast<size_t>(required));
-        return host.readGuest(guestAddress, bytes.data(), bytes.size());
+        return read(bytes.data(), bytes.size());
+    }
     }
 
     IopImageLoadResult IopModuleLoader::load(std::span<const uint8_t> image, IopMemory &memory, uint32_t moduleCursor)

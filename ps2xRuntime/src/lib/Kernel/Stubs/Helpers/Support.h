@@ -1,3 +1,9 @@
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include <unordered_map>
+#include <mutex>
+#include <fstream>
 #include <algorithm>
 #include <cctype>
 
@@ -322,6 +328,115 @@ namespace
         }
     }
 
+    // Real disc position of a file, read from the disc image's ISO9660
+    // directory. With an image loaded, every reader must agree on sector
+    // numbers: the EE's sceCdRead and the IOP's cdvdman (streaming modules
+    // read movies and audio there by the LSN sceCdSearchFile returned).
+    bool findIsoExtent(const std::filesystem::path &image, const std::string &ps2Path,
+                       uint32_t &lbnOut, uint32_t &sizeOut)
+    {
+        static std::mutex s_isoMutex;
+        static std::filesystem::path s_isoPath;
+        static std::unordered_map<uint32_t, std::vector<uint8_t>> s_dirCache;   // extent -> directory bytes
+        static uint32_t s_rootLbn = 0u, s_rootSize = 0u;
+        std::lock_guard<std::mutex> lock(s_isoMutex);
+
+        std::ifstream file(image, std::ios::binary);
+        if (!file)
+            return false;
+        auto readBytes = [&](uint64_t offset, uint32_t size, std::vector<uint8_t> &out)
+        {
+            out.assign(size, 0u);
+            file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            file.read(reinterpret_cast<char *>(out.data()), static_cast<std::streamsize>(size));
+            return file.good() || file.gcount() == static_cast<std::streamsize>(size);
+        };
+        auto le32 = [](const uint8_t *p)
+        { return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24); };
+
+        if (s_isoPath != image)
+        {
+            std::vector<uint8_t> pvd;
+            if (!readBytes(16ull * kCdSectorSize, kCdSectorSize, pvd) || pvd[0] != 1u || std::memcmp(pvd.data() + 1, "CD001", 5) != 0)
+                return false;
+            s_rootLbn = le32(pvd.data() + 156 + 2);
+            s_rootSize = le32(pvd.data() + 156 + 10);
+            s_dirCache.clear();
+            s_isoPath = image;
+        }
+
+        // Split "\GLOBAL\MPEG\TITLES_N.PSS;1" (or with / or a device prefix) into upper-case parts.
+        std::string path = ps2Path;
+        const size_t colon = path.find(':');
+        if (colon != std::string::npos)
+            path = path.substr(colon + 1u);
+        std::vector<std::string> parts;
+        std::string part;
+        for (char c : path + "\\")
+        {
+            if (c == '\\' || c == '/')
+            {
+                if (!part.empty())
+                    parts.push_back(part);
+                part.clear();
+            }
+            else
+                part += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        }
+        if (parts.empty())
+            return false;
+        const size_t semicolon = parts.back().find(';');
+        if (semicolon != std::string::npos)
+            parts.back().erase(semicolon);
+
+        uint32_t dirLbn = s_rootLbn, dirSize = s_rootSize;
+        for (size_t i = 0; i < parts.size(); ++i)
+        {
+            auto cached = s_dirCache.find(dirLbn);
+            if (cached == s_dirCache.end())
+            {
+                std::vector<uint8_t> bytes;
+                if (dirSize == 0u || dirSize > (8u << 20) || !readBytes(static_cast<uint64_t>(dirLbn) * kCdSectorSize, dirSize, bytes))
+                    return false;
+                cached = s_dirCache.emplace(dirLbn, std::move(bytes)).first;
+            }
+            const std::vector<uint8_t> &dir = cached->second;
+            bool found = false;
+            for (size_t pos = 0; pos < dir.size();)
+            {
+                const uint8_t length = dir[pos];
+                if (length == 0u)   // records never span sectors: skip to the next one
+                {
+                    pos = (pos / kCdSectorSize + 1u) * kCdSectorSize;
+                    continue;
+                }
+                if (pos + 33u > dir.size() || pos + length > dir.size())
+                    break;
+                const uint8_t nameLength = dir[pos + 32u];
+                std::string name(reinterpret_cast<const char *>(dir.data() + pos + 33u), nameLength);
+                const size_t version = name.find(';');
+                if (version != std::string::npos)
+                    name.erase(version);
+                for (char &c : name)
+                    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                const bool isDir = (dir[pos + 25u] & 2u) != 0u;
+                if (name == parts[i] && isDir == (i + 1u < parts.size()))
+                {
+                    dirLbn = le32(dir.data() + pos + 2u);
+                    dirSize = le32(dir.data() + pos + 10u);
+                    found = true;
+                    break;
+                }
+                pos += length;
+            }
+            if (!found)
+                return false;
+        }
+        lbnOut = dirLbn;
+        sizeOut = dirSize;
+        return true;
+    }
+
     bool registerCdFile(const std::string &ps2Path, CdFileEntry &entryOut)
     {
         const std::string key = cdPathKey(ps2Path);
@@ -389,10 +504,18 @@ namespace
         CdFileEntry entry;
         entry.hostPath = path;
         entry.sizeBytes = static_cast<uint32_t>(std::min<uint64_t>(sizeBytes, 0xFFFFFFFFu));
-        entry.baseLbn = g_nextPseudoLbn;
         entry.sectors = sectorsForBytes(sizeBytes);
-
-        g_nextPseudoLbn += entry.sectors + 1;
+        uint32_t isoLbn = 0u, isoSize = 0u;
+        const std::filesystem::path image = getCdImagePath();
+        if (!image.empty() && findIsoExtent(image, ps2Path, isoLbn, isoSize))
+        {
+            entry.baseLbn = isoLbn;   // the file's real place on the disc
+        }
+        else
+        {
+            entry.baseLbn = g_nextPseudoLbn;
+            g_nextPseudoLbn += entry.sectors + 1;
+        }
         g_cdFilesByKey.emplace(key, entry);
         entryOut = entry;
         g_lastCdError = 0;
@@ -432,7 +555,25 @@ namespace
         return true;
     }
 
+    bool readCdSectorsImpl(uint32_t lbn, uint32_t sectors, uint8_t *dst, size_t byteCount);
+
+    // Diagnostic wrapper: log the first reads (sector, count, first bytes).
     bool readCdSectors(uint32_t lbn, uint32_t sectors, uint8_t *dst, size_t byteCount)
+    {
+        const bool ok = readCdSectorsImpl(lbn, sectors, dst, byteCount);
+        static uint32_t s_traceCount = 0u;
+        if (s_traceCount++ < 60u)
+        {
+            char head[40] = {};
+            for (size_t i = 0; i < 16u && i < byteCount; ++i)
+                std::snprintf(head + i * 2, 3, "%02x", dst[i]);
+            std::cerr << "[cdread:ee] lbn=0x" << std::hex << lbn << " sectors=" << std::dec << sectors
+                      << " ok=" << ok << " head=" << head << std::endl;
+        }
+        return ok;
+    }
+
+    bool readCdSectorsImpl(uint32_t lbn, uint32_t sectors, uint8_t *dst, size_t byteCount)
     {
         for (const auto &[key, entry] : g_cdFilesByKey)
         {
@@ -1423,6 +1564,42 @@ namespace
                                                               << " w2=0x" << w2
                                                               << " w3=0x" << w3
                                                               << std::dec << std::endl);
+                        // Diagnostic: the first tags of the chain, as id:qwc@addr (+irq).
+                        std::ostringstream walk;
+                        uint32_t at = tadr;
+                        for (int n = 0; n < 12; ++n)
+                        {
+                            const uint8_t *p = getConstMemPtr(rdram, at);
+                            if (!p)
+                                break;
+                            uint64_t t = 0u;
+                            std::memcpy(&t, p, sizeof(t));
+                            const uint32_t q = static_cast<uint32_t>(t & 0xFFFFu), id = static_cast<uint32_t>((t >> 28u) & 7u);
+                            const uint32_t a = static_cast<uint32_t>((t >> 32u) & 0x7FFFFFFFu);
+                            walk << ' ' << id << ':' << std::hex << q << '@' << a << std::dec << (((t >> 31u) & 1u) ? "!irq" : "");
+                            if (id == 1u)
+                                at = at + 16u + q * 16u;
+                            else if (id == 2u)
+                                at = a;
+                            else if (id == 3u || id == 4u)
+                                at = at + 16u;
+                            else
+                                break;
+                        }
+                        RUNTIME_LOG("[sceDmaSend:chain] tadr=0x" << std::hex << tadr << std::dec << walk.str() << std::endl);
+                        // ...and the first 8 quadwords after the first tag (GIF tags / register data).
+                        std::ostringstream qws;
+                        for (uint32_t i = 1; i <= 8u; ++i)
+                        {
+                            const uint8_t *p = getConstMemPtr(rdram, tadr + i * 16u);
+                            if (!p)
+                                break;
+                            uint64_t lo = 0u, hi = 0u;
+                            std::memcpy(&lo, p, 8);
+                            std::memcpy(&hi, p + 8, 8);
+                            qws << " [" << std::hex << hi << ':' << lo << ']';
+                        }
+                        RUNTIME_LOG("[sceDmaSend:data] tadr=0x" << std::hex << tadr << std::dec << qws.str() << std::endl);
                     }
                 }
                 ++g_dmaStubLogCount;
@@ -1878,6 +2055,8 @@ namespace
     {
         if (!runtime || !runtime->syncCoreSubsystems())
             return;
+        if (g_ps2GsSyncHook)
+            g_ps2GsSyncHook(); // a flip: finish the drawing queued before it
         auto &regs = runtime->memory().gs();
         regs.pmode = env.pmode;
         regs.smode2 = env.smode2;
@@ -1892,6 +2071,8 @@ namespace
     {
         if (!runtime || !pairs || !runtime->syncCoreSubsystems())
             return;
+        if (g_ps2GsSyncHook)
+            g_ps2GsSyncHook();
         for (size_t i = 0; i < pairCount; ++i)
         {
             runtime->gs().writeRegister(static_cast<uint8_t>(pairs[i].reg & 0xFFu), pairs[i].value);

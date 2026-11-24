@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "iop_cdvd.h"
 
 #include "../core/iop_cpu.h"
@@ -270,6 +271,12 @@ namespace ps2x::iop::detail
 
             case 11: // sceCdSync
                 cpu.gpr[2] = 0u;
+                return true;
+
+            case 14: // sceCdTrayReq(mode, *traycnt): tray closed, disc not changed
+                if (a1 != 0u)
+                    memory.write32(a1, 0u);
+                cpu.gpr[2] = 1u;
                 return true;
 
             case 12: // sceCdGetDiskType
@@ -594,13 +601,123 @@ namespace ps2x::iop::detail
             return &nodes[current];
         }
 
+        bool findInImage(const std::string &guestPath, uint32_t &lsnOut, uint32_t &sizeOut)
+        {
+            const std::string imagePath = host.hostPath(HostPathKind::CdImage);
+            if (imagePath.empty())
+                return false;
+            if (imageHandle == 0u)
+                imageHandle = host.openHostFile(imagePath);
+            if (imageHandle == 0u)
+                return false;
+            auto readAt = [&](uint64_t offset, std::vector<uint8_t> &out, size_t size)
+            {
+                out.assign(size, 0u);
+                size_t got = 0u;
+                return host.readHostFile(imageHandle, offset, out.data(), size, got) && got == size;
+            };
+            auto le32 = [](const uint8_t *p)
+            { return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24); };
+
+            std::vector<uint8_t> pvd;
+            if (!readAt(16ull * kSectorSize, pvd, kSectorSize) || pvd[0] != 1u || std::memcmp(pvd.data() + 1, "CD001", 5) != 0)
+                return false;
+            uint32_t dirLsn = le32(pvd.data() + 156 + 2), dirSize = le32(pvd.data() + 156 + 10);
+
+            std::string path = guestPath;
+            const size_t colon = path.find(':');
+            if (colon != std::string::npos)
+                path = path.substr(colon + 1u);
+            std::vector<std::string> parts;
+            std::string part;
+            for (char c : path + "/")
+            {
+                if (c == '\\' || c == '/')
+                {
+                    if (!part.empty())
+                        parts.push_back(part);
+                    part.clear();
+                }
+                else
+                    part += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            }
+            if (parts.empty())
+                return false;
+            if (const size_t semi = parts.back().find(';'); semi != std::string::npos)
+                parts.back().erase(semi);
+
+            for (size_t i = 0; i < parts.size(); ++i)
+            {
+                std::vector<uint8_t> dir;
+                if (dirSize == 0u || dirSize > (8u << 20) || !readAt(static_cast<uint64_t>(dirLsn) * kSectorSize, dir, dirSize))
+                    return false;
+                bool found = false;
+                for (size_t pos = 0; pos < dir.size();)
+                {
+                    const uint8_t length = dir[pos];
+                    if (length == 0u)
+                    {
+                        pos = (pos / kSectorSize + 1u) * kSectorSize;
+                        continue;
+                    }
+                    if (pos + 33u > dir.size() || pos + length > dir.size())
+                        break;
+                    std::string name(reinterpret_cast<const char *>(dir.data() + pos + 33u), dir[pos + 32u]);
+                    if (const size_t semi = name.find(';'); semi != std::string::npos)
+                        name.erase(semi);
+                    for (char &c : name)
+                        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                    const bool isDir = (dir[pos + 25u] & 2u) != 0u;
+                    if (name == parts[i] && isDir == (i + 1u < parts.size()))
+                    {
+                        dirLsn = le32(dir.data() + pos + 2u);
+                        dirSize = le32(dir.data() + pos + 10u);
+                        found = true;
+                        break;
+                    }
+                    pos += length;
+                }
+                if (!found)
+                    return false;
+            }
+            lsnOut = dirLsn;
+            sizeOut = dirSize;
+            return true;
+        }
+
         bool searchFile(uint32_t resultAddress, uint32_t nameAddress)
         {
             if (resultAddress == 0u || nameAddress == 0u)
                 return false;
 
             const std::string guestPath = memory.readString(nameAddress, 1024u);
-            IsoNode *node = findVirtualIsoNode(guestPath);
+            static uint32_t s_searchLogs = 0u;
+
+            // With a disc image, answer from its own ISO9660 directory so the
+            // LSN matches what readSectors() reads from that image.
+            uint32_t imageLsn = 0u, imageSize = 0u;
+            if (findInImage(guestPath, imageLsn, imageSize))
+            {
+                if (s_searchLogs++ < 20u)
+                    std::fprintf(stderr, "[cdvd:search] \"%s\" -> image lsn=0x%x size=%u\n", guestPath.c_str(), imageLsn, imageSize);
+                std::array<uint8_t, 32u> result{};
+                writeLe32(result.data(), imageLsn);
+                writeLe32(result.data() + 4u, imageSize);
+                std::string leaf = guestPath;
+                const size_t slash = leaf.find_last_of("\\/:");
+                if (slash != std::string::npos)
+                    leaf = leaf.substr(slash + 1u);
+                std::memcpy(result.data() + 8u, leaf.data(), std::min<size_t>(16u, leaf.size()));
+                return memory.writeRam(resultAddress, result.data(), result.size());
+            }
+
+            // Sony's IOP sceCdSearchFile takes bare disc paths ("\\DIR\\FILE;1").
+            std::string virtualPath = guestPath;
+            if (!virtualPath.empty() && guestPath.find(':') == std::string::npos)
+                virtualPath = "cdrom0:" + virtualPath;
+            IsoNode *node = findVirtualIsoNode(virtualPath);
+            if (s_searchLogs++ < 20u)
+                std::fprintf(stderr, "[cdvd:search] \"%s\" -> virtual %s\n", guestPath.c_str(), node ? "found" : "NOT FOUND");
             if (!node)
                 return false;
 
@@ -653,16 +770,33 @@ namespace ps2x::iop::detail
 
         bool readSectors(uint32_t lsn, uint32_t sectors, uint32_t destination)
         {
+            static uint32_t s_traceCount = 0u;
+            const bool movieSectors = lsn >= 0xfa0u && lsn < 0xfa0u + 0x8299u;   // TITLES_N.PSS streaming
+            if (!movieSectors && s_traceCount++ < 60u)
+                std::fprintf(stderr, "[cdread:iop] lsn=0x%x sectors=%u dest=0x%x\n", lsn, sectors, destination);
             if (sectors == 0u)
             {
                 lastError = kCdvdErrorNone;
                 return true;
             }
             const uint64_t byteCount64 = static_cast<uint64_t>(sectors) * kSectorSize;
-            if (byteCount64 > IopMemory::RamSize || !memory.ownsRamRange(destination, static_cast<size_t>(byteCount64)))
+            const uint32_t physical = IopMemory::physicalAddress(destination);
+            if (byteCount64 > IopMemory::RamSize || physical > IopMemory::RamSize ||
+                byteCount64 > IopMemory::RamSize - physical)
             {
                 lastError = kCdvdErrorRead;
                 return false;
+            }
+            // Real CD DMA writes whole sectors wherever it is pointed. Games
+            // rely on that: Manhunt's sound driver reads its 81-sector bank
+            // table into module BSS and the last sector runs 484 bytes past
+            // the module's end. Only RAM bounds are enforced here.
+            if (!memory.ownsRamRange(destination, static_cast<size_t>(byteCount64)))
+            {
+                static uint32_t s_unownedReports = 0u;
+                if (s_unownedReports++ < 8u)
+                    std::fprintf(stderr, "[cdread:iop] lsn=0x%x sectors=%u dest=0x%x reaches unallocated IOP memory (allowed)\n",
+                                 lsn, sectors, destination);
             }
             const size_t byteCount = static_cast<size_t>(byteCount64);
             std::vector<uint8_t> bytes(byteCount, 0u);

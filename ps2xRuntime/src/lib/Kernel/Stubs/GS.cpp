@@ -5,6 +5,8 @@
 #include "runtime/gs/ps2_gs_psmct16.h"
 #include "runtime/ee_scheduler.h"
 
+extern void (*g_ps2GsSyncHook)();
+
 namespace ps2_stubs
 {
     namespace
@@ -114,11 +116,23 @@ namespace ps2_stubs
                 return;
             }
 
+            if (g_ps2GsSyncHook)
+                g_ps2GsSyncHook();
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.testa.reg & 0xFFu), clear.testa.value);
+            if (g_ps2GsSyncHook)
+                g_ps2GsSyncHook();
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.prim.reg & 0xFFu), clear.prim.value);
+            if (g_ps2GsSyncHook)
+                g_ps2GsSyncHook();
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.rgbaq.reg & 0xFFu), clear.rgbaq.value);
+            if (g_ps2GsSyncHook)
+                g_ps2GsSyncHook();
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.xyz2a.reg & 0xFFu), clear.xyz2a.value);
+            if (g_ps2GsSyncHook)
+                g_ps2GsSyncHook();
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.xyz2b.reg & 0xFFu), clear.xyz2b.value);
+            if (g_ps2GsSyncHook)
+                g_ps2GsSyncHook();
             runtime->gs().writeRegister(static_cast<uint8_t>(clear.testb.reg & 0xFFu), clear.testb.value);
         }
 
@@ -745,6 +759,8 @@ namespace ps2_stubs
         mem.processPendingTransfers();
 
         ps2TraceGuestRangeWrite(rdram, dstAddr, totalImageBytes, "sceGsExecStoreImage", ctx);
+        if (g_ps2GsSyncHook)
+            g_ps2GsSyncHook();
         runtime->gs().consumeLocalToHostBytes(dst, totalImageBytes);
         runtime->guestFree(pktAddr);
 
@@ -1167,6 +1183,8 @@ namespace ps2_stubs
             if (hasSeededGsClearPacket(db.clear0))
             {
                 const uint32_t clearContext = static_cast<uint32_t>((db.clear0.prim.value >> 9) & 0x1u);
+                if (g_ps2GsSyncHook)
+                    g_ps2GsSyncHook();
                 runtime->gs().clearFramebufferContext(clearContext, static_cast<uint32_t>(db.clear0.rgbaq.value));
             }
             applyGsClearPacket(runtime, db.clear0);
@@ -1178,6 +1196,8 @@ namespace ps2_stubs
             if (hasSeededGsClearPacket(db.clear1))
             {
                 const uint32_t clearContext = static_cast<uint32_t>((db.clear1.prim.value >> 9) & 0x1u);
+                if (g_ps2GsSyncHook)
+                    g_ps2GsSyncHook();
                 runtime->gs().clearFramebufferContext(clearContext, static_cast<uint32_t>(db.clear1.rgbaq.value));
             }
             applyGsClearPacket(runtime, db.clear1);

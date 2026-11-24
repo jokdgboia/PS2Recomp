@@ -1,4 +1,5 @@
 #include "iop_memory.h"
+#include "iop_spu2.h"
 
 #include <algorithm>
 #include <cstring>
@@ -51,6 +52,11 @@ namespace ps2x::iop::detail
             return m_ram[phys];
         if (phys >= ScratchBase && phys < ScratchBase + ScratchSize)
             return m_scratch[phys - ScratchBase];
+        if (m_spu2 && IopSpu2::owns(phys))
+        {
+            const uint16_t half = m_spu2->read16(phys & ~1u);
+            return static_cast<uint8_t>((phys & 1u) ? (half >> 8u) : half);
+        }
         const uint32_t value = readHardware32(phys & ~3u);
         return static_cast<uint8_t>(value >> ((phys & 3u) * 8u));
     }
@@ -64,6 +70,8 @@ namespace ps2x::iop::detail
             std::memcpy(&value, m_ram.data() + phys, sizeof(value));
             return value;
         }
+        if (m_spu2 && IopSpu2::owns(phys) && (phys & 1u) == 0u)
+            return m_spu2->read16(phys);
         return static_cast<uint16_t>(read8(address) | (static_cast<uint16_t>(read8(address + 1u)) << 8u));
     }
 
@@ -82,6 +90,9 @@ namespace ps2x::iop::detail
             std::memcpy(&value, m_scratch.data() + (phys - ScratchBase), sizeof(value));
             return value;
         }
+        if (m_spu2 && IopSpu2::owns(phys) && (phys & 1u) == 0u)
+            return static_cast<uint32_t>(m_spu2->read16(phys)) |
+                   (static_cast<uint32_t>(m_spu2->read16(phys + 2u)) << 16u);
         if ((phys & 3u) == 0u && isHardwareAddress(phys))
             return readHardware32(phys);
 
@@ -105,6 +116,15 @@ namespace ps2x::iop::detail
             m_scratch[phys - ScratchBase] = value;
             return;
         }
+        if (m_spu2 && IopSpu2::owns(phys))
+        {
+            const uint32_t aligned16 = phys & ~1u;
+            uint16_t half = m_spu2->read16(aligned16);
+            half = (phys & 1u) ? static_cast<uint16_t>((half & 0x00FFu) | (value << 8u))
+                               : static_cast<uint16_t>((half & 0xFF00u) | value);
+            m_spu2->write16(aligned16, half);
+            return;
+        }
         const uint32_t aligned = phys & ~3u;
         uint32_t current = readHardware32(aligned);
         const uint32_t shift = (phys & 3u) * 8u;
@@ -119,6 +139,11 @@ namespace ps2x::iop::detail
         {
             std::memcpy(m_ram.data() + phys, &value, sizeof(value));
             markOwned(phys, sizeof(value));
+            return;
+        }
+        if (m_spu2 && IopSpu2::owns(phys) && (phys & 1u) == 0u)
+        {
+            m_spu2->write16(phys, value);
             return;
         }
         write8(address, static_cast<uint8_t>(value));
@@ -137,6 +162,12 @@ namespace ps2x::iop::detail
         if ((phys & 3u) == 0u && phys >= ScratchBase && phys + 3u < ScratchBase + ScratchSize)
         {
             std::memcpy(m_scratch.data() + (phys - ScratchBase), &value, sizeof(value));
+            return;
+        }
+        if (m_spu2 && IopSpu2::owns(phys) && (phys & 1u) == 0u)
+        {
+            m_spu2->write16(phys, static_cast<uint16_t>(value));
+            m_spu2->write16(phys + 2u, static_cast<uint16_t>(value >> 16u));
             return;
         }
         if ((phys & 3u) == 0u)
@@ -252,6 +283,26 @@ namespace ps2x::iop::detail
 
         const bool secondCore = address == kDmaSpu1Chcr;
         m_hardware[address] = value & ~kDmaStart;
+
+        if (m_spu2)
+        {
+            // Move the data now (MADR at CHCR-8, BCR at CHCR-4); the completion
+            // interrupt still follows after the modelled transfer time below.
+            const uint32_t madr = physicalAddress(m_hardware[address - 8u]);
+            const uint32_t bcr = m_hardware[address - 4u];
+            const uint64_t bytes = static_cast<uint64_t>(std::max<uint32_t>(bcr & 0xFFFFu, 1u)) *
+                                   std::max<uint32_t>(bcr >> 16u, 1u) * 4u;
+            if (madr < RamSize && bytes <= RamSize - madr)
+            {
+                if ((value & 1u) != 0u)
+                    m_spu2->dmaWrite(secondCore ? 1 : 0, m_ram.data() + madr, static_cast<uint32_t>(bytes));
+                else
+                {
+                    m_spu2->dmaRead(secondCore ? 1 : 0, m_ram.data() + madr, static_cast<uint32_t>(bytes));
+                    markOwned(madr, static_cast<size_t>(bytes));
+                }
+            }
+        }
 
         const uint32_t statusAddress = 0x1F900344u + (secondCore ? 0x400u : 0u);
         const uint32_t alignedStatus = statusAddress & ~3u;

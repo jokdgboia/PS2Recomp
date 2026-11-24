@@ -393,8 +393,19 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_core.cpp
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
+    src/lib/vu/ps2_vu1_aot.cpp
     src/lib/games_database.cpp
 )
+
+# Ahead-of-time translated VU1 blocks (tools/vu1_aot.py writes them; they are
+# generated from the game, so not in git). Without them, an empty block table.
+file(GLOB VU1_AOT_SRC_FILES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu/aot/*.cpp"
+)
+if(NOT VU1_AOT_SRC_FILES)
+    set(VU1_AOT_SRC_FILES "${CMAKE_CURRENT_SOURCE_DIR}/src/lib/vu/vu1aot_index_empty.cpp")
+endif()
+target_sources(ps2_runtime PRIVATE ${VU1_AOT_SRC_FILES})
 
 if(PS2X_ENABLE_RUNTIME_LOGS)
     target_compile_definitions(ps2_runtime PUBLIC
@@ -405,6 +416,14 @@ endif()
 if(PS2X_ENABLE_AGRESSIVE_LOGS)
     target_compile_definitions(ps2_runtime PUBLIC
         AGRESSIVE_LOGS=1
+    )
+endif()
+
+# Every guest function's enter/exit, flushed to ps2_log.txt: hundreds of MB a
+# minute once a game is running, and slow. Separate from the logs above.
+option(PS2X_ENABLE_FUNCTION_TRACE "Trace every recompiled function call to ps2_log.txt" OFF)
+if(PS2X_ENABLE_AGRESSIVE_LOGS AND PS2X_ENABLE_FUNCTION_TRACE)
+    target_compile_definitions(ps2_runtime PUBLIC
         PS2_FUNCTION_LOG_TRACKER=1
     )
 endif()

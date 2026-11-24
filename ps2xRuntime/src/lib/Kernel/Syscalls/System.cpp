@@ -468,6 +468,9 @@ namespace ps2_syscalls
         setReturnS32(ctx, 0);
     }
 
+    // Bottom of the main thread's stack when SetupThread placed it at the end of RAM.
+    static uint32_t g_mainStackBottom = 0u;
+
     // 0x3C SetupThread
     // args: $a0 = gp, $a1 = stack, $a2 = stack_size, $a3 = args, $t0 = root_func
     void SetupThread(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -489,24 +492,15 @@ namespace ps2_syscalls
         const uint32_t stackSize = stackSizeSigned > 0
                                        ? static_cast<uint32_t>(stackSizeSigned)
                                        : 0u;
+        uint32_t stackBottom = 0u;
         if (stack == 0xFFFFFFFFu)
         {
-            if (stackSizeSigned > 0)
-            {
-                const uint32_t requestedSize = static_cast<uint32_t>(stackSizeSigned);
-                if (requestedSize < PS2_RAM_SIZE)
-                {
-                    sp = PS2_RAM_SIZE - requestedSize;
-                }
-                else
-                {
-                    sp = PS2_RAM_SIZE;
-                }
-            }
-            else
-            {
-                sp = PS2_RAM_SIZE;
-            }
+            // Like the PS2 kernel: the stack occupies the last stack_size bytes
+            // of RAM and sp starts at the top. The heap ends at its bottom.
+            const uint32_t requestedSize = stackSizeSigned > 0 ? static_cast<uint32_t>(stackSizeSigned) : 0u;
+            stackBottom = (requestedSize < PS2_RAM_SIZE) ? PS2_RAM_SIZE - requestedSize : 0u;
+            sp = PS2_RAM_SIZE - 0x10u;
+            g_mainStackBottom = stackBottom;
         }
         else if (stack != 0u)
         {
@@ -523,7 +517,7 @@ namespace ps2_syscalls
         sp &= ~0xFu;
         if (stack == 0xFFFFFFFFu)
         {
-            initialStack = sp;
+            initialStack = stackBottom;
         }
         else if (stack != 0u)
         {
@@ -542,8 +536,9 @@ namespace ps2_syscalls
 
         const uint32_t heapBase = (heapBaseRaw + 0xFu) & ~0xFu;
 
-        // Silent Hill and other games often pass -1 (0xFFFFFFFF) to mean "rest of RAM".
-        static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
+        // Silent Hill and other games often pass -1 (0xFFFFFFFF) to mean "rest of
+        // RAM": up to the main thread's stack, as on the PS2.
+        const uint32_t kDefaultGuestHeapEnd = g_mainStackBottom != 0u ? g_mainStackBottom : 0x01F00000u;
         uint32_t heapLimit = kDefaultGuestHeapEnd;
 
         if (heapSize != 0u && heapSize != 0xFFFFFFFFu)

@@ -1,6 +1,12 @@
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+
+// Path of the packet being processed (diagnostics; read by GS upload probes).
+uint8_t g_gifCurrentPath = 0;
 
 GifArbiter::GifArbiter(ProcessPacketFn processFn)
     : m_processFn(std::move(processFn))
@@ -23,6 +29,32 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
 {
     if (!data || sizeBytes < 16 || !m_processFn)
         return;
+
+    // PS2X_GIFSTATS=1: every 2 s, print how many packets and image (texture
+    // upload) packets each GIF path carried.
+    {
+        static const bool s_stats = std::getenv("PS2X_GIFSTATS") != nullptr;
+        if (s_stats)
+        {
+            static uint64_t s_packets[4] = {}, s_images[4] = {};
+            static auto s_last = std::chrono::steady_clock::now();
+            const unsigned index = static_cast<unsigned>(pathId) & 3u;
+            ++s_packets[index];
+            if (isImagePacket(data, sizeBytes))
+                ++s_images[index];
+            const auto now = std::chrono::steady_clock::now();
+            if (now - s_last >= std::chrono::seconds(2))
+            {
+                s_last = now;
+                std::fprintf(stderr, "[gifstats] path1 %llu (images %llu)  path2 %llu (images %llu)  path3 %llu (images %llu)\n",
+                             (unsigned long long)s_packets[1], (unsigned long long)s_images[1],
+                             (unsigned long long)s_packets[2], (unsigned long long)s_images[2],
+                             (unsigned long long)s_packets[3], (unsigned long long)s_images[3]);
+                for (int i = 0; i < 4; ++i)
+                    s_packets[i] = s_images[i] = 0;
+            }
+        }
+    }
 
     GifArbiterPacket pkt;
     pkt.pathId = pathId;
@@ -57,6 +89,7 @@ void GifArbiter::drain()
         auto &pkt = m_queue[i];
         if (!pkt.data.empty())
         {
+            g_gifCurrentPath = static_cast<uint8_t>(pkt.pathId); // diagnostics only
             m_processFn(pkt.data.data(), static_cast<uint32_t>(pkt.data.size()));
         }
     }

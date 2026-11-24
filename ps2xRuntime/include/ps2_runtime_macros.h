@@ -715,8 +715,19 @@ inline __m128i ps2_psubsw(__m128i a, __m128i b)
 #define PS2_PCEQB(a, b) _mm_cmpeq_epi8((__m128i)(a), (__m128i)(b))
 
 // Packed Absolute (PABS)
-#define PS2_PABSW(a) _mm_abs_epi32((__m128i)(a))
-#define PS2_PABSH(a) _mm_abs_epi16((__m128i)(a))
+// The EE saturates: PABSW(0x80000000) = 0x7FFFFFFF, PABSH(0x8000) = 0x7FFF.
+inline __m128i ps2_pabsw(__m128i a)
+{
+    const __m128i abs = _mm_abs_epi32(a);
+    return _mm_xor_si128(abs, _mm_cmpeq_epi32(abs, _mm_set1_epi32(INT32_MIN)));
+}
+inline __m128i ps2_pabsh(__m128i a)
+{
+    const __m128i abs = _mm_abs_epi16(a);
+    return _mm_xor_si128(abs, _mm_cmpeq_epi16(abs, _mm_set1_epi16(INT16_MIN)));
+}
+#define PS2_PABSW(a) ps2_pabsw((__m128i)(a))
+#define PS2_PABSH(a) ps2_pabsh((__m128i)(a))
 #define PS2_PABSB(a) _mm_abs_epi8((__m128i)(a))
 
 // Packed Pack (PPAC) - Packs larger elements into smaller ones
@@ -766,16 +777,44 @@ inline __m128i ps2_ppacb(__m128i rs, __m128i rt)
 #define PS2_PPACB(a, b) ps2_ppacb((__m128i)(a), (__m128i)(b))
 
 // Packed Interleave (PINT)
-#define PS2_PINTH(a, b) _mm_unpacklo_epi16(_mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)))
-#define PS2_PINTEH(a, b) _mm_unpackhi_epi16(_mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)))
+// PINTH rd, rs, rt: rt's low four halfwords interleaved with rs's high four:
+// {rt.h0, rs.h4, rt.h1, rs.h5, rt.h2, rs.h6, rt.h3, rs.h7}.
+#define PS2_PINTH(rs, rt) _mm_unpacklo_epi16((__m128i)(rt), _mm_unpackhi_epi64((__m128i)(rs), (__m128i)(rs)))
+// PINTEH rd, rs, rt: the even halfwords of both, interleaved:
+// {rt.h0, rs.h0, rt.h2, rs.h2, rt.h4, rs.h4, rt.h6, rs.h6}.
+#define PS2_PINTEH(rs, rt) _mm_or_si128(_mm_and_si128((__m128i)(rt), _mm_set1_epi32(0x0000FFFF)), _mm_slli_epi32((__m128i)(rs), 16))
 
 // Packed Multiply-Add (PMADD)
 #define PS2_PMADDW(a, b) _mm_add_epi32(_mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(1, 0, 3, 2)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(1, 0, 3, 2))), _mm_mullo_epi32(_mm_shuffle_epi32((__m128i)(a), _MM_SHUFFLE(3, 2, 1, 0)), _mm_shuffle_epi32((__m128i)(b), _MM_SHUFFLE(3, 2, 1, 0))))
 
-// Packed Variable Shifts
-#define PS2_PSLLVW(a, b) _mm_custom_sllv_epi32((__m128i)(a), (__m128i)(b))
-#define PS2_PSRLVW(a, b) _mm_custom_srlv_epi32((__m128i)(a), (__m128i)(b))
-#define PS2_PSRAVW(a, b) _mm_custom_srav_epi32((__m128i)(a), (__m128i)(b))
+// Packed Variable Shifts. PSLLVW/PSRLVW/PSRAVW rd, rt, rs shift words 0 and 2
+// of rt by the low five bits of rs's words 0 and 2, and sign-extend each
+// 32-bit result to fill its doubleword. The translator passes (rs, rt).
+inline __m128i ps2_pshiftvw(__m128i rs, __m128i rt, int kind)
+{
+    alignas(16) uint32_t s[4];
+    alignas(16) uint32_t t[4];
+    _mm_store_si128((__m128i *)s, rs);
+    _mm_store_si128((__m128i *)t, rt);
+    int64_t out[2];
+    for (int lane = 0; lane < 2; ++lane)
+    {
+        const uint32_t value = t[lane * 2];
+        const uint32_t amount = s[lane * 2] & 0x1Fu;
+        uint32_t r;
+        if (kind == 0)
+            r = value << amount;
+        else if (kind == 1)
+            r = value >> amount;
+        else
+            r = (uint32_t)((int32_t)value >> amount);
+        out[lane] = (int64_t)(int32_t)r;
+    }
+    return _mm_set_epi64x(out[1], out[0]);
+}
+#define PS2_PSLLVW(rs, rt) ps2_pshiftvw((__m128i)(rs), (__m128i)(rt), 0)
+#define PS2_PSRLVW(rs, rt) ps2_pshiftvw((__m128i)(rs), (__m128i)(rt), 1)
+#define PS2_PSRAVW(rs, rt) ps2_pshiftvw((__m128i)(rs), (__m128i)(rt), 2)
 
 inline __m128i _mm_custom_sllv_epi32(__m128i a, __m128i count)
 {
@@ -826,11 +865,9 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
     return _mm_set1_epi64x(static_cast<long long>(value));
 }
 
-#define PS2_PMFHL_LW(hi, lo) _mm_unpacklo_epi64(ps2_u64_to_epi64_pair(lo), ps2_u64_to_epi64_pair(hi))
-#define PS2_PMFHL_UW(hi, lo) _mm_unpackhi_epi64(ps2_u64_to_epi64_pair(lo), ps2_u64_to_epi64_pair(hi))
-#define PS2_PMFHL_SLW(hi, lo) _mm_packs_epi32(ps2_u64_to_epi64_pair(lo), ps2_u64_to_epi64_pair(hi))
-#define PS2_PMFHL_LH(hi, lo) _mm_shuffle_epi32(_mm_packs_epi32(ps2_u64_to_epi64_pair(lo), ps2_u64_to_epi64_pair(hi)), _MM_SHUFFLE(3, 1, 2, 0))
-#define PS2_PMFHL_SH(hi, lo) _mm_shufflehi_epi16(_mm_shufflelo_epi16(_mm_packs_epi32(ps2_u64_to_epi64_pair(lo), ps2_u64_to_epi64_pair(hi)), _MM_SHUFFLE(3, 1, 2, 0)), _MM_SHUFFLE(3, 1, 2, 0))
+// PMFHL/PMTHL and the other 128-bit HI/LO instructions are ps2_mmi_* helpers
+// at the end of this header: they need the whole context (HI = {hi, hi1},
+// LO = {lo, lo1}).
 
 // FPU (COP1) operations
 #define FPU_SET_ACC(ctx, res) (ctx->f_acc = res)
@@ -853,7 +890,17 @@ inline __m128i ps2_u64_to_epi64_pair(uint64_t value)
 #define FPU_FLOOR_W_S(a) ((int32_t)floorf((float)(a)))
 #define FPU_CVT_S_W(a) ((float)(int32_t)(a))
 #define FPU_CVT_S_L(a) ((float)(int64_t)(a))
-#define FPU_CVT_W_S(a) ((int32_t)nearbyintf((float)(a)))
+// The EE's CVT.W.S always rounds toward zero, and saturates to INT32_MAX /
+// INT32_MIN when |fs| >= 2^31 (including exponent-255 values, which the EE
+// treats as large numbers).
+inline int32_t ps2_cvt_w_s(float a)
+{
+    const uint32_t bits = std::bit_cast<uint32_t>(a);
+    if ((bits & 0x7F800000u) <= 0x4E800000u)
+        return static_cast<int32_t>(a);
+    return (bits & 0x80000000u) ? INT32_MIN : INT32_MAX;
+}
+#define FPU_CVT_W_S(a) ps2_cvt_w_s((float)(a))
 #define FPU_CVT_L_S(a) ((int64_t)(float)(a))
 #define FPU_C_F_S(a, b) (0)
 #define FPU_C_UN_S(a, b) (isnan((float)(a)) || isnan((float)(b)))
@@ -955,9 +1002,23 @@ inline __m128i ps2_qfsrv(__m128i rs, __m128i rt, uint32_t sa)
 }
 #define PS2_QFSRV(rs, rt, sa) ps2_qfsrv((__m128i)(rs), (__m128i)(rt), (uint32_t)(sa))
 #define PS2_PCPYLD(rs, rt) _mm_unpacklo_epi64(rt, rs)
-#define PS2_PEXEH(rs) _mm_shufflelo_epi16(_mm_shufflehi_epi16(rs, _MM_SHUFFLE(2, 3, 0, 1)), _MM_SHUFFLE(2, 3, 0, 1))
-#define PS2_PEXEW(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(2, 3, 0, 1))
-#define PS2_PROT3W(rs) _mm_shuffle_epi32(rs, _MM_SHUFFLE(0, 3, 2, 1))
+// Word and halfword permutes, as the EE Core Instruction Set Manual defines
+// them (w0/h0 = least significant). _MM_SHUFFLE lists sources for
+// destination elements 3, 2, 1, 0.
+// PEXEW: {w2, w1, w0, w3} (exchange even words 0 and 2).
+#define PS2_PEXEW(rt) _mm_shuffle_epi32((__m128i)(rt), _MM_SHUFFLE(3, 0, 1, 2))
+// PEXCW: {w0, w2, w1, w3} (exchange centre words 1 and 2).
+#define PS2_PEXCW(rt) _mm_shuffle_epi32((__m128i)(rt), _MM_SHUFFLE(3, 1, 2, 0))
+// PROT3W: {w1, w2, w0, w3} (rotate the low three words, word 3 kept).
+#define PS2_PROT3W(rt) _mm_shuffle_epi32((__m128i)(rt), _MM_SHUFFLE(3, 0, 2, 1))
+// PEXEH: in each doubleword {h2, h1, h0, h3} (exchange even halfwords).
+#define PS2_PEXEH(rt) _mm_shufflelo_epi16(_mm_shufflehi_epi16((__m128i)(rt), _MM_SHUFFLE(3, 0, 1, 2)), _MM_SHUFFLE(3, 0, 1, 2))
+// PEXCH: in each doubleword {h0, h2, h1, h3} (exchange centre halfwords).
+#define PS2_PEXCH(rt) _mm_shufflelo_epi16(_mm_shufflehi_epi16((__m128i)(rt), _MM_SHUFFLE(3, 1, 2, 0)), _MM_SHUFFLE(3, 1, 2, 0))
+// PREVH: in each doubleword {h3, h2, h1, h0} (reverse halfwords).
+#define PS2_PREVH(rt) _mm_shufflelo_epi16(_mm_shufflehi_epi16((__m128i)(rt), _MM_SHUFFLE(0, 1, 2, 3)), _MM_SHUFFLE(0, 1, 2, 3))
+// PCPYUD: {rs.d1, rt.d1}.
+#define PS2_PCPYUD(rs, rt) _mm_unpackhi_epi64((__m128i)(rs), (__m128i)(rt))
 
 // Additional VU0 operations
 #define PS2_VSQRT(x) sqrtf(x)
@@ -1027,5 +1088,327 @@ static inline void Ps2SetGprLow64(R5900Context *ctx, int reg, __m128i new_low)
         if (reg_idx != 0)                  \
             ctx_ptr->r[reg_idx] = (val);   \
     } while (0)
+
+// ---------------------------------------------------------------------------
+// 128-bit HI/LO instructions. The EE's HI and LO registers are 128 bits wide.
+// The context keeps their low doublewords in hi/lo (used by MULT, DIV, MFHI)
+// and their high doublewords in hi1/lo1 (used by MULT1, DIV1, MFHI1). The
+// parallel multiplies and divides work on words 0 and 2 (one per doubleword)
+// or on all eight halfwords, and spread their results across both halves.
+// ---------------------------------------------------------------------------
+struct Ps2HiLoWords
+{
+    uint32_t lo[4];
+    uint32_t hi[4];
+};
+
+static inline Ps2HiLoWords ps2_mmi_load_hilo(const R5900Context *ctx)
+{
+    Ps2HiLoWords w;
+    w.lo[0] = (uint32_t)ctx->lo;
+    w.lo[1] = (uint32_t)(ctx->lo >> 32);
+    w.lo[2] = (uint32_t)ctx->lo1;
+    w.lo[3] = (uint32_t)(ctx->lo1 >> 32);
+    w.hi[0] = (uint32_t)ctx->hi;
+    w.hi[1] = (uint32_t)(ctx->hi >> 32);
+    w.hi[2] = (uint32_t)ctx->hi1;
+    w.hi[3] = (uint32_t)(ctx->hi1 >> 32);
+    return w;
+}
+
+static inline void ps2_mmi_store_hilo(R5900Context *ctx, const Ps2HiLoWords &w)
+{
+    ctx->lo = (uint64_t)w.lo[0] | ((uint64_t)w.lo[1] << 32);
+    ctx->lo1 = (uint64_t)w.lo[2] | ((uint64_t)w.lo[3] << 32);
+    ctx->hi = (uint64_t)w.hi[0] | ((uint64_t)w.hi[1] << 32);
+    ctx->hi1 = (uint64_t)w.hi[2] | ((uint64_t)w.hi[3] << 32);
+}
+
+static inline void ps2_mmi_words(__m128i v, uint32_t out[4])
+{
+    _mm_storeu_si128((__m128i *)out, v);
+}
+
+static inline void ps2_mmi_set_rd(R5900Context *ctx, int rd, __m128i value)
+{
+    if (rd != 0)
+        ctx->r[rd] = value;
+}
+
+// Writes a 64-bit result into one doubleword of LO/HI the way the EE does:
+// LO gets the sign-extended low word, HI the sign-extended high word.
+static inline void ps2_mmi_put_lane(Ps2HiLoWords &w, int lane, uint32_t loWord, uint32_t hiWord)
+{
+    const int i = lane * 2;
+    w.lo[i] = loWord;
+    w.lo[i + 1] = (loWord & 0x80000000u) ? 0xFFFFFFFFu : 0u;
+    w.hi[i] = hiWord;
+    w.hi[i + 1] = (hiWord & 0x80000000u) ? 0xFFFFFFFFu : 0u;
+}
+
+static inline void ps2_mmi_pmfhi(R5900Context *ctx, int rd)
+{
+    ps2_mmi_set_rd(ctx, rd, _mm_set_epi64x((long long)ctx->hi1, (long long)ctx->hi));
+}
+
+static inline void ps2_mmi_pmflo(R5900Context *ctx, int rd)
+{
+    ps2_mmi_set_rd(ctx, rd, _mm_set_epi64x((long long)ctx->lo1, (long long)ctx->lo));
+}
+
+static inline void ps2_mmi_pmthi(R5900Context *ctx, int rs)
+{
+    const __m128i v = GPR_VEC(ctx, rs);
+    ctx->hi = (uint64_t)PS2_EXTRACT_EPI64_0(v);
+    ctx->hi1 = (uint64_t)PS2_EXTRACT_EPI64_1(v);
+}
+
+static inline void ps2_mmi_pmtlo(R5900Context *ctx, int rs)
+{
+    const __m128i v = GPR_VEC(ctx, rs);
+    ctx->lo = (uint64_t)PS2_EXTRACT_EPI64_0(v);
+    ctx->lo1 = (uint64_t)PS2_EXTRACT_EPI64_1(v);
+}
+
+// PMFHL.fmt rd: 0 LW, 1 UW, 2 SLW, 3 LH, 4 SH.
+static inline void ps2_mmi_pmfhl(R5900Context *ctx, int rd, int fmt)
+{
+    const Ps2HiLoWords w = ps2_mmi_load_hilo(ctx);
+    alignas(16) uint32_t out[4] = {};
+    switch (fmt)
+    {
+    case 0: // LW: {LO.w0, HI.w0, LO.w2, HI.w2}
+        out[0] = w.lo[0];
+        out[1] = w.hi[0];
+        out[2] = w.lo[2];
+        out[3] = w.hi[2];
+        break;
+    case 1: // UW: {LO.w1, HI.w1, LO.w3, HI.w3}
+        out[0] = w.lo[1];
+        out[1] = w.hi[1];
+        out[2] = w.lo[3];
+        out[3] = w.hi[3];
+        break;
+    case 2: // SLW: HI.w:LO.w saturated to a signed word, sign-extended
+        for (int lane = 0; lane < 2; ++lane)
+        {
+            const int i = lane * 2;
+            int64_t v = (int64_t)(((uint64_t)w.hi[i] << 32) | w.lo[i]);
+            if (v > INT32_MAX)
+                v = INT32_MAX;
+            if (v < INT32_MIN)
+                v = INT32_MIN;
+            out[i] = (uint32_t)(int32_t)v;
+            out[i + 1] = (v < 0) ? 0xFFFFFFFFu : 0u;
+        }
+        break;
+    case 3: // LH: low halfwords of {LO.w0, LO.w1, HI.w0, HI.w1, LO.w2, ...}
+        out[0] = (w.lo[0] & 0xFFFFu) | (w.lo[1] << 16);
+        out[1] = (w.hi[0] & 0xFFFFu) | (w.hi[1] << 16);
+        out[2] = (w.lo[2] & 0xFFFFu) | (w.lo[3] << 16);
+        out[3] = (w.hi[2] & 0xFFFFu) | (w.hi[3] << 16);
+        break;
+    case 4: // SH: the same words saturated to signed halfwords
+    {
+        auto sat16 = [](uint32_t value) -> uint32_t
+        {
+            int32_t s = (int32_t)value;
+            if (s > 0x7FFF)
+                s = 0x7FFF;
+            if (s < -0x8000)
+                s = -0x8000;
+            return (uint32_t)s & 0xFFFFu;
+        };
+        out[0] = sat16(w.lo[0]) | (sat16(w.lo[1]) << 16);
+        out[1] = sat16(w.hi[0]) | (sat16(w.hi[1]) << 16);
+        out[2] = sat16(w.lo[2]) | (sat16(w.lo[3]) << 16);
+        out[3] = sat16(w.hi[2]) | (sat16(w.hi[3]) << 16);
+        break;
+    }
+    default:
+        return;
+    }
+    ps2_mmi_set_rd(ctx, rd, _mm_load_si128((const __m128i *)out));
+}
+
+// PMTHL.LW rs: LO.w0 = rs.w0, HI.w0 = rs.w1, LO.w2 = rs.w2, HI.w2 = rs.w3.
+static inline void ps2_mmi_pmthl_lw(R5900Context *ctx, int rs)
+{
+    uint32_t s[4];
+    ps2_mmi_words(GPR_VEC(ctx, rs), s);
+    Ps2HiLoWords w = ps2_mmi_load_hilo(ctx);
+    w.lo[0] = s[0];
+    w.hi[0] = s[1];
+    w.lo[2] = s[2];
+    w.hi[2] = s[3];
+    ps2_mmi_store_hilo(ctx, w);
+}
+
+// Word multiplies on words 0 and 2. kind: 0 PMULTW, 1 PMULTUW, 2 PMADDW,
+// 3 PMADDUW, 4 PMSUBW. rd receives the two 64-bit results.
+static inline void ps2_mmi_pmulw(R5900Context *ctx, int rd, int rs, int rt, int kind)
+{
+    uint32_t s[4];
+    uint32_t t[4];
+    ps2_mmi_words(GPR_VEC(ctx, rs), s);
+    ps2_mmi_words(GPR_VEC(ctx, rt), t);
+    Ps2HiLoWords w = ps2_mmi_load_hilo(ctx);
+    uint64_t result[2];
+    for (int lane = 0; lane < 2; ++lane)
+    {
+        const int i = lane * 2;
+        const uint64_t acc = ((uint64_t)w.hi[i] << 32) | w.lo[i];
+        const uint64_t signedProduct = (uint64_t)((int64_t)(int32_t)s[i] * (int64_t)(int32_t)t[i]);
+        const uint64_t unsignedProduct = (uint64_t)s[i] * (uint64_t)t[i];
+        uint64_t r;
+        switch (kind)
+        {
+        case 0:
+            r = signedProduct;
+            break;
+        case 1:
+            r = unsignedProduct;
+            break;
+        case 2:
+            r = acc + signedProduct;
+            break;
+        case 3:
+            r = acc + unsignedProduct;
+            break;
+        default:
+            r = acc - signedProduct;
+            break;
+        }
+        result[lane] = r;
+        ps2_mmi_put_lane(w, lane, (uint32_t)r, (uint32_t)(r >> 32));
+    }
+    ps2_mmi_store_hilo(ctx, w);
+    ps2_mmi_set_rd(ctx, rd, _mm_set_epi64x((long long)result[1], (long long)result[0]));
+}
+
+// PDIVW / PDIVUW rs, rt: words 0 and 2. LO gets quotients, HI remainders.
+static inline void ps2_mmi_pdivw(R5900Context *ctx, int rs, int rt, bool isUnsigned)
+{
+    uint32_t s[4];
+    uint32_t t[4];
+    ps2_mmi_words(GPR_VEC(ctx, rs), s);
+    ps2_mmi_words(GPR_VEC(ctx, rt), t);
+    Ps2HiLoWords w = ps2_mmi_load_hilo(ctx);
+    for (int lane = 0; lane < 2; ++lane)
+    {
+        const int i = lane * 2;
+        uint32_t q;
+        uint32_t r;
+        if (isUnsigned)
+        {
+            if (t[i] == 0)
+            {
+                q = 0xFFFFFFFFu;
+                r = s[i];
+            }
+            else
+            {
+                q = s[i] / t[i];
+                r = s[i] % t[i];
+            }
+        }
+        else
+        {
+            const int32_t a = (int32_t)s[i];
+            const int32_t b = (int32_t)t[i];
+            if (b == 0)
+            {
+                q = (a < 0) ? 1u : 0xFFFFFFFFu;
+                r = (uint32_t)a;
+            }
+            else if (a == INT32_MIN && b == -1)
+            {
+                q = (uint32_t)INT32_MIN;
+                r = 0;
+            }
+            else
+            {
+                q = (uint32_t)(a / b);
+                r = (uint32_t)(a % b);
+            }
+        }
+        ps2_mmi_put_lane(w, lane, q, r);
+    }
+    ps2_mmi_store_hilo(ctx, w);
+}
+
+// PDIVBW rs, rt: each word of rs divided by halfword 0 of rt.
+static inline void ps2_mmi_pdivbw(R5900Context *ctx, int rs, int rt)
+{
+    uint32_t s[4];
+    uint32_t t[4];
+    ps2_mmi_words(GPR_VEC(ctx, rs), s);
+    ps2_mmi_words(GPR_VEC(ctx, rt), t);
+    const int32_t divisor = (int16_t)(t[0] & 0xFFFFu);
+    Ps2HiLoWords w = ps2_mmi_load_hilo(ctx);
+    for (int i = 0; i < 4; ++i)
+    {
+        const int32_t a = (int32_t)s[i];
+        if (divisor == 0)
+        {
+            w.lo[i] = (a < 0) ? 1u : 0xFFFFFFFFu;
+            w.hi[i] = (uint32_t)a;
+        }
+        else if (a == INT32_MIN && divisor == -1)
+        {
+            w.lo[i] = (uint32_t)INT32_MIN;
+            w.hi[i] = 0;
+        }
+        else
+        {
+            w.lo[i] = (uint32_t)(a / divisor);
+            w.hi[i] = (uint32_t)(a % divisor);
+        }
+    }
+    ps2_mmi_store_hilo(ctx, w);
+}
+
+// Halfword multiplies. kind: 0 PMULTH, 1 PMADDH, 2 PMSUBH, 3 PHMADH, 4 PHMSBH.
+// Products p0..p7 land in {LO.w0, LO.w1, HI.w0, HI.w1, LO.w2, LO.w3, HI.w2,
+// HI.w3}; the horizontal forms put p1 +/- p0 in LO.w0, p3 +/- p2 in HI.w0 and
+// so on. rd = {LO.w0, HI.w0, LO.w2, HI.w2}.
+static inline void ps2_mmi_pmulh(R5900Context *ctx, int rd, int rs, int rt, int kind)
+{
+    alignas(16) int16_t s[8];
+    alignas(16) int16_t t[8];
+    _mm_store_si128((__m128i *)s, GPR_VEC(ctx, rs));
+    _mm_store_si128((__m128i *)t, GPR_VEC(ctx, rt));
+    uint32_t p[8];
+    for (int i = 0; i < 8; ++i)
+        p[i] = (uint32_t)((int32_t)s[i] * (int32_t)t[i]);
+    Ps2HiLoWords w = ps2_mmi_load_hilo(ctx);
+    if (kind <= 2)
+    {
+        uint32_t *dst[8] = {&w.lo[0], &w.lo[1], &w.hi[0], &w.hi[1],
+                            &w.lo[2], &w.lo[3], &w.hi[2], &w.hi[3]};
+        for (int i = 0; i < 8; ++i)
+        {
+            if (kind == 0)
+                *dst[i] = p[i];
+            else if (kind == 1)
+                *dst[i] += p[i];
+            else
+                *dst[i] -= p[i];
+        }
+    }
+    else
+    {
+        auto pair = [&](int first) -> uint32_t
+        {
+            return (kind == 3) ? p[first + 1] + p[first] : p[first + 1] - p[first];
+        };
+        w.lo[0] = pair(0);
+        w.hi[0] = pair(2);
+        w.lo[2] = pair(4);
+        w.hi[2] = pair(6);
+    }
+    ps2_mmi_store_hilo(ctx, w);
+    ps2_mmi_set_rd(ctx, rd, _mm_set_epi32((int)w.hi[2], (int)w.lo[2], (int)w.hi[0], (int)w.lo[0]));
+}
 
 #endif // PS2_RUNTIME_MACROS_H

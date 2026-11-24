@@ -3,12 +3,15 @@
 #include "../core/iop_cpu.h"
 #include "../core/iop_kernel.h"
 #include "../core/iop_memory.h"
+#include "../iop_emulator_const.h"
 #include "ps2x/iop/iop_host.h"
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace ps2x::iop::detail
@@ -21,6 +24,12 @@ namespace ps2x::iop::detail
     void IopRpcBridge::reset()
     {
         m_servers.clear();
+        m_loopThreadByQueue.clear();
+        m_serverThreads.clear();
+        m_outstanding.clear();
+        m_eeClients.clear();
+        m_eeCalls.clear();
+        m_eeWaitSeen = false;
         m_nextDmaId = 1u;
         m_sifInitialized = false;
     }
@@ -148,10 +157,90 @@ namespace ps2x::iop::detail
         case 10:
         case 11:
         case 14: // InitRpc
-        case 15:
-        case 16:
             setV0(0);
             return true;
+        case 15: // sceSifBindRpc: the IOP as a client of an EE server
+        {
+            const uint32_t client = cpu.gpr[4];
+            const uint32_t sid = cpu.gpr[5];
+            IopHost::EeRpcServerInfo info;
+            if (client != 0u && m_host.findEeRpcServer(sid, info))
+            {
+                // SifRpcClientData_t: buf +0x14, cbuf +0x18, server +0x24.
+                m_memory.write32(client + 0x14u, info.buffer);
+                m_memory.write32(client + 0x18u, info.callbackBuffer);
+                m_memory.write32(client + 0x24u, info.serverData != 0u ? info.serverData : 1u);
+                m_eeClients[client] = sid;
+            }
+            else
+            {
+                // Not registered on the EE yet. A real bind is a SIF round
+                // trip that blocks the caller, so wait ~1 ms: bind-retry
+                // loops then let other threads, and the EE, make progress.
+                m_eeWaitSeen = true;
+                m_kernel.delayCurrentUntil(m_currentCycle + kIopClockHz / 1000u, cpu);
+            }
+            setV0(0);
+            return true;
+        }
+        case 16: // sceSifCallRpc: IOP -> EE call
+        {
+            const uint32_t client = cpu.gpr[4];
+            const auto bound = m_eeClients.find(client);
+            if (bound == m_eeClients.end())
+            {
+                setV0(0);
+                return true;
+            }
+            const uint32_t function = cpu.gpr[5];
+            const uint32_t mode = cpu.gpr[6];
+            const uint32_t send = cpu.gpr[7];
+            const uint32_t stackPointer = cpu.gpr[29];
+            const uint32_t sendSize = m_memory.read32(stackPointer + 16u);
+            const uint32_t receive = m_memory.read32(stackPointer + 20u);
+            const uint32_t receiveSize = m_memory.read32(stackPointer + 24u);
+            const uint32_t endFunction = m_memory.read32(stackPointer + 28u);
+
+            std::vector<uint8_t> payload;
+            const uint32_t physicalSend = IopMemory::physicalAddress(send);
+            if (sendSize != 0u && physicalSend < IopMemory::RamSize && sendSize <= IopMemory::RamSize - physicalSend)
+                payload.assign(m_memory.ram().begin() + physicalSend, m_memory.ram().begin() + physicalSend + sendSize);
+
+            IopThread *self = m_kernel.currentThread();
+            const bool nowait = (mode & 1u) != 0u;
+            const uint64_t token = m_nextEeCall++;
+            EeCall call;
+            call.receive = receive;
+            call.receiveSize = receiveSize;
+            call.waiterThreadId = (!nowait && self != nullptr) ? self->id : 0;
+            m_eeCalls[token] = call;
+            const bool queued = m_host.callEeRpc(bound->second, function, std::move(payload), receiveSize,
+                                                 [this, token](const std::vector<uint8_t> &reply)
+                                                 { completeEeCall(token, reply); });
+            if (!queued)
+            {
+                m_eeCalls.erase(token);
+                setV0(0);
+                return true;
+            }
+            if (endFunction != 0u)
+            {
+                static bool s_warned = false;
+                if (!s_warned)
+                {
+                    s_warned = true;
+                    m_host.log(LogLevel::Warning, "[IOP] sceSifCallRpc to the EE with an end function: end functions are not run yet");
+                }
+            }
+            if (call.waiterThreadId != 0)
+            {
+                // Blocks until the EE handler has run (completeEeCall).
+                m_eeWaitSeen = true;
+                m_kernel.sleepCurrent(cpu);
+            }
+            setV0(0);
+            return true;
+        }
         case 12: // sceSifSendCmd
         case 13: // isceSifSendCmd
         {
@@ -241,6 +330,10 @@ namespace ps2x::iop::detail
             setV0(0);
             return true;
         case 22: // RpcLoop
+            // Remember which thread serves this queue: requests then run on
+            // that thread (see handleRpc), so handlers may block.
+            if (const IopThread *thread = m_kernel.currentThread())
+                m_loopThreadByQueue[cpu.gpr[4]] = thread->id;
             m_kernel.sleepCurrent(cpu);
             setV0(0);
             return true;
@@ -273,6 +366,109 @@ namespace ps2x::iop::detail
         }
     }
 
+    bool IopRpcBridge::replyToEe(const RpcRequest &request, uint32_t returnPointer, uint32_t serverBuffer)
+    {
+        if (returnPointer == 0u)
+            returnPointer = serverBuffer;
+        if (request.receive.address == 0u || request.receive.size == 0u || returnPointer == 0u)
+            return false;
+        const uint32_t physical = IopMemory::physicalAddress(returnPointer);
+        if (physical >= IopMemory::RamSize)
+            return false;
+        const uint32_t copySize = std::min<uint32_t>(request.receive.size, IopMemory::RamSize - physical);
+        (void)m_host.writeGuest(request.receive.address, m_memory.ram().data() + physical, copySize);
+        if (copySize < request.receive.size)
+            (void)m_host.zeroGuest(request.receive.address + copySize, request.receive.size - copySize);
+        return true;
+    }
+
+    void IopRpcBridge::startThreadRequest(IopThread &thread, ServerThread &state, ThreadRequest request)
+    {
+        // The send data reaches the server buffer when the server takes the
+        // request (queued requests share that buffer).
+        if (request.request.send.size != 0u && request.serverBuffer != 0u)
+        {
+            const uint32_t physical = IopMemory::physicalAddress(request.serverBuffer);
+            if (physical < IopMemory::RamSize)
+            {
+                const uint32_t copySize = std::min<uint32_t>(request.request.send.size, IopMemory::RamSize - physical);
+                std::vector<uint8_t> payload(copySize);
+                if (copySize != 0u && m_host.readGuest(request.request.send.address, payload.data(), payload.size()))
+                    (void)m_memory.writeRam(request.serverBuffer, payload.data(), payload.size());
+            }
+        }
+        if (!state.busy)
+            state.saved = thread.cpu;
+        state.busy = true;
+        state.current = std::move(request);
+
+        IopCpuState &cpu = thread.cpu;
+        cpu = state.saved;
+        cpu.pc = state.current.serverFunction;
+        cpu.branchPending = false;
+        cpu.pendingLoad = false;
+        cpu.stopped = false;
+        cpu.yielded = false;
+        cpu.gpr[4] = state.current.request.function;
+        cpu.gpr[5] = state.current.serverBuffer;
+        cpu.gpr[6] = state.current.request.send.size;
+        cpu.gpr[7] = 0u;
+        cpu.gpr[28] = state.current.serverGp;
+        cpu.gpr[29] = (state.saved.gpr[29] - 64u) & ~15u;
+        cpu.gpr[31] = kRpcReturnSentinel;
+        thread.state = IopThreadState::Ready;
+    }
+
+    bool IopRpcBridge::finishThreadHandler(IopCpuState &cpu)
+    {
+        IopThread *thread = m_kernel.currentThread();
+        if (thread == nullptr)
+            return false;
+        const auto it = m_serverThreads.find(thread->id);
+        if (it == m_serverThreads.end() || !it->second.busy)
+            return false;
+        ServerThread &state = it->second;
+        (void)replyToEe(state.current.request, cpu.gpr[2], state.current.serverBuffer);
+        const uint64_t token = state.current.request.callToken;
+        const bool async = state.current.async;
+        m_outstanding.erase(token);
+        state.busy = false;
+
+        // Back to waiting in sceSifRpcLoop.
+        cpu = state.saved;
+        cpu.stopped = false;
+        cpu.yielded = true;
+        thread->state = IopThreadState::Sleep;
+        if (async)
+            m_host.rpcCompleted(token);
+
+        if (!state.queued.empty())
+        {
+            ThreadRequest next = std::move(state.queued.front());
+            state.queued.pop_front();
+            startThreadRequest(*thread, state, std::move(next));
+            cpu.yielded = true;
+        }
+        return true;
+    }
+
+    void IopRpcBridge::completeEeCall(uint64_t token, const std::vector<uint8_t> &reply)
+    {
+        const auto it = m_eeCalls.find(token);
+        if (it == m_eeCalls.end())
+            return;
+        const EeCall call = it->second;
+        m_eeCalls.erase(it);
+        if (call.receive != 0u && call.receiveSize != 0u && !reply.empty())
+            (void)m_memory.writeRam(call.receive, reply.data(), std::min<size_t>(reply.size(), call.receiveSize));
+        if (call.waiterThreadId != 0)
+        {
+            IopThread *waiter = m_kernel.thread(call.waiterThreadId);
+            if (waiter != nullptr && waiter->state == IopThreadState::Sleep)
+                waiter->state = IopThreadState::Ready;
+        }
+    }
+
     RpcResult IopRpcBridge::handleRpc(const RpcRequest &request, IopGuestExecutor &executor)
     {
         RpcResult result{};
@@ -281,6 +477,60 @@ namespace ps2x::iop::detail
             return result;
 
         RpcServer &server = serverIt->second;
+
+        // Preferred path: run the handler on the server's own thread, as the
+        // real IOP does. The IOP scheduler runs for a short while so quick
+        // handlers still answer synchronously; a handler that waits longer
+        // (or waits on the EE) becomes pending and the EE caller blocks until
+        // rpcCompleted().
+        IopThread *serverThread = nullptr;
+        if (const auto loop = m_loopThreadByQueue.find(server.queue); loop != m_loopThreadByQueue.end())
+            serverThread = m_kernel.thread(loop->second);
+        if (serverThread != nullptr && !executor.schedulerActive())
+        {
+            ServerThread &state = m_serverThreads[serverThread->id];
+            if (state.busy || serverThread->state == IopThreadState::Sleep)
+            {
+                ThreadRequest pending;
+                pending.request = request;
+                if (pending.request.callToken == 0u)
+                    pending.request.callToken = m_nextToken++;
+                pending.serverFunction = server.function;
+                pending.serverBuffer = server.buffer;
+                pending.serverGp = server.gp;
+                const uint64_t token = pending.request.callToken;
+                m_outstanding.insert(token);
+
+                bool done = false;
+                if (state.busy)
+                {
+                    pending.async = true;
+                    state.queued.push_back(std::move(pending));
+                }
+                else
+                {
+                    startThreadRequest(*serverThread, state, std::move(pending));
+                    m_eeWaitSeen = false;
+                    constexpr uint64_t kSyncCycles = kIopClockHz / 100u; // 10 ms of IOP time
+                    (void)executor.runSchedulerUntil([this, token]()
+                                                     { return m_outstanding.count(token) == 0u || m_eeWaitSeen; },
+                                                     kSyncCycles);
+                    done = m_outstanding.count(token) == 0u;
+                    if (!done && state.busy && state.current.request.callToken == token)
+                        state.current.async = true;
+                }
+                if (!done)
+                    m_host.rpcPending(token);
+
+                result.handled = true;
+                result.resultAddress = request.receive.address;
+                result.serverDispatchPolicy = ServerDispatchPolicy::Suppress;
+                result.signalNowaitCompletion = done;
+                result.signalCompletion = done;
+                return result;
+            }
+        }
+
         if (request.send.size != 0u && server.buffer != 0u)
         {
             const uint32_t copySize = std::min<uint32_t>(request.send.size, IopMemory::RamSize - std::min(server.buffer, IopMemory::RamSize));
@@ -298,19 +548,7 @@ namespace ps2x::iop::detail
                                                                request.send.size,
                                                                0u,
                                                                server.gp);
-        if (returnPointer == 0u)
-            returnPointer = server.buffer;
-        if (request.receive.address != 0u && request.receive.size != 0u && returnPointer != 0u)
-        {
-            const uint32_t physical = IopMemory::physicalAddress(returnPointer);
-            if (physical < IopMemory::RamSize)
-            {
-                const uint32_t copySize = std::min<uint32_t>(request.receive.size, IopMemory::RamSize - physical);
-                (void)m_host.writeGuest(request.receive.address, m_memory.ram().data() + physical, copySize);
-                if (copySize < request.receive.size)
-                    (void)m_host.zeroGuest(request.receive.address + copySize, request.receive.size - copySize);
-            }
-        }
+        (void)replyToEe(request, returnPointer, server.buffer);
 
         result.handled = true;
         result.resultAddress = request.receive.address;
