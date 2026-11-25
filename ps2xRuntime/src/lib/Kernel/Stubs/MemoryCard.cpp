@@ -905,9 +905,19 @@ namespace ps2_stubs
             }
         }
 
-        RUNTIME_LOG("[MC] GetInfo port=" << port << " type=" << cardType
-                                         << " free=" << freeBlocks << " format=" << format
-                                         << " result=" << result);
+        {
+            // Games poll the card every frame: log only when the answer changes.
+            static int64_t s_lastInfo = INT64_MIN;
+            const int64_t info = (static_cast<int64_t>(port) << 48) ^ (static_cast<int64_t>(cardType) << 40) ^
+                                 (static_cast<int64_t>(freeBlocks) << 8) ^ (static_cast<int64_t>(format) << 4) ^ result;
+            if (info != s_lastInfo)
+            {
+                s_lastInfo = info;
+                RUNTIME_LOG("[MC] GetInfo port=" << port << " type=" << cardType
+                                                 << " free=" << freeBlocks << " format=" << format
+                                                 << " result=" << result);
+            }
+        }
         setReturnS32(ctx, 0);
     }
 
@@ -1213,7 +1223,14 @@ namespace ps2_stubs
             return;
         }
 
-        RUNTIME_LOG("[MC] Sync cmd=" << cmd << " result=" << result);
+        {
+            // The per-frame card polls (GetInfo, cmd 1) are logged by GetInfo itself.
+            static int32_t s_lastCmd = -1, s_lastResult = 0;
+            if (!(cmd == 1 && s_lastCmd == 1 && result == s_lastResult))
+                RUNTIME_LOG("[MC] Sync cmd=" << cmd << " result=" << result);
+            s_lastCmd = static_cast<int32_t>(cmd);
+            s_lastResult = static_cast<int32_t>(result);
+        }
 
         if (cmdPtr != 0u)
         {

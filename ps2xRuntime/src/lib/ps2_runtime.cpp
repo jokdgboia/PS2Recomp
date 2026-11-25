@@ -571,9 +571,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
 
     PS2_IF_AGRESSIVE_LOGS({
         static uint32_t s_uploadDebugCount = 0u;
+        // Not on every flip between the two display buffers (that is every frame).
         if (s_uploadDebugCount < 128u ||
-            displayFbp != s_lastDisplayFbp ||
-            sourceFbp != s_lastSourceFbp ||
             usedPreferredDisplaySource != s_lastPreferred ||
             width != s_lastWidth ||
             height != s_lastHeight)
@@ -1420,6 +1419,10 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
         paths.cdRoot = paths.elfDirectory;
         paths.mcRoot = paths.elfDirectory / "mc0";
     }
+    // PS2X_MC_ROOT=dir/mc0: memory card slot 1 folder (slot 2 is the sibling mc1).
+    // Test runs use their own card so they never overwrite the player's saves.
+    if (const char *mcRoot = std::getenv("PS2X_MC_ROOT"); mcRoot && mcRoot[0] != '\0')
+        paths.mcRoot = normalizeAbsolutePath(std::filesystem::path(mcRoot));
 
     setIoPaths(paths);
 }
@@ -3399,6 +3402,35 @@ void PS2Runtime::run()
                         watch << " " << address << "=" << value;
                     }
                     std::cerr << watch.str() << std::endl;
+                }
+            }
+            // Stall watchdog: when no game frame has been emulated for a second
+            // of host time, say where the emulated CPU is (once a second, at most
+            // ten times per stall), and how long the stall lasted when it ends.
+            // These lines end up in the player's session logs.
+            {
+                static uint64_t s_lastVsync = 0u;
+                static double s_lastChange = 0.0;
+                static double s_lastReport = 0.0;
+                static uint32_t s_reports = 0u;
+                const uint64_t vsyncNow = m_eeScheduler->currentVSyncTick();
+                const double now = ps2xHostSeconds();
+                if (vsyncNow != s_lastVsync)
+                {
+                    if (s_reports != 0u)
+                        std::cerr << "[stall] resumed after " << (now - s_lastChange) << " s at vsync " << vsyncNow << std::endl;
+                    s_lastVsync = vsyncNow;
+                    s_lastChange = now;
+                    s_reports = 0u;
+                }
+                else if (s_lastChange > 0.0 && now - s_lastChange >= 1.0 && now - s_lastReport >= 1.0 && s_reports < 10u)
+                {
+                    ++s_reports;
+                    s_lastReport = now;
+                    std::cerr << "[stall] no game frame for " << (now - s_lastChange) << " s at vsync " << vsyncNow
+                              << ": ee pc=0x" << std::hex << m_debugPc.load(std::memory_order_relaxed)
+                              << " ra=0x" << m_debugRa.load(std::memory_order_relaxed) << std::dec
+                              << " t=" << now << std::endl;
                 }
             }
             if ((tick % 120) == 0)
