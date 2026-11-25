@@ -545,8 +545,7 @@ void GS::latchHostPresentationFrame()
         std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
         if (m_backend)
         {
-            m_backend->Flush();
-            m_backend->Sync(GSSyncReason::Presentation);
+            // Present() draws queued primitives first if they touch a buffer on screen.
             frame = m_backend->Present(request);
         }
     }

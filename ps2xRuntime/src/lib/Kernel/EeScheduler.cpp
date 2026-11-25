@@ -1,5 +1,10 @@
 #include <vector>
+#include <atomic>
 #include "runtime/ps2_idle_loops.h"
+
+// Game frames: vblanks at which a display buffer address changed (the game
+// flipped). Read by the [perf] line in ps2_runtime.cpp.
+std::atomic<uint64_t> g_gameFlips{0};
 #include <cstdio>
 #include <chrono>
 #include <unordered_map>
@@ -2123,8 +2128,19 @@ void EeScheduler::processEvent(const EeEvent &event)
         requestStop();
         break;
     case EeEventType::VBlankStart:
+    {
         ++m_vsyncTick;
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release);
+        {
+            static uint64_t s_lastDisplay = ~0ull;
+            const uint64_t display = (m_runtime.memory().gs().dispfb1 & 0x1FFu) |
+                                     ((m_runtime.memory().gs().dispfb2 & 0x1FFu) << 9);
+            if (display != s_lastDisplay)
+            {
+                s_lastDisplay = display;
+                g_gameFlips.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
         if ((m_vsyncTick & 1u) != 0u)
         {
             m_runtime.memory().gs().csr.fetch_or(0x2000ull, std::memory_order_acq_rel);
@@ -2158,6 +2174,7 @@ void EeScheduler::processEvent(const EeEvent &event)
         }
         dispatchIrq(false, 2u);
         break;
+    }
     case EeEventType::ExternalWake:
         completeExternalWait(event.id, event.value, KE_OK);
         break;

@@ -2701,14 +2701,73 @@ bool GSCpuBackend::CopyFrameToHostRgba(const GSFrameReg &frame,
     return true;
 }
 
+// How often presenting a frame had to draw queued primitives first (they wrote
+// a buffer on screen) and how often it did not; shown in the [perf] line.
+std::atomic<uint64_t> g_gsPresentFlushes{0}, g_gsPresentClean{0};
+
+namespace
+{
+    // Pages that presenting `request` reads, following PresentFromLocalMemory:
+    // each enabled display circuit's `height` rows from its read origin (field
+    // modes reuse those rows) and, with a single circuit, the preferred source. Not the context
+    // frames it falls back to when buffer 0 is all black: those are the frames
+    // being drawn, incomplete either way.
+    VramPageMask presentationPages(const GSPresentationRequest &request)
+    {
+        VramPageMask mask{};
+        auto add = [&](const GSFrameReg &frame, uint32_t originY, uint32_t height)
+        {
+            const uint32_t bufferWidth = std::max<uint32_t>(frame.fbw, 1u) * 64u;
+            pagesAdd(mask, vramPagesUncached(frame.fbp * 8192u, bufferWidth, bufferWidth - 1u, frame.psm,
+                                             static_cast<int>(originY), static_cast<int>(originY + height) - 1));
+        };
+        const GSPmodeState pmode = decodePmode(request.pmode);
+        const GSFrameReg frame1 = decodeDisplayFrame(request.dispfb1);
+        const GSFrameReg frame2 = decodeDisplayFrame(request.dispfb2);
+        uint32_t width1 = 0u, height1 = 0u, width2 = 0u, height2 = 0u;
+        decodeDisplaySize(request.display1, width1, height1);
+        decodeDisplaySize(request.display2, width2, height2);
+        const bool valid1 = pmode.enableCrt1 && hasDisplaySetup(request.display1, frame1);
+        const bool valid2 = pmode.enableCrt2 && hasDisplaySetup(request.display2, frame2);
+        if (valid1)
+            add(frame1, decodeDisplayReadOrigin(request.dispfb1).y, height1);
+        if (valid2)
+            add(frame2, decodeDisplayReadOrigin(request.dispfb2).y, height2);
+        if (valid1 != valid2 && request.hasPreferredSource)
+        {
+            const GSFrameReg &shown = valid1 ? frame1 : frame2;
+            if (request.preferredDestFbp == shown.fbp)
+                add(request.preferredSource, 0u, valid1 ? height1 : height2);
+        }
+        return mask;
+    }
+}
+
 PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
 {
     // Snapshot local memory under the backend lock, then perform the expensive
     // display conversion without holding the producer-side raster lock.
+    // Queued primitives are drawn first only if they write a buffer that is on
+    // screen. Usually they are the next frame, drawn into the other buffer:
+    // drawing them here made every frame pick-up wait 8-17 ms in heavy scenes
+    // (and cut the renderer's batches short).
     thread_local std::vector<uint8_t> snapshot;
-    SnapshotVram(snapshot);
-    if (snapshot.empty())
-        return {};
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (pagesIntersect(presentationPages(request), m_pendingWritePages))
+        {
+            FlushPendingUnlocked();
+            g_gsPresentFlushes.fetch_add(1u, std::memory_order_relaxed);
+        }
+        else
+        {
+            g_gsPresentClean.fetch_add(1u, std::memory_order_relaxed);
+        }
+        if (!m_vram || m_vramSize == 0u)
+            return {};
+        snapshot.resize(m_vramSize);
+        std::memcpy(snapshot.data(), m_vram, m_vramSize);
+    }
 
     thread_local GSCpuBackend snapshotBackend;
     snapshotBackend.Initialize(snapshot.data(), static_cast<uint32_t>(snapshot.size()));

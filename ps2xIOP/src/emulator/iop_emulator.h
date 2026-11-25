@@ -27,6 +27,10 @@ namespace ps2x::iop::detail
         [[nodiscard]] ModuleLoadResult loadModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize);
         [[nodiscard]] bool stopModule(int32_t moduleId, int32_t *result);
         void runEeCycles(uint64_t eeCycles) noexcept;
+        // Run the IOP ahead of the EE clock (an RPC burst); later EE steps wait for it.
+        void runAhead(uint64_t iopCycles) noexcept;
+        // IOP cycles the IOP is ahead of the EE clock (EE cycles / 8).
+        [[nodiscard]] int64_t leadCycles() const noexcept;
         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request);
         [[nodiscard]] bool hasRpcServer(uint32_t sid) const noexcept;
         void onSifTransfer(const SifTransfer &transfer);
