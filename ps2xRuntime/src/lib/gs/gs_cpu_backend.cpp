@@ -583,8 +583,26 @@ namespace
         return {(smode2 & 0x1ull) != 0ull, ((smode2 >> 1) & 0x1ull) != 0ull};
     }
 
+    // Interlaced output, "bob": show only the current field's lines, each
+    // doubled. Shown every vsync on a progressive monitor this moves the whole
+    // picture up and down by a line 60 times a second and halves the vertical
+    // detail (shaking picture, hard-to-read text). Games that draw whole frames
+    // (Manhunt: 448 lines, each frame shown for two fields) look right as they
+    // are, so the full frame is shown unless PS2X_DEINTERLACE=bob.
+    bool bobDeinterlace()
+    {
+        static const bool s_bob = []()
+        {
+            const char *text = std::getenv("PS2X_DEINTERLACE");
+            return text && std::strcmp(text, "bob") == 0;
+        }();
+        return s_bob;
+    }
+
     void applyFieldPresentation(std::vector<uint8_t> &pixels, uint32_t width, uint32_t height, bool oddField)
     {
+        if (!bobDeinterlace())
+            return;
         if (pixels.empty() || width == 0u || height < 2u)
             return;
         const std::vector<uint8_t> source = pixels;
@@ -734,11 +752,15 @@ void GSCpuBackend::ResetUnlocked()
     m_localToHostReadPos = 0u;
 }
 
+extern std::atomic<uint64_t> g_gsAa1Primitives;
+
 void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_vram || batch.vertexCount == 0u)
         return;
+    if (batch.state.prim.aa1)
+        g_gsAa1Primitives.fetch_add(1u, std::memory_order_relaxed);
     static const bool s_batching = []()
     {
         const char *text = std::getenv("PS2X_GS_BATCH");
@@ -2814,6 +2836,8 @@ bool GSCpuBackend::CopyFrameToHostRgba(const GSFrameReg &frame,
 // How often presenting a frame had to draw queued primitives first (they wrote
 // a buffer on screen) and how often it did not; shown in the [perf] line.
 std::atomic<uint64_t> g_gsPresentFlushes{0}, g_gsPresentClean{0};
+// Primitives drawn with PRIM.AA1 (GS edge antialiasing, not emulated yet).
+std::atomic<uint64_t> g_gsAa1Primitives{0};
 
 namespace
 {
