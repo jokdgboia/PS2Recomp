@@ -503,6 +503,33 @@ void GS::refreshDisplaySnapshot()
     snapshotVRAM();
 }
 
+void GS::applyDisplayWrite(uint32_t regOffset, uint64_t value)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (!m_shownDisplay.valid && m_privRegs)
+    {
+        m_shownDisplay.pmode = m_privRegs->pmode;
+        m_shownDisplay.smode2 = m_privRegs->smode2;
+        m_shownDisplay.dispfb1 = m_privRegs->dispfb1;
+        m_shownDisplay.display1 = m_privRegs->display1;
+        m_shownDisplay.dispfb2 = m_privRegs->dispfb2;
+        m_shownDisplay.display2 = m_privRegs->display2;
+        m_shownDisplay.bgcolor = m_privRegs->bgcolor;
+    }
+    m_shownDisplay.valid = true;
+    switch (regOffset)
+    {
+    case 0x00: m_shownDisplay.pmode = value; break;
+    case 0x20: m_shownDisplay.smode2 = value; break;
+    case 0x70: m_shownDisplay.dispfb1 = value; break;
+    case 0x80: m_shownDisplay.display1 = value; break;
+    case 0x90: m_shownDisplay.dispfb2 = value; break;
+    case 0xA0: m_shownDisplay.display2 = value; break;
+    case 0xE0: m_shownDisplay.bgcolor = value; break;
+    default: break;
+    }
+}
+
 GSPresentationRequest GS::buildPresentationRequestUnlocked() const
 {
     GSPresentationRequest request{};
@@ -515,6 +542,17 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
     request.dispfb2 = m_privRegs->dispfb2;
     request.display2 = m_privRegs->display2;
     request.bgcolor = m_privRegs->bgcolor;
+    if (m_shownDisplay.valid)
+    {
+        // The display as the drawing has reached it (see applyDisplayWrite).
+        request.pmode = m_shownDisplay.pmode;
+        request.smode2 = m_shownDisplay.smode2;
+        request.dispfb1 = m_shownDisplay.dispfb1;
+        request.display1 = m_shownDisplay.display1;
+        request.dispfb2 = m_shownDisplay.dispfb2;
+        request.display2 = m_shownDisplay.display2;
+        request.bgcolor = m_shownDisplay.bgcolor;
+    }
     request.vsyncTick = m_privRegs->vsyncTick.load(std::memory_order_acquire);
     request.contextFrames[0] = m_ctx[0].frame;
     request.contextFrames[1] = m_ctx[1].frame;

@@ -2061,8 +2061,11 @@ namespace
     {
         if (!runtime || !runtime->syncCoreSubsystems())
             return;
-        if (g_ps2GsSyncHook)
-            g_ps2GsSyncHook(); // a flip: finish the drawing queued before it
+        // A flip. With the GS worker the new display is queued behind the drawing
+        // before it (GS::applyDisplayWrite) instead of waiting for that drawing:
+        // the wait held the game thread ~15% of the time in heavy cutscenes.
+        if (g_ps2GsSyncHook && !g_ps2GsDisplayWriteHook)
+            g_ps2GsSyncHook(); // finish the drawing queued before the flip
         auto &regs = runtime->memory().gs();
         regs.pmode = env.pmode;
         regs.smode2 = env.smode2;
@@ -2071,6 +2074,17 @@ namespace
         regs.dispfb2 = env.dispfb;
         regs.display2 = env.display;
         regs.bgcolor = env.bgcolor;
+        if (g_ps2GsDisplayWriteHook)
+        {
+            const uint64_t tick = regs.vsyncTick.load(std::memory_order_acquire);
+            g_ps2GsDisplayWriteHook(0x00u, env.pmode, tick);
+            g_ps2GsDisplayWriteHook(0x20u, env.smode2, tick);
+            g_ps2GsDisplayWriteHook(0x70u, env.dispfb, tick);
+            g_ps2GsDisplayWriteHook(0x80u, env.display, tick);
+            g_ps2GsDisplayWriteHook(0x90u, env.dispfb, tick);
+            g_ps2GsDisplayWriteHook(0xA0u, env.display, tick);
+            g_ps2GsDisplayWriteHook(0xE0u, env.bgcolor, tick);
+        }
     }
 
     static void applyGsRegPairs(PS2Runtime *runtime, const GsRegPairMem *pairs, size_t pairCount)

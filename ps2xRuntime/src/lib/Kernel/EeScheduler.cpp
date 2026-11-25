@@ -5,6 +5,8 @@
 // Game frames: vblanks at which a display buffer address changed (the game
 // flipped). Read by the [perf] line in ps2_runtime.cpp.
 std::atomic<uint64_t> g_gameFlips{0};
+// Game-thread time held back to real time at vblanks, and idle (nothing to run).
+std::atomic<uint64_t> g_eeVblankWaitNs{0}, g_eeIdleWaitNs{0};
 #include <cstdio>
 #include <chrono>
 #include <unordered_map>
@@ -2054,6 +2056,9 @@ void EeScheduler::processDueDeadlines()
                 m_eventCv.wait_until(lock, pacingDeadline, [this]()
                                      { return !m_events.empty() ||
                                               m_stopRequested.load(std::memory_order_acquire); });
+                g_eeVblankWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               std::chrono::steady_clock::now() - now).count()),
+                                           std::memory_order_relaxed);
                 if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
                 {
                     updateNextDeadline();
@@ -2309,9 +2314,13 @@ void EeScheduler::waitForEvent()
         }
     }
 
+    const auto idleStart = std::chrono::steady_clock::now();
     const bool signaled = m_eventCv.wait_until(lock, hostDeadline, [this]()
                                                { return !m_events.empty() ||
                                                         m_stopRequested.load(std::memory_order_acquire); });
+    g_eeIdleWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - idleStart).count()),
+                             std::memory_order_relaxed);
     if (!signaled)
     {
         const uint64_t elapsed = deadlineCycle > m_eeCycle ? deadlineCycle - m_eeCycle : 0u;

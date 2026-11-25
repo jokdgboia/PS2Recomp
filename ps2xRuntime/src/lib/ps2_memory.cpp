@@ -12,6 +12,9 @@
 
 // Set by the runtime while GS drawing runs on a worker thread (ps2_runtime.cpp).
 extern void (*g_ps2GsSyncHook)();
+// With the GS worker: queue a display register write behind the drawing before
+// it (GS::applyDisplayWrite); nullptr when drawing happens in line.
+extern void (*g_ps2GsDisplayWriteHook)(uint32_t regOffset, uint64_t value, uint64_t vsyncTick);
 bool ps2Path3TraceActive();
 // VU1 program starts (MSCAL/MSCNT) seen by VIF1; diagnostics for PS2X_PATH3TRACE.
 uint64_t g_vif1ProgramStarts = 0;
@@ -104,6 +107,33 @@ namespace
     }
 
     constexpr uint32_t kGsCsrRegOffset = 0x1000u;
+
+    // Which privileged register accesses wait until the GS worker has taken every
+    // queued packet. Display registers (PMODE..BGCOLOR) are the game's own: reads
+    // return the game's value, writes are queued in order behind the drawing
+    // (g_ps2GsDisplayWriteHook). CSR and SIGLBLID reads return what the drawing has
+    // reached so far, as on hardware, where the CPU never waits for the GS (games
+    // poll FINISH/SIGNAL). A CSR write waits only when it resets the GS. Waiting on
+    // every access held Manhunt's vblank handler (a CSR read for the field bit, then
+    // display writes) for the drawing: ~15% of the game thread in cutscenes.
+    bool gsPrivAccessWaitsForDrawing(uint32_t regOff, bool write, uint64_t value)
+    {
+        if (regOff < 0x100u)
+            return !g_ps2GsDisplayWriteHook;
+        if (regOff == kGsCsrRegOffset)
+            return write && (value & (1ull << 9)) != 0u;
+        if (regOff == 0x1080u) // SIGLBLID
+            return write;
+        if (regOff == 0x1010u) // IMR
+            return false;
+        return true;
+    }
+
+    void queueGsDisplayWrite(uint32_t regOff, uint64_t value, uint64_t vsyncTick)
+    {
+        if (regOff < 0x100u && g_ps2GsDisplayWriteHook)
+            g_ps2GsDisplayWriteHook(regOff, value, vsyncTick);
+    }
 
     // Atomically apply a 32-bit write to one half (off=0 low dword, off=4 high
     // dword) of the GS CSR register. Bits 0..1 of the low dword (SIGNAL/FINISH) are
@@ -750,10 +780,10 @@ uint32_t PS2Memory::read32(uint32_t address)
 
     if (isGsPrivReg(address))
     {
-        if (g_ps2GsSyncHook)
-            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+        if (g_ps2GsSyncHook && gsPrivAccessWaitsForDrawing(regOff, false, 0u))
+            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         if (regOff == kGsCsrRegOffset)
         {
             uint64_t val = gs_regs.csr.load();
@@ -800,9 +830,9 @@ uint64_t PS2Memory::read64(uint32_t address)
 
     if (isGsPrivReg(address))
     {
-        if (g_ps2GsSyncHook)
-            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+        if (g_ps2GsSyncHook && gsPrivAccessWaitsForDrawing(regOff, false, 0u))
+            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         if (regOff == kGsCsrRegOffset)
         {
             return gs_regs.csr.load();
@@ -963,10 +993,10 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
 
     if (isGsPrivReg(address))
     {
-        if (g_ps2GsSyncHook)
-            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         uint32_t off = address & 7;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+        if (g_ps2GsSyncHook && gsPrivAccessWaitsForDrawing(regOff, true, static_cast<uint64_t>(value) << (off * 8)))
+            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         if (regOff == kGsCsrRegOffset)
         {
             // CSR: bits 0..1 of the low dword are write-one-to-clear status bits.
@@ -978,6 +1008,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
             uint64_t mask = 0xFFFFFFFFULL << (off * 8);
             uint64_t newVal = (*reg & ~mask) | ((uint64_t)value << (off * 8));
             *reg = newVal;
+            queueGsDisplayWrite(regOff, newVal, gs_regs.vsyncTick.load(std::memory_order_acquire));
         }
         return;
     }
@@ -1025,9 +1056,9 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
 
     if (isGsPrivReg(address))
     {
-        if (g_ps2GsSyncHook)
-            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+        if (g_ps2GsSyncHook && gsPrivAccessWaitsForDrawing(regOff, true, value))
+            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         if (regOff == kGsCsrRegOffset)
         {
             // CSR: bits 0..1 are write-one-to-clear status bits. Done as a single
@@ -1037,6 +1068,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
         {
             *reg = value;
+            queueGsDisplayWrite(regOff, value, gs_regs.vsyncTick.load(std::memory_order_acquire));
         }
         return;
     }
@@ -1187,14 +1219,14 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
     if (isGsPrivReg(address))
     {
-        if (g_ps2GsSyncHook)
-            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         // NB: unreachable from write8/16/32/64 today since those all funnel IO
         // register writes through addresses in PS2_IO_BASE's range, which is
         // disjoint from PS2_GS_PRIV_REG_BASE; kept correct for direct callers.
         m_ioRegisters[address] = value;
         const uint32_t off = address & 7u;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+        if (g_ps2GsSyncHook && gsPrivAccessWaitsForDrawing(regOff, true, static_cast<uint64_t>(value) << (off * 8u)))
+            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         if (regOff == kGsCsrRegOffset)
         {
             writeCsrHalf(gs_regs.csr, off, value);
@@ -1203,6 +1235,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
         {
             const uint64_t mask = 0xFFFFFFFFull << (off * 8u);
             *reg = (*reg & ~mask) | (static_cast<uint64_t>(value) << (off * 8u));
+            queueGsDisplayWrite(regOff, *reg, gs_regs.vsyncTick.load(std::memory_order_acquire));
         }
         m_gsWriteCount.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -2401,12 +2434,12 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
 
     if (isGsPrivReg(address))
     {
-        if (g_ps2GsSyncHook)
-            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         // NB: unreachable from read8/16/32/64 today, same reasoning as the write
         // path above; kept correct for direct callers.
         const uint32_t off = address & 7u;
         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+        if (g_ps2GsSyncHook && gsPrivAccessWaitsForDrawing(regOff, false, 0u))
+            g_ps2GsSyncHook(); // drawing queued before this access must finish first
         if (regOff == kGsCsrRegOffset)
         {
             return static_cast<uint32_t>((gs_regs.csr.load() >> (off * 8u)) & 0xFFFFFFFFull);

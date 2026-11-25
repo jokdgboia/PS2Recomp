@@ -2888,7 +2888,9 @@ PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
     thread_local std::vector<uint8_t> snapshot;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (pagesIntersect(presentationPages(request), m_pendingWritePages))
+        // PS2X_PRESENT_NOFLUSH=1: experiment only, never draw queued primitives here.
+        static const bool s_noFlush = std::getenv("PS2X_PRESENT_NOFLUSH") != nullptr;
+        if (!s_noFlush && pagesIntersect(presentationPages(request), m_pendingWritePages))
         {
             FlushPendingUnlocked();
             g_gsPresentFlushes.fetch_add(1u, std::memory_order_relaxed);
