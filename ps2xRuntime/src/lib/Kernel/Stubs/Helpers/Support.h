@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cctype>
 
+bool ps2xDmaKickLogActive(); // ps2_runtime.cpp: PS2X_VU1PROGLOG window is open
+
 namespace
 {
     constexpr uint32_t kCdSectorSize = 2048;
@@ -1515,6 +1517,10 @@ namespace
         mem.writeIORegister(channelBase + 0x20u, qwc & 0xFFFFu);
         mem.writeIORegister(channelBase + 0x10u, madr);
         mem.writeIORegister(channelBase + 0x30u, tadr);
+        if ((channelBase == 0x10009000u || channelBase == 0x1000A000u) && ps2xDmaKickLogActive())
+            std::fprintf(stderr, "[vu1prog] KICK(sceDmaSend) %s chcr=%x tadr=%x madr=%x pc=%x ra=%x\n",
+                         channelBase == 0x10009000u ? "VIF1" : "GIF", chcr, tadr, madr, ctx ? ctx->pc : 0u,
+                         ctx ? getRegU32(ctx, 31) : 0u);
         mem.writeIORegister(channelBase + 0x00u, chcr);
         mem.processPendingTransfers();
 

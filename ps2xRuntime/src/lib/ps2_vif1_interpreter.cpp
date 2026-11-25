@@ -1,3 +1,4 @@
+double ps2xHostSeconds();
 #include <cstdlib>
 #include <map>
 #include <tuple>
@@ -327,6 +328,27 @@ namespace
     }
 }
 
+
+namespace
+{
+    // PS2X_VU1PROGLOG=start:seconds - log VU1 microcode uploads and program
+    // starts (with the code word at the start address) in that window.
+    bool vu1ProgLogActive()
+    {
+        static const std::pair<double, double> window = []()
+        {
+            double a = -1.0, b = 0.0;
+            if (const char *text = std::getenv("PS2X_VU1PROGLOG"))
+                std::sscanf(text, "%lf:%lf", &a, &b);
+            return std::make_pair(a, b);
+        }();
+        if (window.first < 0.0)
+            return false;
+        const double now = ps2xHostSeconds();
+        return now >= window.first && now < window.first + window.second;
+    }
+}
+
 void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
 {
     if (sizeBytes == 0u || srcPhys >= PS2_RAM_SIZE)
@@ -383,6 +405,18 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         uint16_t imm = cmd & 0xFFFF;
         uint8_t num = (cmd >> 16) & 0xFF;
         const bool irq = (cmd & 0x80000000u) != 0u;
+
+        // PS2X_VIFHIST=1: the last 48 VIF1 codes, printed when a program
+        // starts at address 0 with TOP=0 and ITOP=1 (first 4 times). Diagnostic.
+        static const bool s_vifHist = std::getenv("PS2X_VIFHIST") != nullptr;
+        static uint32_t s_hist[256];
+        static uint32_t s_histTops[256];
+        static uint32_t s_histPos = 0u;
+        if (s_vifHist && cmd != 0u)
+        {
+            s_histTops[s_histPos % 256u] = vif1_regs.tops & 0x3FFu;
+            s_hist[s_histPos++ % 256u] = cmd;
+        }
 
         // Track most-recent command for VIFn_CODE emulation.
         vif1_regs.code = cmd;
@@ -507,6 +541,41 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             const uint32_t runTop = vif1_regs.tops & 0x3FFu;
             const uint32_t runItop = vif1_regs.itops & 0x3FFu;
+            uint32_t codeAtStart = 0u;
+            if (m_vu1Code)
+                std::memcpy(&codeAtStart, m_vu1Code + (startPC & 0x3FF8u), 4);
+            if (s_vifHist && startPC == 0u && runTop == 0u && runItop == 1u && codeAtStart == 0x01ff03f3u)
+            {
+                static uint32_t s_dumps = 0u;
+                if (s_dumps++ < 4u)
+                {
+                    std::fprintf(stderr, "[vifhist] MSCAL 0 with TOP=0 ITOP=1, RenderWare pipeline resident (base=%u ofst=%u dbf=%u); last non-NOP codes, oldest first:\n",
+                                 vif1_regs.base, vif1_regs.ofst, (vif1_regs.stat >> 7) & 1u);
+                    for (uint32_t i = 0; i < 256u; ++i)
+                    {
+                        const uint32_t slot = (s_histPos + i) % 256u;
+                        const uint32_t c = s_hist[slot];
+                        if (c == 0u)
+                            continue;
+                        const uint32_t op = (c >> 24) & 0x7Fu;
+                        if ((op & 0x60u) == 0x60u)
+                        {
+                            const uint32_t addr = ((c & 0x3FFu) + ((c & 0x8000u) ? s_histTops[slot] : 0u)) & 0x3FFu;
+                            const uint32_t n = ((c >> 16) & 0xFFu) ? ((c >> 16) & 0xFFu) : 256u;
+                            std::fprintf(stderr, "[vifhist]   %08x UNPACK vn=%u vl=%u m=%u num=%u -> %u..%u\n", c, (op >> 2) & 3u, op & 3u,
+                                         (op >> 4) & 1u, n, addr, (addr + n - 1u) & 0x3FFu);
+                        }
+                        else
+                            std::fprintf(stderr, "[vifhist]   %08x op=%02x num=%u imm=%04x\n", c, op, (c >> 16) & 0xFFu, c & 0xFFFFu);
+                    }
+                    for (uint32_t q = 1016u; q < 1024u && m_vu1Data; ++q)
+                    {
+                        uint32_t w[4];
+                        std::memcpy(w, m_vu1Data + q * 16u, sizeof(w));
+                        std::fprintf(stderr, "[vifhist]   vu1mem[%u] = %08x %08x %08x %08x\n", q, w[0], w[1], w[2], w[3]);
+                    }
+                }
+            }
             vif1_regs.top = runTop;
             vif1_regs.itop = runItop;
 
@@ -517,6 +586,15 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
             vif1_regs.stat ^= (1u << 7); // toggle DBF
 
+            if (vu1ProgLogActive())
+            {
+                uint32_t first = 0u;
+                if (m_vu1Code)
+                    std::memcpy(&first, m_vu1Code + (startPC & 0x3FF8u), 4);
+                const auto dctrl = m_ioRegisters.find(0x1000E000u);
+                std::fprintf(stderr, "[vu1prog] MSCAL%s pc=0x%04x top=%u itop=%u code=%08x dctrl=%x\n", opcode == VIF_MSCALF ? "F" : "",
+                             startPC, runTop, runItop, first, dctrl == m_ioRegisters.end() ? 0u : dctrl->second);
+            }
             if (m_vu1MscalCallback)
                 m_vu1MscalCallback(startPC, runTop, runItop);
             continue;
@@ -535,6 +613,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vif1_regs.tops = (vif1_regs.base + vif1_regs.ofst) & 0x3FFu;
             vif1_regs.stat ^= (1u << 7); // toggle DBF
 
+            if (vu1ProgLogActive())
+                std::fprintf(stderr, "[vu1prog] MSCNT top=%u itop=%u\n", runTop, runItop);
             if (m_vu1MscntCallback)
                 m_vu1MscntCallback(runTop, runItop);
             continue;
@@ -598,6 +678,12 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                                              std::get<0>(key), std::get<1>(key), static_cast<unsigned long long>(std::get<2>(key)),
                                              static_cast<unsigned long long>(count));
                         }
+                    }
+                    if (vu1ProgLogActive())
+                    {
+                        uint32_t first = 0u;
+                        std::memcpy(&first, data + pos, 4);
+                        std::fprintf(stderr, "[vu1prog] MPG addr=0x%04x bytes=%u first=%08x\n", destAddr, copyBytes, first);
                     }
                     std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
                     markVU1CodeModified();
