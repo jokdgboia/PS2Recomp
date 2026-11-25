@@ -19,6 +19,11 @@
 #include "ps2x/iop/iop_subsystem.h"
 
 #include <iostream>
+#include <iomanip>
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <sys/qos.h>
+#endif
 #include <stdexcept>
 #include <fstream>
 #include <algorithm>
@@ -752,6 +757,10 @@ namespace
     private:
         void loop()
         {
+            ThreadNaming::SetCurrentThreadName("GSWorker");
+#if defined(__APPLE__)
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
             std::deque<std::vector<uint8_t>> batch;
             for (;;)
             {
@@ -3145,6 +3154,11 @@ void PS2Runtime::run()
     std::thread gameThread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
+#if defined(__APPLE__)
+        // The emulated CPU is the one thread everything waits on: run it at the
+        // highest QoS so the renderer's band helpers never preempt it.
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
         try
         {
             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
@@ -3401,6 +3415,7 @@ void PS2Runtime::run()
                 const auto eeSnapshot = m_eeScheduler->snapshot();
 
                 RUNTIME_LOG("[run:tick] tick=" << tick
+                                               << " t=" << std::fixed << std::setprecision(2) << ps2xHostSeconds() << std::defaultfloat
                                                << " pc=0x" << std::hex << dbgPc
                                                << " ra=0x" << dbgRa
                                                << " sp=0x" << dbgSp

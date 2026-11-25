@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstddef>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -26,6 +27,15 @@ extern uint8_t g_gifCurrentPath;
 
 namespace
 {
+    // Set while a band worker draws a deferred batch (FlushPendingUnlocked):
+    // primitives draw only rows [t_bandY0, t_bandY1], without nested bands,
+    // and indexed textures read the CLUT snapshot taken when they were queued.
+    thread_local bool t_inBand = false;
+    thread_local int t_bandY0 = 0;
+    thread_local int t_bandY1 = -1;
+    thread_local const uint16_t *t_clut = nullptr;
+    constexpr int kBandRows = 16;
+
     // Runs fn(bandY0, bandY1) over [y0, y1] in parallel row bands when a
     // primitive is large enough to be worth it. Bands are 16 rows high and
     // aligned to absolute rows, so no two bands touch the same VRAM word in
@@ -37,10 +47,14 @@ namespace
     void forEachRowBand(int y0, int y1, int64_t pixelCount, uint32_t framePsm, Fn &&fn)
     {
         constexpr int64_t kParallelMinPixels = 8192;
-        constexpr int kBandRows = 16;
         const bool fourBitTarget = framePsm == 0x14u || framePsm == 0x24u || framePsm == 0x2Cu;
         if (y1 < y0)
             return;
+        if (t_inBand)
+        {
+            fn(y0, y1); // already one band of a deferred batch
+            return;
+        }
         if (pixelCount < kParallelMinPixels || (y1 - y0 + 1) < 2 * kBandRows || fourBitTarget || y0 < 0)
         {
             fn(y0, y1);
@@ -53,17 +67,21 @@ namespace
             int y0;
             int y1;
             int firstBand;
-        } job{&fn, y0, y1, y0 / kBandRows};
+            const uint16_t *clut; // the drawing thread's CLUT snapshot, if any
+        } job{&fn, y0, y1, y0 / kBandRows, t_clut};
         const size_t bands = static_cast<size_t>(y1 / kBandRows - y0 / kBandRows + 1);
-        dispatch_apply_f(bands, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &job,
+        dispatch_apply_f(bands, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &job,
                          [](void *context, size_t index)
                          {
                              const Job &j = *static_cast<const Job *>(context);
                              const int band = j.firstBand + static_cast<int>(index);
                              const int by0 = std::max(j.y0, band * kBandRows);
                              const int by1 = std::min(j.y1, band * kBandRows + kBandRows - 1);
+                             const uint16_t *const savedClut = t_clut;
+                             t_clut = j.clut;
                              if (by0 <= by1)
                                  (*j.fn)(by0, by1);
+                             t_clut = savedClut;
                          });
 #else
         fn(y0, y1);
@@ -348,6 +366,121 @@ namespace
         return psm == GS_PSM_T8 || psm == GS_PSM_T8H;
     }
 
+    // --- VRAM page footprints for deferred drawing -------------------------
+    using VramPageMask = std::array<uint64_t, 8>; // 512 pages of 8 KB = 4 MB
+
+    void vramPageDims(uint32_t psm, uint32_t &pageWidth, uint32_t &pageHeight)
+    {
+        switch (psm)
+        {
+        case GS_PSM_CT16:
+        case GS_PSM_CT16S:
+        case GS_PSM_Z16:
+        case GS_PSM_Z16S:
+            pageWidth = 64u;
+            pageHeight = 64u;
+            return;
+        case GS_PSM_T8:
+            pageWidth = 128u;
+            pageHeight = 64u;
+            return;
+        case GS_PSM_T4:
+            pageWidth = 128u;
+            pageHeight = 128u;
+            return;
+        default: // 32/24-bit colour and depth, T8H, T4HL, T4HH
+            pageWidth = 64u;
+            pageHeight = 32u;
+            return;
+        }
+    }
+
+    // Pages that pixels (x <= maxX, rows rowLo..rowHi) of a buffer at baseBytes
+    // with bufferWidth pixels per row can touch. Page p of the buffer covers
+    // blocks base + 32p .. base + 32p + 31, so a base that is not page aligned
+    // spills into one more page.
+    VramPageMask vramPagesUncached(uint32_t baseBytes, uint32_t bufferWidth, uint32_t maxX, uint32_t psm, int rowLo, int rowHi)
+    {
+        VramPageMask mask{};
+        uint32_t pageWidth = 64u, pageHeight = 32u;
+        vramPageDims(psm, pageWidth, pageHeight);
+        const uint32_t pagesPerRow = std::max<uint32_t>(1u, (bufferWidth + pageWidth - 1u) / pageWidth);
+        const uint32_t lo = static_cast<uint32_t>(std::max(rowLo, 0));
+        const uint32_t hi = static_cast<uint32_t>(std::max(rowHi, rowLo < 0 ? 0 : rowLo));
+        const uint64_t basePage = baseBytes / 8192u;
+        const uint64_t first = basePage + static_cast<uint64_t>(lo / pageHeight) * pagesPerRow;
+        const uint64_t last = basePage + static_cast<uint64_t>(hi / pageHeight) * pagesPerRow + maxX / pageWidth +
+                              ((baseBytes % 8192u) != 0u ? 1u : 0u);
+        if (last - first >= 511u)
+        {
+            mask.fill(~0ull);
+            return mask;
+        }
+        for (uint64_t page = first; page <= last; ++page)
+        {
+            const uint32_t wrapped = static_cast<uint32_t>(page % 512u);
+            mask[wrapped / 64u] |= 1ull << (wrapped % 64u);
+        }
+        return mask;
+    }
+
+    // Consecutive primitives mostly share their buffers: remember the last few.
+    const VramPageMask &vramPages(uint32_t baseBytes, uint32_t bufferWidth, uint32_t maxX, uint32_t psm, int rowLo, int rowHi)
+    {
+        struct Entry
+        {
+            uint32_t base = UINT32_MAX, width = 0, maxX = 0, psm = 0;
+            int rowLo = 0, rowHi = 0;
+            VramPageMask mask{};
+        };
+        thread_local std::array<Entry, 8> s_cache;
+        thread_local uint32_t s_next = 0u;
+        for (const Entry &e : s_cache)
+        {
+            if (e.base == baseBytes && e.width == bufferWidth && e.maxX == maxX && e.psm == psm && e.rowLo == rowLo && e.rowHi == rowHi)
+                return e.mask;
+        }
+        Entry &e = s_cache[s_next++ % s_cache.size()];
+        e.base = baseBytes;
+        e.width = bufferWidth;
+        e.maxX = maxX;
+        e.psm = psm;
+        e.rowLo = rowLo;
+        e.rowHi = rowHi;
+        e.mask = vramPagesUncached(baseBytes, bufferWidth, maxX, psm, rowLo, rowHi);
+        return e.mask;
+    }
+
+    bool pagesIntersect(const VramPageMask &a, const std::array<uint64_t, 8> &b)
+    {
+        uint64_t any = 0u;
+        for (size_t i = 0; i < a.size(); ++i)
+            any |= a[i] & b[i];
+        return any != 0u;
+    }
+
+    void pagesAdd(std::array<uint64_t, 8> &into, const VramPageMask &from)
+    {
+        for (size_t i = 0; i < into.size(); ++i)
+            into[i] |= from[i];
+    }
+
+    // Pages a texture can be sampled from (the region clamp/repeat modes can
+    // address up to texel 1023).
+    const VramPageMask &texturePages(const GSDrawState &state)
+    {
+        const auto &tex = state.context.tex0;
+        const uint64_t clamp = state.context.clamp;
+        uint32_t width = std::max<uint32_t>(state.textureWidth, 1u);
+        uint32_t height = std::max<uint32_t>(state.textureHeight, 1u);
+        if ((clamp & 0x3u) >= 2u)
+            width = std::max<uint32_t>(width, 1024u);
+        if (((clamp >> 2) & 0x3u) >= 2u)
+            height = std::max<uint32_t>(height, 1024u);
+        const uint32_t bufferWidth = std::max<uint32_t>(tex.tbw, 1u) * 64u;
+        return vramPages(tex.tbp0 * 256u, bufferWidth, width - 1u, tex.psm, 0, static_cast<int>(height) - 1);
+    }
+
     uint8_t lerpChannel(uint8_t c00, uint8_t c10, uint8_t c01, uint8_t c11, float fx, float fy)
     {
         const float top = static_cast<float>(c00) + (static_cast<float>(c10) - static_cast<float>(c00)) * fx;
@@ -575,6 +708,7 @@ void GSCpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
         throw std::invalid_argument("GS CPU backend requires at least 4 MiB of VRAM");
 
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushPendingUnlocked();
     m_vram = vram;
     m_vramSize = vramSize;
     ResetUnlocked();
@@ -583,6 +717,7 @@ void GSCpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 void GSCpuBackend::Reset()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushPendingUnlocked();
     ResetUnlocked();
 }
 
@@ -604,7 +739,313 @@ void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_vram || batch.vertexCount == 0u)
         return;
+    static const bool s_batching = []()
+    {
+        const char *text = std::getenv("PS2X_GS_BATCH");
+        if (text && text[0] == '0')
+            return false;
+        // These diagnostics look at each draw as it happens.
+        return !(std::getenv("PS2X_GSLOAD") || std::getenv("PS2X_TBPTRACE") || std::getenv("PS2X_TEXDUMP") ||
+                 std::getenv("PS2X_PROBE"));
+    }();
+    if (s_batching && TryDeferUnlocked(batch))
+        return;
+    FlushPendingUnlocked();
     DrawPrimitive(batch);
+}
+
+bool GSCpuBackend::TryDeferUnlocked(const GSPrimitiveBatch &batch)
+{
+    const GSDrawState &state = batch.state;
+    const auto &ctx = state.context;
+    const uint32_t fpsm = ctx.frame.psm;
+    if (fpsm == GS_PSM_T4 || fpsm == GS_PSM_T4HL || fpsm == GS_PSM_T4HH)
+        return false; // two pixels per byte: drawn serially, as before
+    if (ctx.scissor.y0 > ctx.scissor.y1 || ctx.scissor.x0 > ctx.scissor.x1 || ctx.scissor.y0 < 0)
+        return false;
+
+    // Rows the primitive can touch (a pixel of margin on each side).
+    const uint32_t count = std::min<uint32_t>(batch.vertexCount, 3u);
+    const float ofy = static_cast<float>(ctx.xyoffset.ofy >> 4);
+    const float ofx = static_cast<float>(ctx.xyoffset.ofx >> 4);
+    float minY = 1.0e9f, maxY = -1.0e9f, minX = 1.0e9f, maxX = -1.0e9f;
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const float vy = batch.vertices[i].y - ofy;
+        const float vx = batch.vertices[i].x - ofx;
+        if (!(vy == vy) || !(vx == vx))
+            return false; // NaN
+        minY = std::min(minY, vy);
+        maxY = std::max(maxY, vy);
+        minX = std::min(minX, vx);
+        maxX = std::max(maxX, vx);
+    }
+    const auto clampRow = [&](float value) -> int
+    {
+        const float clamped = std::min(std::max(value, -65536.0f), 65536.0f);
+        return clampInt(static_cast<int>(clamped), ctx.scissor.y0, ctx.scissor.y1);
+    };
+    const int y0 = clampRow(std::floor(minY) - 1.0f);
+    const int y1 = clampRow(std::ceil(maxY) + 1.0f);
+    const auto clampCol = [&](float value) -> int
+    {
+        const float clamped = std::min(std::max(value, -65536.0f), 65536.0f);
+        return clampInt(static_cast<int>(clamped), ctx.scissor.x0, ctx.scissor.x1);
+    };
+    const int x0 = clampCol(std::floor(minX) - 1.0f);
+    const int x1 = clampCol(std::ceil(maxX) + 1.0f);
+
+    // VRAM pages read (texture) and written (frame buffer; depth buffer when used).
+    const uint32_t frameWidth = std::max<uint32_t>(ctx.frame.fbw, 1u) * 64u;
+    const uint32_t maxColumn = static_cast<uint32_t>(std::max<int>(static_cast<int>(ctx.scissor.x1), 0));
+    const VramPageMask framePages = vramPages(ctx.frame.fbp * 8192u, frameWidth, maxColumn, fpsm, ctx.scissor.y0, ctx.scissor.y1);
+    const bool usesDepth = !ctx.zbuf.zmask || ((ctx.test >> 17) & 0x3u) >= 2u;
+    VramPageMask depthPages{};
+    if (usesDepth)
+        depthPages = vramPages(ctx.zbuf.zbp * 8192u, frameWidth, maxColumn, ctx.zbuf.psm, ctx.scissor.y0, ctx.scissor.y1);
+    VramPageMask writePages = framePages;
+    pagesAdd(writePages, depthPages);
+    VramPageMask readPages{};
+    if (state.prim.tme)
+    {
+        readPages = texturePages(state);
+        if (pagesIntersect(readPages, writePages))
+            return false; // samples its own target: drawn on its own, as before
+    }
+
+    // Two layouts (base, width, format) writing the same pages would map one
+    // address to different rows, and so to different bands.
+    const auto layoutConflict = [&](uint32_t base, uint32_t psm, const VramPageMask &pages)
+    {
+        for (const WriteLayout &layout : m_pendingLayouts)
+        {
+            if (layout.baseBytes == base && layout.widthPixels == frameWidth && layout.psm == psm)
+                continue;
+            if (pagesIntersect(pages, layout.pages))
+                return true;
+        }
+        return false;
+    };
+    if (!m_pending.empty() &&
+        (pagesIntersect(readPages, m_pendingWritePages) || pagesIntersect(writePages, m_pendingReadPages) ||
+         layoutConflict(ctx.frame.fbp * 8192u, fpsm, framePages) ||
+         (usesDepth && layoutConflict(ctx.zbuf.zbp * 8192u, ctx.zbuf.psm, depthPages)) ||
+         m_pendingLayouts.size() > 8u))
+    {
+        FlushPendingUnlocked();
+    }
+
+    const auto addLayout = [&](uint32_t base, uint32_t psm, const VramPageMask &pages)
+    {
+        for (WriteLayout &layout : m_pendingLayouts)
+        {
+            if (layout.baseBytes == base && layout.widthPixels == frameWidth && layout.psm == psm)
+            {
+                pagesAdd(layout.pages, pages);
+                return;
+            }
+        }
+        WriteLayout layout;
+        layout.baseBytes = base;
+        layout.widthPixels = frameWidth;
+        layout.psm = psm;
+        layout.pages = pages;
+        m_pendingLayouts.push_back(layout);
+    };
+    addLayout(ctx.frame.fbp * 8192u, fpsm, framePages);
+    if (usesDepth)
+        addLayout(ctx.zbuf.zbp * 8192u, ctx.zbuf.psm, depthPages);
+    pagesAdd(m_pendingWritePages, writePages);
+    pagesAdd(m_pendingReadPages, readPages);
+
+    PendingPrimitive pending;
+    pending.batch = batch;
+    pending.y0 = y0;
+    pending.y1 = y1;
+    if (state.prim.tme && (isFourBitIndexedPsm(ctx.tex0.psm) || isEightBitIndexedPsm(ctx.tex0.psm)))
+    {
+        if (!m_pendingClutCurrent)
+        {
+            m_pendingCluts.push_back(m_clut);
+            m_pendingClutCurrent = true;
+        }
+        pending.clut = static_cast<int32_t>(m_pendingCluts.size() - 1u);
+    }
+    if (m_pending.empty())
+    {
+        m_pendingY0 = y0;
+        m_pendingY1 = y1;
+    }
+    else
+    {
+        m_pendingY0 = std::min(m_pendingY0, y0);
+        m_pendingY1 = std::max(m_pendingY1, y1);
+    }
+    m_pendingArea += static_cast<uint64_t>(x1 - x0 + 1) * static_cast<uint64_t>(y1 - y0 + 1);
+    m_pending.push_back(pending);
+    if (m_pending.size() >= 4096u)
+        FlushPendingUnlocked();
+    return true;
+}
+
+bool GSCpuBackend::PendingTouchesUnlocked(uint32_t baseBytes, uint32_t widthPixels, uint32_t psm, int rowLo, int rowHi) const
+{
+    if (m_pending.empty())
+        return false;
+    const VramPageMask &pages = vramPagesUncached(baseBytes, widthPixels, widthPixels, psm, rowLo, rowHi);
+    return pagesIntersect(pages, m_pendingReadPages) || pagesIntersect(pages, m_pendingWritePages);
+}
+
+void GSCpuBackend::DrawPendingSerialUnlocked()
+{
+    for (const PendingPrimitive &pending : m_pending)
+    {
+        t_clut = pending.clut >= 0 ? m_pendingCluts[static_cast<size_t>(pending.clut)].data() : nullptr;
+        DrawPrimitiveCore(pending.batch);
+    }
+    t_clut = nullptr;
+}
+
+void GSCpuBackend::FlushPendingUnlocked()
+{
+    if (m_pending.empty())
+        return;
+
+    // PS2X_GS_BATCHCHECK=1: draw each batch band-parallel, then again serially
+    // from the same VRAM, and report any byte that differs. Diagnostic (slow).
+    static const bool s_check = std::getenv("PS2X_GS_BATCHCHECK") != nullptr;
+    thread_local std::vector<uint8_t> s_before, s_banded;
+    if (s_check && m_vram)
+        s_before.assign(m_vram, m_vram + m_vramSize);
+
+    const int firstBand = std::max(m_pendingY0, 0) / kBandRows;
+    const int lastBand = std::max(m_pendingY1, 0) / kBandRows;
+    const size_t bands = static_cast<size_t>(lastBand - firstBand + 1);
+#if defined(__APPLE__)
+    if (bands >= 2u && m_pendingArea >= 16384u)
+    {
+        struct Job
+        {
+            GSCpuBackend *self;
+            int firstBand;
+        } job{this, firstBand};
+        dispatch_apply_f(bands, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &job,
+                         [](void *context, size_t index)
+                         {
+                             const Job &j = *static_cast<const Job *>(context);
+                             const int by0 = (j.firstBand + static_cast<int>(index)) * kBandRows;
+                             const int by1 = by0 + kBandRows - 1;
+                             t_inBand = true;
+                             t_bandY0 = by0;
+                             t_bandY1 = by1;
+                             for (const PendingPrimitive &pending : j.self->m_pending)
+                             {
+                                 if (pending.y1 < by0 || pending.y0 > by1)
+                                     continue;
+                                 t_clut = pending.clut >= 0 ? j.self->m_pendingCluts[static_cast<size_t>(pending.clut)].data() : nullptr;
+                                 j.self->DrawPrimitiveCore(pending.batch);
+                             }
+                             t_inBand = false;
+                             t_bandY0 = 0;
+                             t_bandY1 = -1;
+                             t_clut = nullptr;
+                         });
+    }
+    else
+#endif
+    {
+        DrawPendingSerialUnlocked();
+    }
+
+    if (s_check && m_vram)
+    {
+        static uint64_t s_batches = 0u, s_prims = 0u, s_bad = 0u;
+        ++s_batches;
+        s_prims += m_pending.size();
+        s_banded.assign(m_vram, m_vram + m_vramSize);
+        std::memcpy(m_vram, s_before.data(), m_vramSize);
+        DrawPendingSerialUnlocked();
+        if (std::memcmp(s_banded.data(), m_vram, m_vramSize) != 0)
+        {
+            ++s_bad;
+            if (s_bad <= 6u)
+            {
+                // Is the serial reference itself repeatable?
+                std::vector<uint8_t> serial(m_vram, m_vram + m_vramSize);
+                std::memcpy(m_vram, s_before.data(), m_vramSize);
+                DrawPendingSerialUnlocked();
+                const bool serialRepeatable = std::memcmp(serial.data(), m_vram, m_vramSize) == 0;
+                std::fprintf(stderr, "[gsbatch] batch %llu: serial drawing repeatable=%d; primitives by state:\n",
+                             static_cast<unsigned long long>(s_batches + 0u), serialRepeatable ? 1 : 0);
+                struct Sig
+                {
+                    uint32_t type, fbp, fbw, fpsm, zbp, zpsm, zmsk, ztst, tme, tbp, tbw, tpsm, tw, th, sx0, sx1, sy0, sy1, clamp;
+                    uint32_t count = 0;
+                    float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+                };
+                std::vector<Sig> sigs;
+                for (const PendingPrimitive &pending : m_pending)
+                {
+                    const GSDrawState &st = pending.batch.state;
+                    const auto &c = st.context;
+                    Sig sig{static_cast<uint32_t>(st.prim.type), c.frame.fbp, c.frame.fbw, c.frame.psm, c.zbuf.zbp, c.zbuf.psm,
+                            c.zbuf.zmask ? 1u : 0u, static_cast<uint32_t>((c.test >> 17) & 3u), st.prim.tme ? 1u : 0u,
+                            c.tex0.tbp0, c.tex0.tbw, c.tex0.psm, st.textureWidth, st.textureHeight,
+                            c.scissor.x0, c.scissor.x1, c.scissor.y0, c.scissor.y1, static_cast<uint32_t>(c.clamp & 0xFu)};
+                    Sig *found = nullptr;
+                    for (Sig &existing : sigs)
+                        if (std::memcmp(&existing, &sig, offsetof(Sig, count)) == 0)
+                            found = &existing;
+                    if (!found)
+                    {
+                        sigs.push_back(sig);
+                        found = &sigs.back();
+                    }
+                    ++found->count;
+                    const float ofx = static_cast<float>(c.xyoffset.ofx >> 4), ofy = static_cast<float>(c.xyoffset.ofy >> 4);
+                    for (uint32_t i = 0; i < std::min<uint32_t>(pending.batch.vertexCount, 3u); ++i)
+                    {
+                        found->minX = std::min(found->minX, pending.batch.vertices[i].x - ofx);
+                        found->maxX = std::max(found->maxX, pending.batch.vertices[i].x - ofx);
+                        found->minY = std::min(found->minY, pending.batch.vertices[i].y - ofy);
+                        found->maxY = std::max(found->maxY, pending.batch.vertices[i].y - ofy);
+                    }
+                }
+                for (const Sig &sig : sigs)
+                    std::fprintf(stderr, "[gsbatch]   x%u type=%u fb=(%u w%u psm%x) z=(%u psm%x msk%u tst%u) tme=%u tex=(%u w%u psm%x %ux%u clamp%x) "
+                                         "scissor=(%u-%u,%u-%u) xy=(%.0f..%.0f, %.0f..%.0f)\n",
+                                 sig.count, sig.type, sig.fbp, sig.fbw, sig.fpsm, sig.zbp, sig.zpsm, sig.zmsk, sig.ztst, sig.tme, sig.tbp, sig.tbw,
+                                 sig.tpsm, sig.tw, sig.th, sig.clamp, sig.sx0, sig.sx1, sig.sy0, sig.sy1, sig.minX, sig.maxX, sig.minY, sig.maxY);
+            }
+            size_t first = 0u, diffs = 0u;
+            for (size_t i = 0; i < m_vramSize; ++i)
+            {
+                if (s_banded[i] != m_vram[i])
+                {
+                    if (diffs == 0u)
+                        first = i;
+                    ++diffs;
+                }
+            }
+            if (s_bad <= 20u)
+                std::fprintf(stderr, "[gsbatch] MISMATCH batch=%llu prims=%zu bands=%zu first byte 0x%zx (page %zu) differing bytes=%zu\n",
+                             static_cast<unsigned long long>(s_batches), m_pending.size(), bands, first, first / 8192u, diffs);
+        }
+        if (s_batches % 2000u == 0u)
+            std::fprintf(stderr, "[gsbatch] checked %llu batches (%llu primitives), %llu mismatches\n",
+                         static_cast<unsigned long long>(s_batches), static_cast<unsigned long long>(s_prims),
+                         static_cast<unsigned long long>(s_bad));
+    }
+
+    m_pending.clear();
+    m_pendingCluts.clear();
+    m_pendingClutCurrent = false;
+    m_pendingReadPages.fill(0u);
+    m_pendingWritePages.fill(0u);
+    m_pendingLayouts.clear();
+    m_pendingY0 = 0;
+    m_pendingY1 = -1;
+    m_pendingArea = 0u;
 }
 
 void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
@@ -641,7 +1082,19 @@ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
         return;
     }
 
+    if (!m_pending.empty())
+    {
+        const bool csm2 = tex0.csm != 0u;
+        const uint32_t width = csm2 ? std::max<uint32_t>(texclut.cbw, 1u) * 64u : 64u;
+        const int row = csm2 ? static_cast<int>(texclut.cov) : 0;
+        const VramPageMask pages = vramPagesUncached(tex0.cbp * 256u, width,
+                                                     csm2 ? static_cast<uint32_t>(texclut.cou) * 16u + 255u : 15u,
+                                                     tex0.cpsm, row, csm2 ? row : 15);
+        if (pagesIntersect(pages, m_pendingWritePages))
+            FlushPendingUnlocked();
+    }
     LoadClutUnlocked(tex0, texclut);
+    m_pendingClutCurrent = false; // primitives queued from now on use the new table
 }
 
 void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
@@ -694,7 +1147,8 @@ void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &t
 
 void GSCpuBackend::Flush()
 {
-    // CPU backend is immediate. GPU backends may submit command buffers here.
+    std::lock_guard<std::mutex> lock(m_mutex);
+    FlushPendingUnlocked();
 }
 
 void GSCpuBackend::TextureFlush()
@@ -705,12 +1159,14 @@ void GSCpuBackend::TextureFlush()
 
 void GSCpuBackend::Sync(GSSyncReason)
 {
-    // CPU backend is immediate. GPU backends may wait on fences/readbacks here.
+    std::lock_guard<std::mutex> lock(m_mutex);
+    FlushPendingUnlocked();
 }
 
 uint32_t GSCpuBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked();
     return ReadVramUnlocked(psm, base, bw, x, y);
 }
 
@@ -732,6 +1188,7 @@ uint32_t GSCpuBackend::ReadTextureVramUnlocked(uint32_t psm, uint32_t base, uint
 void GSCpuBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushPendingUnlocked();
     WriteVramUnlocked(psm, base, bw, x, y, value);
 }
 
@@ -745,6 +1202,7 @@ void GSCpuBackend::WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, u
 void GSCpuBackend::SnapshotVram(std::vector<uint8_t> &out) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked();
     if (!m_vram || m_vramSize == 0u)
     {
         out.clear();
@@ -762,6 +1220,39 @@ GSTransferSnapshot GSCpuBackend::GetTransferSnapshot() const
                                          ? m_localToHostBuffer.size() - m_localToHostReadPos
                                          : 0u;
     return result;
+}
+
+void GSCpuBackend::DrawPrimitiveCore(const GSPrimitiveBatch &batch)
+{
+    const GSDrawState &state = batch.state;
+    switch (state.prim.type)
+    {
+    case GS_PRIM_SPRITE:
+        DrawSprite(batch);
+        break;
+    case GS_PRIM_TRIANGLE:
+    case GS_PRIM_TRISTRIP:
+    case GS_PRIM_TRIFAN:
+        DrawTriangle(batch);
+        break;
+    case GS_PRIM_LINE:
+    case GS_PRIM_LINESTRIP:
+        DrawLine(batch);
+        break;
+    case GS_PRIM_POINT:
+    {
+        const GSVertex &v = batch.vertices[0];
+        const auto &ctx = state.context;
+        int px = static_cast<int>(v.x) - (ctx.xyoffset.ofx >> 4);
+        int py = static_cast<int>(v.y) - (ctx.xyoffset.ofy >> 4);
+        if (t_inBand && (py < t_bandY0 || py > t_bandY1))
+            break;
+        WritePixel(state, px, py, static_cast<u32>(v.z), v.r, v.g, v.b, v.a, v.fog);
+        break;
+    }
+    default:
+        break;
+    }
 }
 
 void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
@@ -896,32 +1387,7 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
     static auto s_loadStart = std::chrono::steady_clock::now();
     const auto drawStart = s_gsLoad ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
-    switch (state.prim.type)
-    {
-    case GS_PRIM_SPRITE:
-        DrawSprite(batch);
-        break;
-    case GS_PRIM_TRIANGLE:
-    case GS_PRIM_TRISTRIP:
-    case GS_PRIM_TRIFAN:
-        DrawTriangle(batch);
-        break;
-    case GS_PRIM_LINE:
-    case GS_PRIM_LINESTRIP:
-        DrawLine(batch);
-        break;
-    case GS_PRIM_POINT:
-    {
-        const GSVertex &v = batch.vertices[0];
-        const auto &ctx = state.context;
-        int px = static_cast<int>(v.x) - (ctx.xyoffset.ofx >> 4);
-        int py = static_cast<int>(v.y) - (ctx.xyoffset.ofy >> 4);
-        WritePixel(state, px, py, static_cast<u32>(v.z), v.r, v.g, v.b, v.a, v.fog);
-        break;
-    }
-    default:
-        break;
-    }
+    DrawPrimitiveCore(batch);
 
     // PS2X_TBPTRACE=tbp,seconds: after that time, log the first 200 draws
     // that sample from that texture base and (with PS2X_UPLOADPROBE covering
@@ -1327,21 +1793,22 @@ uint32_t GSCpuBackend::LookupCLUT(const GSDrawState &state,
         clutIndex = block + (sourceIndex & 0x0Fu);
     }
 
+    const uint16_t *clut = t_clut ? t_clut : m_clut.data();
     switch (cpsm)
     {
     case GS_PSM_CT32:
     {
-        const uint32_t raw = static_cast<uint32_t>(m_clut[clutIndex]) | (static_cast<uint32_t>(m_clut[clutIndex + 256u]) << 16u);
+        const uint32_t raw = static_cast<uint32_t>(clut[clutIndex]) | (static_cast<uint32_t>(clut[clutIndex + 256u]) << 16u);
         return applyTexa(state.texa, cpsm, raw);
     }
     case GS_PSM_CT24:
     {
-        const uint32_t raw = static_cast<uint32_t>(m_clut[clutIndex]) | (static_cast<uint32_t>(m_clut[clutIndex + 256u]) << 16u);
+        const uint32_t raw = static_cast<uint32_t>(clut[clutIndex]) | (static_cast<uint32_t>(clut[clutIndex + 256u]) << 16u);
         return applyTexa(state.texa, cpsm, raw & 0x00FFFFFFu);
     }
     case GS_PSM_CT16:
     case GS_PSM_CT16S:
-        return applyTexa(state.texa, cpsm, Rgba5551ToRgba8888(m_clut[clutIndex]));
+        return applyTexa(state.texa, cpsm, Rgba5551ToRgba8888(clut[clutIndex]));
     default:
         break;
     }
@@ -1487,9 +1954,16 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
         return;
 
     const int drawX0 = clampInt(unclippedX0, ctx.scissor.x0, ctx.scissor.x1);
-    const int drawY0 = clampInt(unclippedY0, ctx.scissor.y0, ctx.scissor.y1);
+    int drawY0 = clampInt(unclippedY0, ctx.scissor.y0, ctx.scissor.y1);
     const int drawX1 = clampInt(unclippedX1, ctx.scissor.x0, ctx.scissor.x1);
-    const int drawY1 = clampInt(unclippedY1, ctx.scissor.y0, ctx.scissor.y1);
+    int drawY1 = clampInt(unclippedY1, ctx.scissor.y0, ctx.scissor.y1);
+    if (t_inBand)
+    {
+        drawY0 = std::max(drawY0, t_bandY0);
+        drawY1 = std::min(drawY1, t_bandY1);
+        if (drawY0 > drawY1)
+            return;
+    }
 
     const uint64_t alphaReg = ctx.alpha;
     const uint8_t alphaMode = static_cast<uint8_t>(alphaReg & 0xFFu);
@@ -1602,6 +2076,13 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
     maxX = clampInt(maxX, ctx.scissor.x0, ctx.scissor.x1);
     minY = clampInt(minY, ctx.scissor.y0, ctx.scissor.y1);
     maxY = clampInt(maxY, ctx.scissor.y0, ctx.scissor.y1);
+    if (t_inBand)
+    {
+        minY = std::max(minY, t_bandY0);
+        maxY = std::min(maxY, t_bandY1);
+        if (minY > maxY)
+            return;
+    }
 
     float denom = (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
     if (std::fabs(denom) < 0.001f)
@@ -1775,7 +2256,8 @@ void GSCpuBackend::DrawLine(const GSPrimitiveBatch &batch)
 
         double z = (v0.z + (v1.z - v0.z) * t);
         const uint8_t fog = clampU8(static_cast<int>(v0.fog + (v1.fog - v0.fog) * t));
-        WritePixel(state, x0, y0, static_cast<u32>(z), r, g, b, a, fog);
+        if (!t_inBand || (y0 >= t_bandY0 && y0 <= t_bandY1))
+            WritePixel(state, x0, y0, static_cast<u32>(z), r, g, b, a, fog);
 
         if (x0 == x1 && y0 == y1)
             break;
@@ -1834,6 +2316,8 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
         }
     }
 
+    if (command.direction == 2u || command.direction == 1u)
+        FlushPendingUnlocked();
     if (command.direction == 2u)
         PerformLocalToLocalTransfer();
     else if (command.direction == 1u)
@@ -1854,6 +2338,16 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     const uint32_t rrw = m_transfer.trxreg.rrw;
     const uint32_t dsax = m_transfer.trxpos.dsax;
     uint32_t offset = 0u;
+
+    // Queued primitives that read or write the destination draw first.
+    if (!m_pending.empty())
+    {
+        const int rowLo = static_cast<int>(m_transfer.trxpos.dsay);
+        const int rowHi = rowLo + static_cast<int>(m_transfer.trxreg.rrh) - 1;
+        const VramPageMask pages = vramPagesUncached(dbp * 256u, dbw * 64u, std::max<uint32_t>(dbw * 64u, dsax + rrw) - 1u, dpsm, rowLo, rowHi);
+        if (pagesIntersect(pages, m_pendingReadPages) || pagesIntersect(pages, m_pendingWritePages))
+            FlushPendingUnlocked();
+    }
 
     auto advancePixel = [&](uint32_t count)
     {
@@ -2072,6 +2566,7 @@ uint32_t GSCpuBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 bool GSCpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    FlushPendingUnlocked();
     if (!m_vram || context.frame.fbw == 0u)
         return false;
 

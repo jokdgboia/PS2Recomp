@@ -41,6 +41,45 @@ private:
     void WriteVramUnlocked(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value);
 
     void DrawPrimitive(const GSPrimitiveBatch &batch);
+    void DrawPrimitiveCore(const GSPrimitiveBatch &batch);
+
+    // Deferred drawing. Consecutive primitives are kept in m_pending and drawn
+    // together, band-parallel: every band of rows draws each pending primitive
+    // in submission order, so every pixel sees the same sequence of writes as
+    // serial drawing. A primitive is not deferred alongside others when one
+    // could read VRAM pages another writes (texture vs. render target), or when
+    // two different buffer layouts write the same pages. Everything else that
+    // touches VRAM draws what is pending first. PS2X_GS_BATCH=0 turns it off;
+    // PS2X_GS_BATCHCHECK=1 redraws every batch serially and compares VRAM.
+    static constexpr uint32_t kVramPages = 512u; // 4 MB in 8 KB pages
+    using PageMask = std::array<uint64_t, kVramPages / 64u>;
+    struct WriteLayout
+    {
+        uint32_t baseBytes = 0;
+        uint32_t widthPixels = 0;
+        uint32_t psm = 0;
+        PageMask pages{};
+    };
+    struct PendingPrimitive
+    {
+        GSPrimitiveBatch batch;
+        int y0 = 0;
+        int y1 = -1;
+        int32_t clut = -1; // index into m_pendingCluts, or -1
+    };
+    bool TryDeferUnlocked(const GSPrimitiveBatch &batch);
+    void FlushPendingUnlocked();
+    void DrawPendingSerialUnlocked();
+    bool PendingTouchesUnlocked(uint32_t baseBytes, uint32_t widthPixels, uint32_t psm, int rowLo, int rowHi) const;
+    std::vector<PendingPrimitive> m_pending;
+    std::vector<std::array<uint16_t, 512>> m_pendingCluts;
+    bool m_pendingClutCurrent = false;
+    PageMask m_pendingReadPages{};
+    PageMask m_pendingWritePages{};
+    std::vector<WriteLayout> m_pendingLayouts;
+    int m_pendingY0 = 0;
+    int m_pendingY1 = -1;
+    uint64_t m_pendingArea = 0;
     void DrawSprite(const GSPrimitiveBatch &batch);
     void DrawTriangle(const GSPrimitiveBatch &batch);
     void DrawLine(const GSPrimitiveBatch &batch);

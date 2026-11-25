@@ -2031,6 +2031,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     }
 
     uint64_t statsPairs = 0u;
+    uint64_t statsInterpPairs = 0u;
     bool programEnded = false;
 
     enum : int
@@ -2044,6 +2045,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     const auto stepPair = [&]() -> int
     {
         ++statsPairs;
+        ++statsInterpPairs;
         if (m_cycle >= m_nextCommitCycle)
             commitReadyPipelines();
         if (m_state.pc + 8u > codeSize)
@@ -2515,10 +2517,26 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     static const bool s_vuStats = std::getenv("PS2X_VU1STATS") != nullptr;
     if (s_vuStats && m_unit == Unit::VU1)
     {
-        static uint64_t s_runs = 0u, s_pairs = 0u, s_cycles = 0u, s_budgetHits = 0u;
+        static uint64_t s_runs = 0u, s_pairs = 0u, s_cycles = 0u, s_budgetHits = 0u, s_interpPairs = 0u;
         static double s_lastPrint = 0.0;
         ++s_runs;
         s_pairs += statsPairs;
+        s_interpPairs += statsInterpPairs;
+        // Programs that still run in the interpreter (not captured for translation):
+        // report each new start address once, with its code word.
+        if (statsInterpPairs != 0u && aot)
+        {
+            static std::vector<uint64_t> s_interpStarts;
+            const uint64_t key = (static_cast<uint64_t>(statsStartPc) << 32) |
+                                 (vuCode && statsStartPc + 4u <= codeSize ? *reinterpret_cast<const uint32_t *>(vuCode + statsStartPc + 4u) : 0u);
+            if (s_interpStarts.size() < 64u && std::find(s_interpStarts.begin(), s_interpStarts.end(), key) == s_interpStarts.end())
+            {
+                s_interpStarts.push_back(key);
+                std::fprintf(stderr, "[vu1interp] start=0x%x upper=%08x interpreted %llu of %llu pairs t=%.1f\n", statsStartPc,
+                             static_cast<uint32_t>(key), static_cast<unsigned long long>(statsInterpPairs),
+                             static_cast<unsigned long long>(statsPairs), ps2xHostSeconds());
+            }
+        }
         s_cycles += m_cycle - statsStartCycle;
         if (!programEnded && m_cycle >= budgetEnd)
         {
@@ -2549,13 +2567,14 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         const double now = ps2xHostSeconds();
         if (now - s_lastPrint >= 2.0)
         {
-            std::fprintf(stderr, "[vu1stats] t=%.1f runs=%llu pairs=%llu cycles=%llu stall%%=%.1f budget_hits=%llu\n",
+            std::fprintf(stderr, "[vu1stats] t=%.1f runs=%llu pairs=%llu interp=%llu cycles=%llu stall%%=%.1f budget_hits=%llu\n",
                          now, static_cast<unsigned long long>(s_runs), static_cast<unsigned long long>(s_pairs),
+                         static_cast<unsigned long long>(s_interpPairs),
                          static_cast<unsigned long long>(s_cycles),
                          s_cycles ? 100.0 * static_cast<double>(s_cycles - std::min(s_cycles, s_pairs)) / static_cast<double>(s_cycles) : 0.0,
                          static_cast<unsigned long long>(s_budgetHits));
             s_lastPrint = now;
-            s_runs = s_pairs = s_cycles = s_budgetHits = 0u;
+            s_runs = s_pairs = s_cycles = s_budgetHits = s_interpPairs = 0u;
         }
     }
 }
