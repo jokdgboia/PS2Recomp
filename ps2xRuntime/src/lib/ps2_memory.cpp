@@ -1379,7 +1379,12 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     uint32_t asr1 = m_ioRegisters[channelBase + 0x50];
                     uint32_t asp = (chcr >> 4) & 0x3u;
                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
-                    const int kMaxChainTags = 4096;
+                    // Real DMAC chains have no tag limit. Manhunt's heavy scenes send one VIF1
+                    // chain per frame with more than 4096 tags; cutting it there dropped the rest
+                    // of the frame (black effect passes, VU1 batches running with the wrong
+                    // microcode). The caps only stop a broken chain (a NEXT loop) from running away.
+                    const int kMaxChainTags = 1 << 20;
+                    const size_t kMaxChainBytes = 64u << 20;
                     std::vector<uint8_t> chainBuf;
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
@@ -1440,7 +1445,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     int tagsProcessed = 0;
                     uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
 
-                    while (tagsProcessed < kMaxChainTags)
+                    while (tagsProcessed < kMaxChainTags && chainBuf.size() < kMaxChainBytes)
                     {
                         const uint32_t currentTagAddr = tagAddr;
                         const bool tagInSPR = isScratchpad(tagAddr);
@@ -1556,6 +1561,25 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             break;
                     }
 
+                    {
+                        extern double ps2xHostSeconds();
+                        if (tagsProcessed >= kMaxChainTags || chainBuf.size() >= kMaxChainBytes)
+                        {
+                            static uint32_t s_limitHits = 0u;
+                            if (s_limitHits++ < 40u)
+                                std::fprintf(stderr, "[dma] chain cut at %d tags: ch=0x%x next tadr=0x%x t=%.3f chain bytes=%zu\n",
+                                             tagsProcessed, channelBase, tagAddr, ps2xHostSeconds(), chainBuf.size());
+                        }
+                        // PS2X_DMASTATS=1: report each new largest chain (tags, bytes).
+                        static const bool s_dmaStats = std::getenv("PS2X_DMASTATS") != nullptr;
+                        static int s_maxTags = 0;
+                        if (s_dmaStats && tagsProcessed > s_maxTags)
+                        {
+                            s_maxTags = tagsProcessed;
+                            std::fprintf(stderr, "[dmastats] largest chain so far: ch=0x%x tags=%d bytes=%zu t=%.3f\n",
+                                         channelBase, tagsProcessed, chainBuf.size(), ps2xHostSeconds());
+                        }
+                    }
                     m_ioRegisters[channelBase + 0x30] = tagAddr;
                     m_ioRegisters[channelBase + 0x40] = asr0;
                     m_ioRegisters[channelBase + 0x50] = asr1;

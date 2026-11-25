@@ -496,11 +496,17 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         }
         if ((s_shotEvery != 0u && s_hasUploadedFrame && hostFrame % s_shotEvery == s_shotEvery / 2u && hostFrame <= 36000u) || vsyncShot)
         {
-            std::vector<uint8_t> opaque(s_uploadBuffer.begin(), s_uploadBuffer.end());
+            // Only the displayed width (often 512 of the 640-wide buffer): the window
+            // stretches that part to 4:3, the rest of the buffer is unused black.
+            const uint32_t shotWidth = (s_lastWidth != 0u) ? std::min<uint32_t>(s_lastWidth, FB_WIDTH) : FB_WIDTH;
+            const uint32_t shotHeight = (s_lastHeight != 0u) ? std::min<uint32_t>(s_lastHeight, FB_HEIGHT) : FB_HEIGHT;
+            std::vector<uint8_t> opaque(static_cast<size_t>(shotWidth) * shotHeight * 4u);
+            for (uint32_t y = 0; y < shotHeight; ++y)
+                std::memcpy(opaque.data() + static_cast<size_t>(y) * shotWidth * 4u,
+                            s_uploadBuffer.data() + static_cast<size_t>(y) * FB_WIDTH * 4u, static_cast<size_t>(shotWidth) * 4u);
             for (size_t i = 3; i < opaque.size(); i += 4)
                 opaque[i] = 0xFFu;   // PS2 alpha (0x80 = opaque) would make the PNG see-through
-            const uint32_t shotHeight = (s_lastHeight != 0u) ? std::min<uint32_t>(s_lastHeight, FB_HEIGHT) : FB_HEIGHT;
-            Image shot{opaque.data(), static_cast<int>(FB_WIDTH), static_cast<int>(shotHeight), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+            Image shot{opaque.data(), static_cast<int>(shotWidth), static_cast<int>(shotHeight), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
             const std::string name = vsyncShot ? "vsync_" + std::to_string(vsyncShotValue) + ".png"
                                                : "frame_" + std::to_string(hostFrame) + ".png";
             ExportImage(shot, name.c_str());
@@ -2605,9 +2611,31 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
     }
 }
 
+// PS2X_VU1PROGLOG=start:seconds also logs who starts VIF1/GIF DMA (pc, ra).
+bool ps2xDmaKickLogActive()
+{
+    {
+        static const std::pair<double, double> window = []()
+        {
+            double a = -1.0, b = 0.0;
+            if (const char *text = std::getenv("PS2X_VU1PROGLOG"))
+                std::sscanf(text, "%lf:%lf", &a, &b);
+            return std::make_pair(a, b);
+        }();
+        if (window.first < 0.0)
+            return false;
+        const double now = ps2xHostSeconds();
+        return now >= window.first && now < window.first + window.second;
+    }
+}
+
 void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
 {
     ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
+    if ((vaddr == 0x10009000u || vaddr == 0x1000A000u) && (value & 0x100u) != 0u && ps2xDmaKickLogActive())
+        std::fprintf(stderr, "[vu1prog] KICK %s chcr=%x tadr=%x madr=%x pc=%x ra=%x\n", vaddr == 0x10009000u ? "VIF1" : "GIF",
+                     value, m_memory.readIORegister(vaddr + 0x30u), m_memory.readIORegister(vaddr + 0x10u), ctx ? ctx->pc : 0u,
+                     ctx ? getRegU32(ctx, 31) : 0u);
     try
     {
         m_memory.write32(vaddr, value);

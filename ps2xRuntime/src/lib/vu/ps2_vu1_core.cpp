@@ -1933,8 +1933,14 @@ void VU1Interpreter::execute(uint8_t *vuCode, uint32_t codeSize,
     m_state.vf[0][1] = 0.0f;
     m_state.vf[0][2] = 0.0f;
     m_state.vf[0][3] = 1.0f;
+    // PS2X_VU1TRACE_ITOP=n: only trace a program started with that ITOP.
+    static const long s_traceItop = []()
+    {
+        const char *text = std::getenv("PS2X_VU1TRACE_ITOP");
+        return text ? std::strtol(text, nullptr, 10) : -1L;
+    }();
     if (!s_vuTraceDone && !s_vuTraceActive && m_unit == Unit::VU1 && vuTraceStart() >= 0.0 &&
-        ps2xHostSeconds() >= vuTraceStart())
+        ps2xHostSeconds() >= vuTraceStart() && (s_traceItop < 0 || static_cast<long>(itop) == s_traceItop))
     {
         s_vuTraceActive = true;
         std::fprintf(stderr, "[vu1trace] start pc=0x%x top=0x%x itop=0x%x vi=", startPC, top, itop);
@@ -2518,10 +2524,11 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         {
             ++s_budgetHits;
             static uint32_t s_budgetLogged = 0u;
-            if (s_budgetLogged < 12u)
+            if (s_budgetLogged < 40u)
             {
                 ++s_budgetLogged;
-                std::fprintf(stderr, "[vu1budget] start=0x%x now=0x%x vi1..15:", statsStartPc, m_state.pc);
+                std::fprintf(stderr, "[vu1budget] start=0x%x now=0x%x top=%u itop=%u vi1..15:", statsStartPc, m_state.pc,
+                             m_state.top, m_state.itop);
                 for (int r = 1; r < 16; ++r)
                     std::fprintf(stderr, " %d", m_state.vi[r]);
                 std::fprintf(stderr, "\n");
