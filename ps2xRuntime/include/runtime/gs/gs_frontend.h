@@ -130,6 +130,10 @@ public:
     void setDebugHistoryPaused(bool paused);
     bool getPreferredDisplaySource(GSFrameReg &outSource, uint32_t &outDestFbp) const;
     void latchHostPresentationFrame();
+    // A display register (PMODE..BGCOLOR, offset from 0x12000000) as the drawing
+    // has reached it: with the GS worker, game writes are queued behind the
+    // drawing before them, and the presentation shows these values.
+    void applyDisplayWrite(uint32_t regOffset, uint64_t value);
     bool copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,
                                           uint32_t &outHeight,
@@ -222,6 +226,12 @@ private:
     GSFrameReg m_preferredDisplaySourceFrame{};
     uint32_t m_preferredDisplayDestFbp = 0;
     bool m_hasPreferredDisplaySource = false;
+    struct ShownDisplayRegs
+    {
+        uint64_t pmode = 0, smode2 = 0, dispfb1 = 0, display1 = 0, dispfb2 = 0, display2 = 0, bgcolor = 0;
+        bool valid = false;
+    };
+    ShownDisplayRegs m_shownDisplay;
     std::vector<uint8_t> m_hostPresentationFrame;
     uint32_t m_hostPresentationWidth = 0;
     uint32_t m_hostPresentationHeight = 0;

@@ -361,10 +361,28 @@ void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
     processVIF1Data(m_rdram + srcPhys, sizeBytes);
 }
 
+// Host time spent in VIF1 processing (VU1 microprograms included), outermost calls.
+std::atomic<uint64_t> g_vif1Ns{0};
+
 void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 {
     if (sizeBytes == 0u)
         return;
+    thread_local int t_vif1Depth = 0;
+    struct Vif1Timer
+    {
+        std::chrono::steady_clock::time_point start;
+        bool outer;
+        Vif1Timer() : start(std::chrono::steady_clock::now()), outer(t_vif1Depth++ == 0) {}
+        ~Vif1Timer()
+        {
+            --t_vif1Depth;
+            if (outer)
+                g_vif1Ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now() - start).count()),
+                                   std::memory_order_relaxed);
+        }
+    } vif1Timer;
 
     uint32_t pos = 0;
 

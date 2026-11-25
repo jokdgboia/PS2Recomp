@@ -592,6 +592,10 @@ static void pumpSpu2Stream(ps2x::iop::IopSubsystem &iop)
 double ps2xHostSeconds(); // ps2_pad.cpp: seconds since the runner started
 extern std::atomic<uint64_t> g_gsPresentFlushes, g_gsPresentClean; // gs_cpu_backend.cpp
 extern std::atomic<uint64_t> g_gsAa1Primitives;                   // gs_cpu_backend.cpp
+extern std::atomic<uint64_t> g_eeVblankWaitNs, g_eeIdleWaitNs;     // EeScheduler.cpp
+extern std::atomic<uint64_t> g_vif1Ns;                             // ps2_vif1_interpreter.cpp
+// Game-thread time waiting for the GS worker to take its packets.
+std::atomic<uint64_t> g_gsSyncWaitNs{0};
 
 // PS2X_SHOT_WINDOW=1: with PS2X_SHOT_VSYNC, also save the window as shown
 // (after smoothing and scaling) as window_<vsync>.png.
@@ -1092,6 +1096,7 @@ namespace
 // directly, and GS-to-host image transfers. PS2X_GS_ASYNC=0 draws inline.
 // ---------------------------------------------------------------------------
 void (*g_ps2GsSyncHook)() = nullptr;
+void (*g_ps2GsDisplayWriteHook)(uint32_t regOffset, uint64_t value, uint64_t vsyncTick) = nullptr;
 
 namespace
 {
@@ -1128,12 +1133,35 @@ namespace
 
         void submit(const uint8_t *data, uint32_t size)
         {
-            std::vector<uint8_t> packet(data, data + size);
+            Item item;
+            item.packet.assign(data, data + size);
             std::unique_lock<std::mutex> lock(m_mutex);
             // Back-pressure: keep at most ~32 MB of drawing in flight.
             m_done.wait(lock, [&]() { return m_queuedBytes < (32u << 20) || m_stop; });
             m_queuedBytes += size;
-            m_queue.push_back(std::move(packet));
+            m_queue.push_back(std::move(item));
+            ++m_submitted;
+            lock.unlock();
+            m_work.notify_one();
+        }
+
+        // A display register write by the game (PMODE..BGCOLOR), applied when the
+        // drawing queued before it has been taken, so the presentation never shows
+        // a buffer the game flipped to before its drawing was processed. The game
+        // itself does not wait, unless the drawing falls more than two vblanks
+        // behind (bounded lag).
+        void submitDisplayWrite(uint32_t regOffset, uint64_t value, uint64_t vsyncTick)
+        {
+            Item item;
+            item.display = true;
+            item.regOffset = regOffset;
+            item.value = value;
+            item.vsyncTick = vsyncTick;
+            std::unique_lock<std::mutex> lock(m_mutex);
+            m_done.wait(lock, [&]()
+                        { return m_stop || m_pendingDisplay == 0u || vsyncTick <= m_appliedDisplayTick + 2u; });
+            ++m_pendingDisplay;
+            m_queue.push_back(std::move(item));
             ++m_submitted;
             lock.unlock();
             m_work.notify_one();
@@ -1156,7 +1184,7 @@ namespace
 #if defined(__APPLE__)
             pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
-            std::deque<std::vector<uint8_t>> batch;
+            std::deque<Item> batch;
             for (;;)
             {
                 {
@@ -1166,39 +1194,72 @@ namespace
                         return;
                     batch.swap(m_queue);
                 }
-                for (const std::vector<uint8_t> &packet : batch)
-                    m_gs->processGIFPacket(packet.data(), static_cast<uint32_t>(packet.size()));
                 uint64_t bytes = 0;
-                for (const std::vector<uint8_t> &packet : batch)
-                    bytes += packet.size();
+                uint32_t displayItems = 0u;
+                uint64_t lastDisplayTick = 0u;
+                for (const Item &item : batch)
+                {
+                    if (item.display)
+                    {
+                        m_gs->applyDisplayWrite(item.regOffset, item.value);
+                        ++displayItems;
+                        lastDisplayTick = item.vsyncTick;
+                        continue;
+                    }
+                    m_gs->processGIFPacket(item.packet.data(), static_cast<uint32_t>(item.packet.size()));
+                    bytes += item.packet.size();
+                }
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
                     m_completed += batch.size();
                     m_queuedBytes -= bytes;
+                    m_pendingDisplay -= displayItems;
+                    if (displayItems != 0u)
+                        m_appliedDisplayTick = lastDisplayTick;
                 }
                 batch.clear();
                 m_done.notify_all();
             }
         }
 
+        struct Item
+        {
+            std::vector<uint8_t> packet;
+            bool display = false;
+            uint32_t regOffset = 0u;
+            uint64_t value = 0u;
+            uint64_t vsyncTick = 0u;
+        };
+
         GS *m_gs = nullptr;
         std::thread m_thread;
         std::mutex m_mutex;
         std::condition_variable m_work;
         std::condition_variable m_done;
-        std::deque<std::vector<uint8_t>> m_queue;
+        std::deque<Item> m_queue;
         uint64_t m_submitted = 0;
         uint64_t m_completed = 0;
         uint64_t m_queuedBytes = 0;
+        uint32_t m_pendingDisplay = 0u;
+        uint64_t m_appliedDisplayTick = 0u;
         bool m_stop = false;
         bool m_running = false;
     };
 
     GsAsyncWorker g_gsAsync;
 
+    void gsAsyncDisplayWrite(uint32_t regOffset, uint64_t value, uint64_t vsyncTick)
+    {
+        g_gsAsync.submitDisplayWrite(regOffset, value, vsyncTick);
+    }
+
     void gsAsyncSync()
     {
+        const auto start = std::chrono::steady_clock::now();
         g_gsAsync.sync();
+        g_gsSyncWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - start).count()),
+                                 std::memory_order_relaxed);
     }
 }
 
@@ -1408,6 +1469,7 @@ bool PS2Runtime::syncCoreSubsystems()
         {
             g_gsAsync.start(&m_gs);
             g_ps2GsSyncHook = &gsAsyncSync;
+            g_ps2GsDisplayWriteHook = &gsAsyncDisplayWrite;
         }
     }
     m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
@@ -3941,13 +4003,15 @@ void PS2Runtime::run()
                 const int32_t rMin = audio.ratioMinPpm.exchange(INT32_MAX);
                 const int32_t rMax = audio.ratioMaxPpm.exchange(INT32_MIN);
                 const uint64_t gameFlips = g_gameFlips.exchange(0u);
+                const double windowNs = (now - s_perfStart) * 1e9;
                 const uint64_t presentFlushes = g_gsPresentFlushes.exchange(0u);
                 const uint64_t presentClean = g_gsPresentClean.exchange(0u);
-                char line[400];
+                char line[480];
                 std::snprintf(line, sizeof(line),
                               "[perf] t=%.1f speed=%.1f%% gameframes=%llu shown=%llu vsyncs=%llu skipped=%llu maxgap=%.0fms loops=%llu loopmax=%.0fms "
                               "getframe=%.1f/%.0fms drew=%llu/%llu aa1=%llu "
-                              "sound q=%.0fms min=%.0fms gaps=%llu silent=%.0fms pitch=%+.1f..%+.1f%% dropped=%.0fms iopahead=%.1fms",
+                              "sound q=%.0fms min=%.0fms gaps=%llu silent=%.0fms pitch=%+.1f..%+.1f%% dropped=%.0fms iopahead=%.1fms "
+                              "ee vif1=%.0f%% gswait=%.0f%% paced=%.0f%% idle=%.0f%%",
                               now, speed,
                               static_cast<unsigned long long>(gameFlips),
                               static_cast<unsigned long long>(stats.framesShown),
@@ -3964,7 +4028,11 @@ void PS2Runtime::run()
                               static_cast<unsigned long long>(under), silent / 48.0,
                               rMin == INT32_MAX ? 0.0 : rMin / 1e4, rMax == INT32_MIN ? 0.0 : rMax / 1e4,
                               dropped / 48.0,
-                              static_cast<double>(m_iopSubsystem->iopLeadCycles()) / 36864.0);
+                              static_cast<double>(m_iopSubsystem->iopLeadCycles()) / 36864.0,
+                              static_cast<double>(g_vif1Ns.exchange(0u)) / windowNs * 100.0,
+                              static_cast<double>(g_gsSyncWaitNs.exchange(0u)) / windowNs * 100.0,
+                              static_cast<double>(g_eeVblankWaitNs.exchange(0u)) / windowNs * 100.0,
+                              static_cast<double>(g_eeIdleWaitNs.exchange(0u)) / windowNs * 100.0);
                 std::cerr << line << std::endl;
                 s_perfStart = now;
                 s_perfVsync = vsyncNow;
@@ -4107,6 +4175,7 @@ void PS2Runtime::run()
         gameThread.join();
     }
     g_ps2GsSyncHook = nullptr;
+    g_ps2GsDisplayWriteHook = nullptr;
     g_gsAsync.stop();
 
     if (m_debugUiInitialized && m_debugUiShutdownCallback)
