@@ -1477,25 +1477,49 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
         }
     }
 
-    // PS2X_PROBE=x,y,seconds: after that many seconds, log the next 60
-    // primitives whose bounding box covers framebuffer pixel (x, y), with the
-    // state that decides their colour. Finds what draws a wrong-looking spot.
+    // PS2X_PROBE=x,y,seconds[,count]: after that many seconds, log the next 60
+    // (or count) primitives whose bounding box covers framebuffer pixel (x, y),
+    // with the state that decides their colour. Finds what draws a wrong-looking
+    // spot. x = -1: any position, but only bounding boxes of at least 64x64.
+    // PS2X_PROBE_ADD=1: only additively blended ones (Cs*a + Cd: glows, lights).
+    // PS2X_PROBE_SELF=1 with x = -1: only primitives textured from the buffer
+    // they draw into (any size): render-to-texture chains such as reductions.
     {
         struct Probe
         {
             bool on = false;
             int x = 0, y = 0;
             double after = 0.0;
+            unsigned count = 60u;
+            bool additiveOnly = false;
+            bool selfOnly = false;
+            int alphaOnly = -1;
         };
         static const Probe s_probe = []()
         {
             Probe p;
             if (const char *text = std::getenv("PS2X_PROBE"))
-                p.on = std::sscanf(text, "%d,%d,%lf", &p.x, &p.y, &p.after) == 3;
+            {
+                const int fields = std::sscanf(text, "%d,%d,%lf,%u", &p.x, &p.y, &p.after, &p.count);
+                p.on = fields >= 3;
+                if (fields < 4)
+                    p.count = 60u;
+            }
+            p.additiveOnly = std::getenv("PS2X_PROBE_ADD") != nullptr;
+            p.selfOnly = std::getenv("PS2X_PROBE_SELF") != nullptr;
+            // PS2X_PROBE_ALPHA=0x48: only primitives with that ALPHA register low byte (any size).
+            if (const char *alphaText = std::getenv("PS2X_PROBE_ALPHA"))
+                p.alphaOnly = static_cast<int>(std::strtol(alphaText, nullptr, 0));
             return p;
         }();
         static uint32_t s_probed = 0u;
-        if (s_probe.on && s_probed < 60u && batch.vertexCount > 0u && ps2xHostSeconds() >= s_probe.after)
+        // ALPHA = (A - B) * C + D: additive is A = Cs (0), B = 0 (2), D = Cd (1).
+        const bool additive = state.prim.abe && (ctx.alpha & 0x3u) == 0u && ((ctx.alpha >> 2) & 0x3u) == 2u &&
+                              ((ctx.alpha >> 6) & 0x3u) == 1u;
+        if (s_probe.on && s_probed < s_probe.count && batch.vertexCount > 0u && ps2xHostSeconds() >= s_probe.after &&
+            (!s_probe.additiveOnly || additive) &&
+            (!s_probe.selfOnly || (state.prim.tme && ctx.tex0.tbp0 == ctx.frame.fbp * 32u)) &&
+            (s_probe.alphaOnly < 0 || (state.prim.abe && static_cast<int>(ctx.alpha & 0xFFu) == s_probe.alphaOnly)))
         {
             const int pofx = ctx.xyoffset.ofx >> 4;
             const int pofy = ctx.xyoffset.ofy >> 4;
@@ -1508,13 +1532,15 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
                 minY = std::min(minY, batch.vertices[i].y - pofy);
                 maxY = std::max(maxY, batch.vertices[i].y - pofy);
             }
-            if (s_probe.x >= minX && s_probe.x <= maxX && s_probe.y >= minY && s_probe.y <= maxY)
+            const bool covers = s_probe.x < 0 ? (s_probe.selfOnly || s_probe.alphaOnly >= 0 || (maxX - minX >= 64.0f && maxY - minY >= 64.0f))
+                                               : (s_probe.x >= minX && s_probe.x <= maxX && s_probe.y >= minY && s_probe.y <= maxY);
+            if (covers)
             {
                 ++s_probed;
                 std::fprintf(stderr,
                              "[probe] t=%.2f type=%u iip=%u tme=%u fge=%u abe=%u fst=%u fbp=%u fpsm=0x%x fbmsk=0x%x zbp=%u zmsk=%u "
                              "tex=(tbp=%u tbw=%u psm=0x%x tw=%u th=%u tcc=%u tfx=%u cbp=%u cpsm=0x%x csa=%u) "
-                             "tex1=0x%llx clamp=0x%llx alpha=0x%llx test=0x%llx fba=0x%llx texa=(%u,%u,%u) fog=(%u,%u,%u)\n",
+                             "tex1=0x%llx clamp=0x%llx alpha=0x%llx test=0x%llx fba=0x%llx texa=(%u,%u,%u) fog=(%u,%u,%u) xyoffset16=(%u,%u)\n",
                              ps2xHostSeconds(), static_cast<uint32_t>(state.prim.type), state.prim.iip, state.prim.tme, state.prim.fge,
                              state.prim.abe, state.prim.fst, ctx.frame.fbp, ctx.frame.psm, ctx.frame.fbmsk, ctx.zbuf.zbp, static_cast<uint32_t>(ctx.zbuf.zmask),
                              ctx.tex0.tbp0, ctx.tex0.tbw, ctx.tex0.psm, ctx.tex0.tw, ctx.tex0.th, ctx.tex0.tcc, ctx.tex0.tfx,
@@ -1522,12 +1548,13 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
                              static_cast<unsigned long long>(ctx.tex1), static_cast<unsigned long long>(ctx.clamp),
                              static_cast<unsigned long long>(ctx.alpha), static_cast<unsigned long long>(ctx.test),
                              static_cast<unsigned long long>(ctx.fba), state.texa.ta0, state.texa.aem, state.texa.ta1,
-                             state.fogR, state.fogG, state.fogB);
+                             state.fogR, state.fogG, state.fogB,
+                             static_cast<unsigned>(ctx.xyoffset.ofx), static_cast<unsigned>(ctx.xyoffset.ofy));
                 for (uint32_t i = 0; i < count; ++i)
                 {
                     const GSVertex &vx = batch.vertices[i];
-                    std::fprintf(stderr, "[probe]   v%u xy=(%.1f,%.1f) z=%.0f stq=(%g,%g,%g) uv=(%u,%u) rgba=(%u,%u,%u,%u) fog=%u\n",
-                                 i, vx.x - pofx, vx.y - pofy, static_cast<double>(vx.z), vx.s, vx.t, vx.q, vx.u >> 4, vx.v >> 4,
+                    std::fprintf(stderr, "[probe]   v%u xy=(%.4f,%.4f) z=%.0f stq=(%.9g,%.9g,%.9g) uv=(%u,%u) rgba=(%u,%u,%u,%u) fog=%u\n",
+                                 i, vx.x - static_cast<float>(ctx.xyoffset.ofx) / 16.0f, vx.y - static_cast<float>(ctx.xyoffset.ofy) / 16.0f, static_cast<double>(vx.z), vx.s, vx.t, vx.q, vx.u >> 4, vx.v >> 4,
                                  vx.r, vx.g, vx.b, vx.a, vx.fog);
                 }
             }
@@ -1816,6 +1843,25 @@ uint32_t GSCpuBackend::LookupCLUT(const GSDrawState &state,
     return 0xFFFF00FFu;
 }
 
+// GS pixel and texel rules (PS2X_GS_PIXEL=center restores the old ones):
+// pixels are sampled at their integer corner with a top-left fill rule, and
+// texels are addressed half a texel back, (u - 0.5), by both filters: nearest
+// takes floor(u - 0.5), bilinear blends from there. Manhunt's light glows
+// depend on it: each light's visibility is averaged down 16->8->4->2->1 pixel
+// with bilinear reads at exact texel corners, and the glow reads the result
+// with a nearest lookup at (x + 1.0, y + 1.0). Sampling pixel centres shifted
+// every step by a texel into the surrounding world (alpha 0x80), so lights
+// shone through walls at full strength.
+static bool gsPixelRules()
+{
+    static const bool s_gs = []()
+    {
+        const char *text = std::getenv("PS2X_GS_PIXEL");
+        return !(text && std::strcmp(text, "center") == 0);
+    }();
+    return s_gs;
+}
+
 uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t, float q, uint16_t u, uint16_t v)
 {
     const auto &ctx = state.context;
@@ -1876,6 +1922,8 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
 
     if (!state.linearFilter)
     {
+        if (gsPixelRules())
+            return samplePoint(static_cast<int>(std::floor(texUf - 0.5f)), static_cast<int>(std::floor(texVf - 0.5f)));
         return samplePoint(static_cast<int>(texUf), static_cast<int>(texVf));
     }
 
@@ -1941,12 +1989,29 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
     if (y0 > y1)
         std::swap(y0, y1);
 
-    const int unclippedX0 = x0;
-    const int unclippedY0 = y0;
+    // GS rules: exact 12.4 corners, pixels ceil(x0) .. ceil(x1) - 1 sampled at
+    // their integer corner (see gsPixelRules). The old path truncated the
+    // corners and sampled pixel centres.
+    const bool gsRules = gsPixelRules();
+    const float ex0 = v0.x - static_cast<float>(ctx.xyoffset.ofx) / 16.0f;
+    const float ex1 = v1.x - static_cast<float>(ctx.xyoffset.ofx) / 16.0f;
+    const float ey0 = v0.y - static_cast<float>(ctx.xyoffset.ofy) / 16.0f;
+    const float ey1 = v1.y - static_cast<float>(ctx.xyoffset.ofy) / 16.0f;
+    int unclippedX0 = x0;
+    int unclippedY0 = y0;
     const int spanX = std::max(1, x1 - x0);
     const int spanY = std::max(1, y1 - y0);
-    const int unclippedX1 = unclippedX0 + spanX - 1;
-    const int unclippedY1 = unclippedY0 + spanY - 1;
+    int unclippedX1 = unclippedX0 + spanX - 1;
+    int unclippedY1 = unclippedY0 + spanY - 1;
+    if (gsRules)
+    {
+        unclippedX0 = static_cast<int>(std::ceil(std::min(ex0, ex1)));
+        unclippedX1 = static_cast<int>(std::ceil(std::max(ex0, ex1))) - 1;
+        unclippedY0 = static_cast<int>(std::ceil(std::min(ey0, ey1)));
+        unclippedY1 = static_cast<int>(std::ceil(std::max(ey0, ey1))) - 1;
+        if (unclippedX1 < unclippedX0 || unclippedY1 < unclippedY0)
+            return;
+    }
 
     // If the sprite rectangle is fully outside scissor, nothing should render.
     if (unclippedX1 < ctx.scissor.x0 || unclippedX0 > ctx.scissor.x1 ||
@@ -1978,7 +2043,14 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
         const int texH = state.textureHeight;
 
         float u0f, v0f, u1f, v1f;
-        if (state.prim.fst)
+        if (state.prim.fst && gsRules)
+        {
+            u0f = static_cast<float>(v0.u) / 16.0f; // 14.4 fixed point, fraction kept
+            v0f = static_cast<float>(v0.v) / 16.0f;
+            u1f = static_cast<float>(v1.u) / 16.0f;
+            v1f = static_cast<float>(v1.v) / 16.0f;
+        }
+        else if (state.prim.fst)
         {
             u0f = static_cast<float>(v0.u >> 4);
             v0f = static_cast<float>(v0.v >> 4);
@@ -2006,12 +2078,14 @@ void GSCpuBackend::DrawSprite(const GSPrimitiveBatch &batch)
         forEachRowBand(drawY0, drawY1, spritePixels, ctx.frame.psm, [&](int bandY0, int bandY1) {
         for (int y = bandY0; y <= bandY1; ++y)
         {
-            float ty = (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
+            float ty = gsRules ? (ey1 != ey0 ? (static_cast<float>(y) - ey0) / (ey1 - ey0) : 0.0f)
+                               : (static_cast<float>(y - unclippedY0) + 0.5f) / spriteH;
             float texVf = v0f + (v1f - v0f) * ty;
 
             for (int x = drawX0; x <= drawX1; ++x)
             {
-                float tx = (static_cast<float>(x - unclippedX0) + 0.5f) / spriteW;
+                float tx = gsRules ? (ex1 != ex0 ? (static_cast<float>(x) - ex0) / (ex1 - ex0) : 0.0f)
+                                   : (static_cast<float>(x - unclippedX0) + 0.5f) / spriteW;
                 float texUf = u0f + (u1f - u0f) * tx;
                 uint32_t texel = 0xFFFF00FFu;
                 if (state.prim.fst)
@@ -2057,15 +2131,19 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
     const GSVertex &v2 = batch.vertices[2];
     const auto &ctx = state.context;
 
-    int ofx = ctx.xyoffset.ofx >> 4;
-    int ofy = ctx.xyoffset.ofy >> 4;
+    const bool gsRules = gsPixelRules();
+    // Exact 12.4 offsets with the GS rules (the old path dropped the fraction).
+    const float ofxf = gsRules ? static_cast<float>(ctx.xyoffset.ofx) / 16.0f : static_cast<float>(ctx.xyoffset.ofx >> 4);
+    const float ofyf = gsRules ? static_cast<float>(ctx.xyoffset.ofy) / 16.0f : static_cast<float>(ctx.xyoffset.ofy >> 4);
+    // Where a pixel is sampled: its integer corner on the GS, its centre in the old path.
+    const float kSample = gsRules ? 0.0f : 0.5f;
 
-    float fx0 = v0.x - static_cast<float>(ofx);
-    float fy0 = v0.y - static_cast<float>(ofy);
-    float fx1 = v1.x - static_cast<float>(ofx);
-    float fy1 = v1.y - static_cast<float>(ofy);
-    float fx2 = v2.x - static_cast<float>(ofx);
-    float fy2 = v2.y - static_cast<float>(ofy);
+    float fx0 = v0.x - ofxf;
+    float fy0 = v0.y - ofyf;
+    float fx1 = v1.x - ofxf;
+    float fy1 = v1.y - ofyf;
+    float fx2 = v2.x - ofxf;
+    float fy2 = v2.y - ofyf;
 
     int minX = static_cast<int>(std::floor(std::min({fx0, fx1, fx2})));
     int maxX = static_cast<int>(std::ceil(std::max({fx0, fx1, fx2})));
@@ -2092,6 +2170,21 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
     const float invAbsDenom = 1.0f / std::fabs(denom);
     constexpr float kEdgeEpsilon = 1.0e-4f;
 
+    // GS coverage: edge functions in double are exact for 12.4 coordinates and
+    // integer sample points; a pixel exactly on an edge belongs to the triangle
+    // only if that edge is a top or left one (inward normal pointing +x, or
+    // straight down), so two triangles sharing an edge never both draw it.
+    const double windingD = static_cast<double>(winding);
+    const double ge0x = (static_cast<double>(fy1) - fy2) * windingD, ge0y = (static_cast<double>(fx2) - fx1) * windingD;
+    const double ge1x = (static_cast<double>(fy2) - fy0) * windingD, ge1y = (static_cast<double>(fx0) - fx2) * windingD;
+    const double ge2x = (static_cast<double>(fy0) - fy1) * windingD, ge2y = (static_cast<double>(fx1) - fx0) * windingD;
+    const bool topLeft0 = ge0x > 0.0 || (ge0x == 0.0 && ge0y > 0.0);
+    const bool topLeft1 = ge1x > 0.0 || (ge1x == 0.0 && ge1y > 0.0);
+    const bool topLeft2 = ge2x > 0.0 || (ge2x == 0.0 && ge2y > 0.0);
+    const double denomD = ((static_cast<double>(fy1) - fy2) * (static_cast<double>(fx0) - fx2) +
+                           (static_cast<double>(fx2) - fx1) * (static_cast<double>(fy0) - fy2)) * windingD;
+    const double invAbsDenomD = 1.0 / denomD;
+
     const int64_t boxPixels = static_cast<int64_t>(maxX - minX + 1) * (maxY - minY + 1);
     // Each barycentric weight is linear in x along a row (w = a*px + b), so the
     // pixels a row can cover form one span. Visiting only that span (plus a
@@ -2105,12 +2198,12 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
     forEachRowBand(minY, maxY, boxPixels, ctx.frame.psm, [&](int bandY0, int bandY1) {
     for (int y = bandY0; y <= bandY1; ++y)
     {
-        float py = static_cast<float>(y) + 0.5f;
+        float py = static_cast<float>(y) + kSample;
         const float b0 = ((fy1 - fy2) * (-fx2) + (fx2 - fx1) * (py - fy2)) * edgeScale;
         const float b1 = ((fy2 - fy0) * (-fx2) + (fx0 - fx2) * (py - fy2)) * edgeScale;
         const float b2 = 1.0f - b0 - b1;
-        float spanLo = static_cast<float>(minX) + 0.5f;
-        float spanHi = static_cast<float>(maxX) + 0.5f;
+        float spanLo = static_cast<float>(minX) + kSample;
+        float spanHi = static_cast<float>(maxX) + kSample;
         bool rowEmpty = false;
         auto clipSpan = [&](float a, float b)
         {
@@ -2127,18 +2220,35 @@ void GSCpuBackend::DrawTriangle(const GSPrimitiveBatch &batch)
         clipSpan(a2, b2);
         if (rowEmpty || !(spanLo <= spanHi + 2.0f))
             continue;
-        const int spanX0 = std::max(minX, static_cast<int>(std::floor(spanLo - 0.5f)) - 1);
-        const int spanX1 = std::min(maxX, static_cast<int>(std::ceil(spanHi - 0.5f)) + 1);
+        const int spanX0 = std::max(minX, static_cast<int>(std::floor(spanLo - kSample)) - 1);
+        const int spanX1 = std::min(maxX, static_cast<int>(std::ceil(spanHi - kSample)) + 1);
         for (int x = spanX0; x <= spanX1; ++x)
         {
-            float px = static_cast<float>(x) + 0.5f;
+            float px = static_cast<float>(x) + kSample;
 
-            float w0 = (((fy1 - fy2) * (px - fx2) + (fx2 - fx1) * (py - fy2)) * winding) * invAbsDenom;
-            float w1 = (((fy2 - fy0) * (px - fx2) + (fx0 - fx2) * (py - fy2)) * winding) * invAbsDenom;
-            float w2 = 1.0f - w0 - w1;
+            float w0, w1, w2;
+            if (gsRules)
+            {
+                const double dx = static_cast<double>(px) - fx2, dy = static_cast<double>(py) - fy2;
+                const double e0 = ge0x * dx + ge0y * dy;
+                const double e1 = ge1x * dx + ge1y * dy;
+                const double e2 = denomD - e0 - e1;
+                if (e0 < 0.0 || e1 < 0.0 || e2 < 0.0 ||
+                    (e0 == 0.0 && !topLeft0) || (e1 == 0.0 && !topLeft1) || (e2 == 0.0 && !topLeft2))
+                    continue;
+                w0 = static_cast<float>(e0 * invAbsDenomD);
+                w1 = static_cast<float>(e1 * invAbsDenomD);
+                w2 = 1.0f - w0 - w1;
+            }
+            else
+            {
+                w0 = (((fy1 - fy2) * (px - fx2) + (fx2 - fx1) * (py - fy2)) * winding) * invAbsDenom;
+                w1 = (((fy2 - fy0) * (px - fx2) + (fx0 - fx2) * (py - fy2)) * winding) * invAbsDenom;
+                w2 = 1.0f - w0 - w1;
 
-            if (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon)
-                continue;
+                if (w0 < -kEdgeEpsilon || w1 < -kEdgeEpsilon || w2 < -kEdgeEpsilon)
+                    continue;
+            }
 
             double z = v0.z * w0 + v1.z * w1 + v2.z * w2;
 
