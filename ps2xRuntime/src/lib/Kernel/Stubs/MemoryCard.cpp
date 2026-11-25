@@ -1,6 +1,11 @@
 #include "Common.h"
 #include "MemoryCard.h"
 
+#include <sys/stat.h>
+#if !defined(_WIN32) && !defined(__APPLE__)
+#include <fcntl.h>
+#endif
+
 namespace ps2_stubs
 {
     namespace
@@ -268,6 +273,36 @@ namespace ps2_stubs
             return std::chrono::system_clock::to_time_t(systemTime);
         }
 
+        // When a host file was created, in nanoseconds since 1970 (0 if the
+        // platform cannot tell). Copies made with cp -p keep it close: macOS
+        // moves the creation time back with the modification time.
+        int64_t hostCreationNsMc(const std::filesystem::path &path)
+        {
+#if defined(__APPLE__)
+            struct stat st{};
+            if (::stat(path.c_str(), &st) == 0)
+            {
+                return static_cast<int64_t>(st.st_birthtimespec.tv_sec) * 1000000000LL +
+                       static_cast<int64_t>(st.st_birthtimespec.tv_nsec);
+            }
+#elif defined(_WIN32)
+            struct _stat64 st{};
+            if (::_wstat64(path.c_str(), &st) == 0)
+            {
+                return static_cast<int64_t>(st.st_ctime) * 1000000000LL; // creation time on Windows
+            }
+#elif defined(STATX_BTIME)
+            struct statx stx{};
+            if (::statx(AT_FDCWD, path.c_str(), 0, STATX_BTIME, &stx) == 0 && (stx.stx_mask & STATX_BTIME))
+            {
+                return static_cast<int64_t>(stx.stx_btime.tv_sec) * 1000000000LL +
+                       static_cast<int64_t>(stx.stx_btime.tv_nsec);
+            }
+#endif
+            (void)path;
+            return 0;
+        }
+
         void writeMcCString(uint8_t *rdram, uint32_t addr, const std::string &value)
         {
             if (addr == 0u)
@@ -306,10 +341,11 @@ namespace ps2_stubs
                                  const std::string &name,
                                  bool isDirectory,
                                  uint32_t sizeBytes,
-                                 std::time_t modifiedTime)
+                                 std::time_t modifiedTime,
+                                 std::time_t createdTime)
         {
             std::memset(&entry, 0, sizeof(entry));
-            writeMcDateTime(entry._Create, modifiedTime);
+            writeMcDateTime(entry._Create, createdTime);
             writeMcDateTime(entry._Modify, modifiedTime);
             entry.FileSizeByte = isDirectory ? 0u : sizeBytes;
             entry.AttrFile = static_cast<uint16_t>(kMcAttrReadable |
@@ -556,7 +592,7 @@ namespace ps2_stubs
         }
 
         RUNTIME_LOG("[MC] Chdir port=" << port << " '" << requestedDir
-                                       << "' -> result=" << result << " cwd='" << currentDir << "'");
+                                       << "' -> result=" << result << " cwd='" << currentDir << "'" << std::endl);
         writeMcCString(rdram, currentDirAddr, currentDir);
         setReturnS32(ctx, 0);
     }
@@ -772,14 +808,25 @@ namespace ps2_stubs
                                 return;
                             }
                             SceMcTblGetDir entry{};
-                            fillMcDirTableEntry(entry, name, true, 0u, now);
+                            fillMcDirTableEntry(entry, name, true, 0u, now, now);
                             entries.push_back(entry);
                         };
 
                         appendSpecial(".");
                         appendSpecial("..");
 
-                        std::vector<std::filesystem::directory_entry> dirEntries;
+                        // A real card lists a directory in the order its entries were
+                        // created, and games depend on it: Manhunt reads its save slots
+                        // from entries 5-12, after ".", "..", icon.sys, the icon and its
+                        // data file. Sorted by name, MANHUNT0.SAV came before PS2VIEW.ICO
+                        // and every slot showed EMPTY. So list by creation time.
+                        struct HostEntry
+                        {
+                            std::filesystem::directory_entry entry;
+                            std::string name;
+                            int64_t createdNs = 0;
+                        };
+                        std::vector<HostEntry> dirEntries;
                         for (const auto &entry : std::filesystem::directory_iterator(
                                  hostDir, std::filesystem::directory_options::skip_permission_denied, ec))
                         {
@@ -787,37 +834,50 @@ namespace ps2_stubs
                             {
                                 break;
                             }
-                            dirEntries.push_back(entry);
+                            HostEntry row{entry, entry.path().filename().string(), 0};
+                            if (row.name.empty() || row.name[0] == '.')
+                            {
+                                continue; // host files such as .DS_Store are not on the card
+                            }
+                            row.createdNs = hostCreationNsMc(entry.path());
+                            dirEntries.push_back(std::move(row));
                         }
 
                         std::sort(dirEntries.begin(), dirEntries.end(),
-                                  [](const std::filesystem::directory_entry &lhs,
-                                     const std::filesystem::directory_entry &rhs)
+                                  [](const HostEntry &lhs, const HostEntry &rhs)
                                   {
-                                      return toLowerAscii(lhs.path().filename().string()) <
-                                             toLowerAscii(rhs.path().filename().string());
+                                      if (lhs.createdNs != rhs.createdNs)
+                                      {
+                                          return lhs.createdNs < rhs.createdNs;
+                                      }
+                                      return toLowerAscii(lhs.name) < toLowerAscii(rhs.name);
                                   });
 
-                        for (const auto &entry : dirEntries)
+                        for (const HostEntry &row : dirEntries)
                         {
-                            const std::string name = entry.path().filename().string();
+                            const std::string &name = row.name;
                             if (!wildcardMatch(pattern, name))
                             {
                                 continue;
                             }
 
+                            const std::filesystem::directory_entry &entry = row.entry;
                             std::error_code entryEc;
                             const bool isDirectory = entry.is_directory(entryEc) && !entryEc;
                             const uint32_t sizeBytes =
                                 isDirectory ? 0u : static_cast<uint32_t>(entry.file_size(entryEc));
                             entryEc.clear();
                             const std::time_t modifiedTime = fileTimeToTimeTMc(entry.last_write_time(entryEc));
+                            const std::time_t stamp = entryEc ? now : modifiedTime;
+                            const std::time_t createdTime =
+                                row.createdNs > 0 ? static_cast<std::time_t>(row.createdNs / 1000000000LL) : stamp;
                             SceMcTblGetDir tableEntry{};
                             fillMcDirTableEntry(tableEntry,
                                                 name,
                                                 isDirectory,
                                                 sizeBytes,
-                                                entryEc ? now : modifiedTime);
+                                                stamp,
+                                                createdTime);
                             entries.push_back(tableEntry);
                         }
 
@@ -842,8 +902,16 @@ namespace ps2_stubs
 
             setMcCommandResultLocked(kMcCmdGetDir, result);
         }
-        RUNTIME_LOG("[MC] GetDir port=" << port << " '" << rawPath
-                                        << "' maxent=" << maxEntries << " -> result=" << result);
+        {
+            std::ostringstream names; // the order the game sees, e.g. [.,..,icon.sys,...]
+            const size_t shown = std::min(entries.size(), maxEntries > 0 ? static_cast<size_t>(maxEntries) : 0u);
+            for (size_t i = 0; i < shown; ++i)
+                names << (i ? "," : " [") << entries[i].EntryName;
+            if (shown)
+                names << "]";
+            RUNTIME_LOG("[MC] GetDir port=" << port << " '" << rawPath << "' maxent=" << maxEntries
+                                            << " -> result=" << result << names.str() << std::endl);
+        }
         setReturnS32(ctx, 0);
     }
 
@@ -915,7 +983,7 @@ namespace ps2_stubs
                 s_lastInfo = info;
                 RUNTIME_LOG("[MC] GetInfo port=" << port << " type=" << cardType
                                                  << " free=" << freeBlocks << " format=" << format
-                                                 << " result=" << result);
+                                                 << " result=" << result << std::endl);
             }
         }
         setReturnS32(ctx, 0);
@@ -1050,6 +1118,8 @@ namespace ps2_stubs
             }
             setMcCommandResultLocked(kMcCmdOpen, result);
         }
+        RUNTIME_LOG("[MC] Open port=" << port << " '" << path << "' flags=0x" << std::hex << flags << std::dec
+                                      << " -> " << result << std::endl);
         setReturnS32(ctx, 0);
     }
 
@@ -1227,7 +1297,7 @@ namespace ps2_stubs
             // The per-frame card polls (GetInfo, cmd 1) are logged by GetInfo itself.
             static int32_t s_lastCmd = -1, s_lastResult = 0;
             if (!(cmd == 1 && s_lastCmd == 1 && result == s_lastResult))
-                RUNTIME_LOG("[MC] Sync cmd=" << cmd << " result=" << result);
+                RUNTIME_LOG("[MC] Sync cmd=" << cmd << " result=" << result << std::endl);
             s_lastCmd = static_cast<int32_t>(cmd);
             s_lastResult = static_cast<int32_t>(result);
         }
