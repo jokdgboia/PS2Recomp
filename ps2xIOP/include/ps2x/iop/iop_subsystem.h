@@ -29,6 +29,11 @@ namespace ps2x::iop
         [[nodiscard]] ModuleLoadResult loadModuleBuffer(uint32_t guestAddress, const void *arguments = nullptr, uint32_t argumentSize = 0);
         [[nodiscard]] bool stopModule(int32_t moduleId, int32_t *result = nullptr);
         void runEeCycles(uint64_t eeCycles) noexcept;
+        // Run the IOP ahead of the EE clock, e.g. so a status poll right after an
+        // RPC sees the server's reaction; later EE steps wait until the EE catches up.
+        void runIopAhead(uint64_t iopCycles) noexcept;
+        // IOP cycles the IOP clock is ahead of the EE clock / 8 (for diagnostics).
+        [[nodiscard]] int64_t iopLeadCycles() const noexcept;
         // Interleaved 48 kHz stereo frames from the emulated sound processor.
         size_t takeAudioSamples(int16_t *out, size_t maxFrames);
 

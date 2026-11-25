@@ -171,6 +171,16 @@ namespace ps2x::iop
         m_impl->emulator.runEeCycles(eeCycles);
     }
 
+    void IopSubsystem::runIopAhead(uint64_t iopCycles) noexcept
+    {
+        m_impl->emulator.runAhead(iopCycles);
+    }
+
+    int64_t IopSubsystem::iopLeadCycles() const noexcept
+    {
+        return m_impl->emulator.leadCycles();
+    }
+
     size_t IopSubsystem::takeAudioSamples(int16_t *out, size_t maxFrames)
     {
         return m_impl->emulator.takeAudioSamples(out, maxFrames);

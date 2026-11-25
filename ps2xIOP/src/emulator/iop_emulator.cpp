@@ -136,6 +136,7 @@ namespace ps2x::iop::detail
             totalCycles = 0;
             totalInstructions = 0;
             eeCycleCarry = 0;
+            eeTime = 0;
             activeCpu = nullptr;
             lastError.clear();
             servicingDmaInterrupts = false;
@@ -766,6 +767,9 @@ namespace ps2x::iop::detail
         uint64_t totalCycles = 0;
         uint64_t totalInstructions = 0;
         uint64_t eeCycleCarry = 0;
+        // How far the EE clock has come, in IOP cycles (EE cycles / 8). The IOP
+        // may run ahead of it in RPC bursts, never behind.
+        uint64_t eeTime = 0;
         CpuState *activeCpu = nullptr;
         std::string lastError;
         bool servicingDmaInterrupts = false;
@@ -807,11 +811,32 @@ namespace ps2x::iop::detail
 
     void IopEmulator::runEeCycles(uint64_t eeCycles) noexcept
     {
+        // The IOP runs at 1/8 of the EE clock. RPC bursts (runAhead and the
+        // synchronous-RPC wait in iop_rpc.cpp) run it ahead of the EE without
+        // charging the EE, so if every EE step also ran the IOP its clock drifted
+        // ahead of real time: about 10% in Manhunt's gameplay, and the SPU2 then
+        // made ~53,000 samples per real second for a 48 kHz output (dropped as
+        // overflow: garbled sound). Now an EE step only brings the IOP up to the
+        // EE clock: after a burst it waits until the EE catches up.
+        constexpr uint64_t kMaxLead = 1'843'200u; // 50 ms: forgive longer leads (boot-time loads)
         const uint64_t total = m_impl->eeCycleCarry + eeCycles;
-        const uint64_t iopCycles = total / 8u;
         m_impl->eeCycleCarry = total % 8u;
+        m_impl->eeTime += total / 8u;
+        if (m_impl->totalCycles > m_impl->eeTime + kMaxLead)
+            m_impl->eeTime = m_impl->totalCycles - kMaxLead;
+        if (m_impl->totalCycles < m_impl->eeTime)
+            m_impl->runCycles(m_impl->eeTime - m_impl->totalCycles);
+    }
+
+    void IopEmulator::runAhead(uint64_t iopCycles) noexcept
+    {
         if (iopCycles)
             m_impl->runCycles(iopCycles);
+    }
+
+    int64_t IopEmulator::leadCycles() const noexcept
+    {
+        return static_cast<int64_t>(m_impl->totalCycles) - static_cast<int64_t>(m_impl->eeTime);
     }
 
     RpcResult IopEmulator::handleRpc(const RpcRequest &request)

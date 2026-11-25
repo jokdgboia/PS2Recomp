@@ -396,7 +396,163 @@ namespace
 }
 
 
-// Host output for the emulated SPU2 (48 kHz stereo), refilled every frame.
+// Host output for the emulated SPU2 (48 kHz stereo).
+//
+// The audio device's own thread pulls the sound (raylib stream callback), so
+// a slow window frame can no longer starve it. Between the SPU2 and the
+// device sits an elastic buffer: it aims to keep kTarget frames (50 ms)
+// queued and plays slightly slower (down to 95%) or faster when the queue
+// drifts, so the game running a little behind real time stretches the sound
+// instead of leaving holes in it. Before, every missing sample became
+// silence inside each 21 ms block, which crackled through every slowdown.
+// When the queue does run dry, the sound fades out, waits until kTarget is
+// queued again and fades back in: one clean gap instead of many tiny ones.
+namespace
+{
+    struct HostAudio
+    {
+        static constexpr size_t kRingFrames = 16384u;  // 0.34 s
+        static constexpr double kTarget = 2400.0;      // 50 ms queued
+        static constexpr double kMaxQueued = 9600.0;   // drop the oldest past 200 ms
+        static constexpr double kMaxStretch = 0.05;    // play 95%..105% of normal speed
+        static constexpr float kFadeStep = 1.0f / 240.0f; // 5 ms fades
+
+        std::atomic<ps2x::iop::IopSubsystem *> iop{nullptr};
+        std::vector<float> ring = std::vector<float>(kRingFrames * 2u, 0.0f);
+        size_t head = 0u;      // index of the oldest queued frame
+        size_t count = 0u;     // frames queued
+        double frac = 0.0;     // position between ring[head] and the next frame
+        double ratio = 1.0;    // input frames used per output frame
+        bool buffering = true;
+        float gain = 0.0f;
+        float lastLeft = 0.0f, lastRight = 0.0f;
+
+        // Counted on the audio thread, read and reset by the [perf] line.
+        std::atomic<uint64_t> outFrames{0}, silentFrames{0}, underruns{0}, dropped{0};
+        std::atomic<uint64_t> queueSum{0}, queueCalls{0};
+        std::atomic<uint32_t> queueMin{UINT32_MAX};
+        std::atomic<int32_t> ratioMinPpm{INT32_MAX}, ratioMaxPpm{INT32_MIN};
+
+        float frameAt(size_t offset, int channel) const
+        {
+            return ring[((head + offset) % kRingFrames) * 2u + static_cast<size_t>(channel)];
+        }
+
+        void pull()
+        {
+            ps2x::iop::IopSubsystem *source = iop.load(std::memory_order_acquire);
+            if (!source)
+                return;
+            static thread_local std::vector<int16_t> s_take(4096u * 2u);
+            for (;;)
+            {
+                const size_t room = kRingFrames - count;
+                if (room == 0u)
+                    break;
+                const size_t want = std::min<size_t>(room, 4096u);
+                const size_t got = source->takeAudioSamples(s_take.data(), want);
+                for (size_t i = 0; i < got; ++i)
+                {
+                    const size_t slot = ((head + count + i) % kRingFrames) * 2u;
+                    ring[slot] = static_cast<float>(s_take[i * 2u]) * (1.0f / 32768.0f);
+                    ring[slot + 1u] = static_cast<float>(s_take[i * 2u + 1u]) * (1.0f / 32768.0f);
+                }
+                count += got;
+                if (got < want)
+                    break;
+            }
+            if (static_cast<double>(count) > kMaxQueued)
+            {
+                const size_t drop = count - static_cast<size_t>(kTarget);
+                head = (head + drop) % kRingFrames;
+                count -= drop;
+                dropped.fetch_add(drop, std::memory_order_relaxed);
+            }
+        }
+
+        void render(int16_t *out, unsigned int frames)
+        {
+            pull();
+            const double queued = static_cast<double>(count) - frac;
+            queueSum.fetch_add(static_cast<uint64_t>(std::max(0.0, queued)), std::memory_order_relaxed);
+            queueCalls.fetch_add(1u, std::memory_order_relaxed);
+            const uint32_t queuedFrames = static_cast<uint32_t>(std::max(0.0, queued));
+            uint32_t seenMin = queueMin.load(std::memory_order_relaxed);
+            while (queuedFrames < seenMin && !queueMin.compare_exchange_weak(seenMin, queuedFrames, std::memory_order_relaxed)) {}
+
+            if (buffering && queued >= kTarget)
+            {
+                buffering = false; // fade back in from silence
+                gain = 0.0f;
+            }
+            // Steer the speed towards kTarget queued: 10% of the error, at most 5%,
+            // smoothed over about 100 ms so it never wobbles audibly.
+            const double wanted = 1.0 + std::clamp((queued - kTarget) / kTarget * 0.1, -kMaxStretch, kMaxStretch);
+            ratio += (wanted - ratio) * std::min(1.0, static_cast<double>(frames) / 4800.0);
+            const int32_t ppm = static_cast<int32_t>(std::lround((ratio - 1.0) * 1e6));
+            int32_t seen = ratioMinPpm.load(std::memory_order_relaxed);
+            while (ppm < seen && !ratioMinPpm.compare_exchange_weak(seen, ppm, std::memory_order_relaxed)) {}
+            seen = ratioMaxPpm.load(std::memory_order_relaxed);
+            while (ppm > seen && !ratioMaxPpm.compare_exchange_weak(seen, ppm, std::memory_order_relaxed)) {}
+
+            uint64_t silent = 0u;
+            for (unsigned int i = 0; i < frames; ++i)
+            {
+                float left = 0.0f, right = 0.0f;
+                if (!buffering)
+                {
+                    if (count >= 2u)
+                    {
+                        const float f = static_cast<float>(frac);
+                        left = frameAt(0, 0) + (frameAt(1, 0) - frameAt(0, 0)) * f;
+                        right = frameAt(0, 1) + (frameAt(1, 1) - frameAt(0, 1)) * f;
+                        lastLeft = left;
+                        lastRight = right;
+                        frac += ratio;
+                        const size_t whole = static_cast<size_t>(frac);
+                        frac -= static_cast<double>(whole);
+                        const size_t used = std::min(whole, count);
+                        head = (head + used) % kRingFrames;
+                        count -= used;
+                        gain = std::min(1.0f, gain + kFadeStep);
+                    }
+                    else
+                    {
+                        // Ran dry: fade the last sample out, then wait for kTarget again.
+                        buffering = true;
+                        underruns.fetch_add(1u, std::memory_order_relaxed);
+                        left = lastLeft;
+                        right = lastRight;
+                    }
+                }
+                if (buffering)
+                {
+                    gain = std::max(0.0f, gain - kFadeStep);
+                    left = lastLeft;
+                    right = lastRight;
+                    if (gain == 0.0f)
+                        ++silent;
+                }
+                out[i * 2u] = static_cast<int16_t>(std::clamp(left * gain, -1.0f, 1.0f) * 32767.0f);
+                out[i * 2u + 1u] = static_cast<int16_t>(std::clamp(right * gain, -1.0f, 1.0f) * 32767.0f);
+            }
+            outFrames.fetch_add(frames, std::memory_order_relaxed);
+            silentFrames.fetch_add(silent, std::memory_order_relaxed);
+        }
+    };
+
+    HostAudio &hostAudio()
+    {
+        static HostAudio s_audio;
+        return s_audio;
+    }
+
+    void hostAudioCallback(void *bufferData, unsigned int frames)
+    {
+        hostAudio().render(static_cast<int16_t *>(bufferData), frames);
+    }
+}
+
 static AudioStream s_spu2Stream{};
 static bool s_spu2StreamReady = false;
 
@@ -405,11 +561,13 @@ static void openSpu2Stream()
 #if !defined(PLATFORM_VITA)
     if (!IsAudioDeviceReady() || s_spu2StreamReady)
         return;
-    SetAudioStreamBufferSizeDefault(1024);
     s_spu2Stream = LoadAudioStream(48000, 16, 2);
     s_spu2StreamReady = IsAudioStreamValid(s_spu2Stream);
     if (s_spu2StreamReady)
+    {
+        SetAudioStreamCallback(s_spu2Stream, hostAudioCallback);
         PlayAudioStream(s_spu2Stream);
+    }
 #endif
 }
 
@@ -420,26 +578,69 @@ static void closeSpu2Stream()
         return;
     StopAudioStream(s_spu2Stream);
     UnloadAudioStream(s_spu2Stream);
+    hostAudio().iop.store(nullptr, std::memory_order_release);
     s_spu2StreamReady = false;
 #endif
 }
 
+// Called every window frame; the audio thread does the rest.
 static void pumpSpu2Stream(ps2x::iop::IopSubsystem &iop)
 {
-#if !defined(PLATFORM_VITA)
-    if (!s_spu2StreamReady)
-        return;
-    constexpr size_t kFrames = 1024u;
-    static std::vector<int16_t> buffer(kFrames * 2u);
-    while (IsAudioStreamProcessed(s_spu2Stream))
+    hostAudio().iop.store(&iop, std::memory_order_release);
+}
+
+double ps2xHostSeconds(); // ps2_pad.cpp: seconds since the runner started
+extern std::atomic<uint64_t> g_gsPresentFlushes, g_gsPresentClean; // gs_cpu_backend.cpp
+extern std::atomic<uint64_t> g_gameFlips;                          // EeScheduler.cpp: game frames
+
+// Window-side measurements for the [perf] line: how evenly new game frames
+// reached the screen.
+namespace
+{
+    struct PresentStats
     {
-        const size_t got = iop.takeAudioSamples(buffer.data(), kFrames);
-        std::fill(buffer.begin() + static_cast<std::ptrdiff_t>(got * 2u), buffer.end(), int16_t{0});
-        UpdateAudioStream(s_spu2Stream, buffer.data(), static_cast<int>(kFrames));
+        uint64_t latches = 0u;      // new emulated vsyncs picked up by the window
+        uint64_t vsyncsSkipped = 0u; // vsyncs that were never on screen
+        double maxLatchGapMs = 0.0;
+        double lastLatchTime = 0.0;
+        uint64_t loops = 0u;         // window loop iterations
+        double maxLoopGapMs = 0.0;
+        double lastLoopTime = 0.0;
+        double latchTotalMs = 0.0;   // time spent getting each new frame
+        double latchMaxMs = 0.0;
+        uint64_t framesShown = 0u;   // new game frames that reached the window
+    };
+    PresentStats g_presentStats;
+    std::mutex g_presentStatsMutex;  // the presenter thread and the window both update it
+
+    // New frames are picked up on their own thread ("Presenter"): getting one
+    // means taking the renderer's lock, which the renderer holds for as long as
+    // it draws a batch (often 5-20 ms in heavy scenes). The window loop used to
+    // wait for it and fell to 40-90 Hz, missing game frames; now it only uploads
+    // the newest frame the presenter finished, at the display's refresh rate.
+    std::atomic<uint64_t> g_presentedSerial{0};
+    std::atomic<bool> g_presenterRunning{false};
+
+    // Pick up the frame of the current vsync (on the presenter thread, or on
+    // the window thread with PS2X_PRESENTER=0) and count it.
+    void latchPresentationFrame(PS2Runtime *rt, uint64_t tick, uint64_t lastTick)
+    {
+        const double start = ps2xHostSeconds();
+        rt->gs().latchHostPresentationFrame();
+        const double end = ps2xHostSeconds();
+        std::lock_guard<std::mutex> lock(g_presentStatsMutex);
+        PresentStats &stats = g_presentStats;
+        if (lastTick != std::numeric_limits<uint64_t>::max() && tick > lastTick)
+        {
+            ++stats.latches;
+            stats.vsyncsSkipped += tick - lastTick - 1u;
+            if (stats.lastLatchTime > 0.0)
+                stats.maxLatchGapMs = std::max(stats.maxLatchGapMs, (start - stats.lastLatchTime) * 1000.0);
+            stats.lastLatchTime = start;
+        }
+        stats.latchTotalMs += (end - start) * 1000.0;
+        stats.latchMaxMs = std::max(stats.latchMaxMs, (end - start) * 1000.0);
     }
-#else
-    (void)iop;
-#endif
 }
 
 static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
@@ -531,14 +732,27 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             }
         }
     }
-    const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
-    if (needsLatch)
+    bool needsLatch = false;
+    if (g_presenterRunning.load(std::memory_order_acquire))
     {
-        rt->gs().latchHostPresentationFrame();
-        s_lastPresentationTick = currentTick;
-        s_hasLatchedInitialFrame = true;
+        // The presenter thread picked the frame up; upload it once.
+        static uint64_t s_lastSerial = 0u;
+        const uint64_t serial = g_presentedSerial.load(std::memory_order_acquire);
+        needsLatch = serial != s_lastSerial;
+        s_lastSerial = serial;
     }
-    else if (s_hasUploadedFrame)
+    else
+    {
+        needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
+        if (needsLatch)
+        {
+            latchPresentationFrame(rt, currentTick, s_hasLatchedInitialFrame ? s_lastPresentationTick
+                                                                              : std::numeric_limits<uint64_t>::max());
+            s_lastPresentationTick = currentTick;
+            s_hasLatchedInitialFrame = true;
+        }
+    }
+    if (!needsLatch && s_hasUploadedFrame)
     {
         outWidth = (s_lastWidth != 0u) ? s_lastWidth : FB_WIDTH;
         outHeight = (s_lastHeight != 0u) ? s_lastHeight : DEFAULT_DISPLAY_HEIGHT;
@@ -587,6 +801,11 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
         }
         ++s_uploadDebugCount;
     });
+    if (displayFbp != s_lastDisplayFbp)
+    {
+        std::lock_guard<std::mutex> lock(g_presentStatsMutex);
+        ++g_presentStats.framesShown;
+    }
     s_lastDisplayFbp = displayFbp;
     s_lastSourceFbp = sourceFbp;
     s_lastPreferred = usedPreferredDisplaySource;
@@ -932,9 +1151,11 @@ ps2x::iop::RpcResult PS2Runtime::handleIopRpc(uint8_t *rdram, R5900Context *ctx,
     // Here the IOP only advances as EE cycles are charged, so a status poll
     // straight after a request could see the previous request's "done"
     // (Manhunt then copied TVP.INI one chunk early and its .ini parser ran off
-    // the end). Give the IOP a short burst (~0.5 ms) before returning.
-    constexpr uint64_t kIopRpcCatchUpEeCycles = 147456u;
-    m_iopSubsystem->runEeCycles(kIopRpcCatchUpEeCycles);
+    // the end). Give the IOP a short burst (~0.5 ms) before returning. It runs
+    // ahead of the EE clock (not charged as EE time), and later EE steps wait
+    // for it, so the IOP and its sound processor keep real time on average.
+    constexpr uint64_t kIopRpcCatchUpIopCycles = 18432u;
+    m_iopSubsystem->runIopAhead(kIopRpcCatchUpIopCycles);
     return result;
 }
 
@@ -1080,16 +1301,28 @@ bool PS2Runtime::initialize(const char *title)
             std::cerr << "Failed to bind runtime core subsystems" << std::endl;
             return false;
         }
+        // Present in step with the display: the loop then runs at the display's
+        // refresh rate and shows each new game frame at the next refresh. A free
+        // 60 Hz timer drifted against both the game's vsyncs and a 120/144 Hz
+        // display, showing some frames twice and skipping others.
+        // PS2X_VSYNC=0 restores the old free-running 60 Hz loop.
+        static const bool s_hostVsync = []()
+        {
+            const char *text = std::getenv("PS2X_VSYNC");
+            return !(text && text[0] == '0');
+        }();
 #if defined(PLATFORM_VITA)
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title); // raylib vita does not support audio
 #else
-        SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+        SetConfigFlags(FLAG_WINDOW_RESIZABLE | (s_hostVsync ? FLAG_VSYNC_HINT : 0u));
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
         InitAudioDevice();
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
         openSpu2Stream();
 #endif
-        SetTargetFPS(60);
+        // With vsync the swap paces the loop; the cap only matters when the
+        // window is hidden and swaps stop waiting.
+        SetTargetFPS(s_hostVsync ? 240 : 60);
         // raylib quits on Esc by default, but Esc is the pad's Circle (back)
         // button here; only closing the window should quit.
         SetExitKey(KEY_NULL);
@@ -3180,6 +3413,33 @@ void PS2Runtime::run()
         }
         gameThreadFinished.store(true, std::memory_order_release); });
 
+    // PS2X_PRESENTER=0 picks frames up on the window thread as before.
+    std::atomic<bool> presenterStop{false};
+    std::thread presenterThread;
+    if (const char *presenterEnv = std::getenv("PS2X_PRESENTER"); !(presenterEnv && presenterEnv[0] == '0'))
+    {
+        g_presenterRunning.store(true, std::memory_order_release);
+        presenterThread = std::thread([this, &presenterStop]()
+                                      {
+            ThreadNaming::SetCurrentThreadName("Presenter");
+#if defined(__APPLE__)
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+            uint64_t lastTick = std::numeric_limits<uint64_t>::max();
+            while (!presenterStop.load(std::memory_order_acquire))
+            {
+                const uint64_t tick = m_eeScheduler->currentVSyncTick();
+                if (tick == lastTick)
+                {
+                    std::this_thread::sleep_for(std::chrono::microseconds(500));
+                    continue;
+                }
+                latchPresentationFrame(this, tick, lastTick);
+                lastTick = tick;
+                g_presentedSerial.fetch_add(1u, std::memory_order_release);
+            } });
+    }
+
     uint64_t tick = 0;
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
@@ -3433,8 +3693,11 @@ void PS2Runtime::run()
                               << " t=" << now << std::endl;
                 }
             }
-            if ((tick % 120) == 0)
+            // Every 2 s of host time (the window loop runs at the display's rate).
+            static double s_lastTickLog = 0.0;
+            if (const double tickNow = ps2xHostSeconds(); tickNow - s_lastTickLog >= 2.0)
             {
+                s_lastTickLog = tickNow;
                 uint64_t curDma = m_memory.dmaStartCount();
                 uint64_t curGif = m_memory.gifCopyCount();
                 uint64_t curGs = m_memory.gsWriteCount();
@@ -3473,6 +3736,69 @@ void PS2Runtime::run()
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
         UploadFrame(frameTex, this, presentWidth, presentHeight);
         pumpSpu2Stream(*m_iopSubsystem);
+        {
+            // [perf] every 2 s, also in the player's session logs: game speed, how
+            // evenly new frames reached the window, and how the sound kept up.
+            std::unique_lock<std::mutex> statsLock(g_presentStatsMutex);
+            PresentStats &stats = g_presentStats;
+            const double now = ps2xHostSeconds();
+            if (stats.lastLoopTime > 0.0)
+                stats.maxLoopGapMs = std::max(stats.maxLoopGapMs, (now - stats.lastLoopTime) * 1000.0);
+            stats.lastLoopTime = now;
+            ++stats.loops;
+            static double s_perfStart = now;
+            static uint64_t s_perfVsync = m_eeScheduler->currentVSyncTick();
+            if (now - s_perfStart >= 2.0)
+            {
+                const uint64_t vsyncNow = m_eeScheduler->currentVSyncTick();
+                const double speed = static_cast<double>(vsyncNow - s_perfVsync) / ((now - s_perfStart) * 59.94) * 100.0;
+                HostAudio &audio = hostAudio();
+                const uint64_t calls = audio.queueCalls.exchange(0u);
+                const uint64_t queueSum = audio.queueSum.exchange(0u);
+                const uint32_t queueMin = audio.queueMin.exchange(UINT32_MAX);
+                const uint64_t silent = audio.silentFrames.exchange(0u);
+                const uint64_t under = audio.underruns.exchange(0u);
+                const uint64_t dropped = audio.dropped.exchange(0u);
+                audio.outFrames.exchange(0u);
+                const int32_t rMin = audio.ratioMinPpm.exchange(INT32_MAX);
+                const int32_t rMax = audio.ratioMaxPpm.exchange(INT32_MIN);
+                const uint64_t gameFlips = g_gameFlips.exchange(0u);
+                const uint64_t presentFlushes = g_gsPresentFlushes.exchange(0u);
+                const uint64_t presentClean = g_gsPresentClean.exchange(0u);
+                char line[400];
+                std::snprintf(line, sizeof(line),
+                              "[perf] t=%.1f speed=%.1f%% gameframes=%llu shown=%llu vsyncs=%llu skipped=%llu maxgap=%.0fms loops=%llu loopmax=%.0fms "
+                              "getframe=%.1f/%.0fms drew=%llu/%llu "
+                              "sound q=%.0fms min=%.0fms gaps=%llu silent=%.0fms pitch=%+.1f..%+.1f%% dropped=%.0fms iopahead=%.1fms",
+                              now, speed,
+                              static_cast<unsigned long long>(gameFlips),
+                              static_cast<unsigned long long>(stats.framesShown),
+                              static_cast<unsigned long long>(stats.latches),
+                              static_cast<unsigned long long>(stats.vsyncsSkipped),
+                              stats.maxLatchGapMs,
+                              static_cast<unsigned long long>(stats.loops), stats.maxLoopGapMs,
+                              stats.latches ? stats.latchTotalMs / static_cast<double>(stats.latches) : 0.0, stats.latchMaxMs,
+                              static_cast<unsigned long long>(presentFlushes),
+                              static_cast<unsigned long long>(presentFlushes + presentClean),
+                              calls ? static_cast<double>(queueSum) / static_cast<double>(calls) / 48.0 : 0.0,
+                              queueMin == UINT32_MAX ? 0.0 : queueMin / 48.0,
+                              static_cast<unsigned long long>(under), silent / 48.0,
+                              rMin == INT32_MAX ? 0.0 : rMin / 1e4, rMax == INT32_MIN ? 0.0 : rMax / 1e4,
+                              dropped / 48.0,
+                              static_cast<double>(m_iopSubsystem->iopLeadCycles()) / 36864.0);
+                std::cerr << line << std::endl;
+                s_perfStart = now;
+                s_perfVsync = vsyncNow;
+                stats.latches = 0u;
+                stats.vsyncsSkipped = 0u;
+                stats.maxLatchGapMs = 0.0;
+                stats.loops = 0u;
+                stats.maxLoopGapMs = 0.0;
+                stats.latchTotalMs = 0.0;
+                stats.latchMaxMs = 0.0;
+                stats.framesShown = 0u;
+            }
+        }
 
         BeginDrawing();
         ClearBackground(BLACK);
@@ -3518,6 +3844,10 @@ void PS2Runtime::run()
     }
 
     requestStop();
+    presenterStop.store(true, std::memory_order_release);
+    if (presenterThread.joinable())
+        presenterThread.join();
+    g_presenterRunning.store(false, std::memory_order_release);
     if (gameThread.joinable())
     {
         gameThread.join();
