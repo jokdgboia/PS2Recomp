@@ -632,6 +632,8 @@ extern std::atomic<uint64_t> g_gsAa1Primitives;                   // gs_cpu_back
 extern std::atomic<uint64_t> g_eeVblankWaitNs, g_eeIdleWaitNs;     // EeScheduler.cpp
 extern std::atomic<uint64_t> g_gameFlipsTotal;                     // EeScheduler.cpp
 extern std::atomic<bool> g_freezeReportRequested;                  // EeScheduler.cpp
+extern std::atomic<uint64_t> g_eeLoopCheckpoints;                  // EeScheduler.cpp
+extern std::atomic<uint64_t> g_eeCallCheckpoints;                  // EeScheduler.cpp
 bool ps2xMpegPlaying();                                             // Kernel/Stubs/MPEG.cpp
 bool ps2xHotkeyPressed(const char *name);                           // ps2_pad.cpp (controls.txt)
 extern "C" int glfwJoystickPresent(int jid);                         // GLFW, inside raylib
@@ -4416,6 +4418,7 @@ void PS2Runtime::run()
                 const double windowNs = (now - s_perfStart) * 1e9;
                 const uint64_t presentFlushes = g_gsPresentFlushes.exchange(0u);
                 const uint64_t presentClean = g_gsPresentClean.exchange(0u);
+                const double vif1Percent = static_cast<double>(g_vif1Ns.exchange(0u)) / windowNs * 100.0;
                 char line[560];
                 std::snprintf(line, sizeof(line),
                               "[perf] t=%.1f speed=%.1f%% gameframes=%llu shown=%llu vsyncs=%llu skipped=%llu maxgap=%.0fms loops=%llu loopmax=%.0fms "
@@ -4440,12 +4443,36 @@ void PS2Runtime::run()
                               dropped / 48.0,
                               static_cast<double>(ps2x::iop::detail::g_spu2DroppedFrames.exchange(0u)) / 48.0,
                               static_cast<double>(m_iopSubsystem->iopLeadCycles()) / 36864.0,
-                              static_cast<double>(g_vif1Ns.exchange(0u)) / windowNs * 100.0,
+                              vif1Percent,
                               static_cast<double>(g_gsSyncWaitNs.exchange(0u)) / windowNs * 100.0,
                               static_cast<double>(g_eeVblankWaitNs.exchange(0u)) / windowNs * 100.0,
                               static_cast<double>(g_eeIdleWaitNs.exchange(0u)) / windowNs * 100.0,
                               static_cast<double>(g_dmaWorkerWaitNs.exchange(0u)) / windowNs * 100.0);
-                std::cerr << line << std::endl;
+                // Guest work by the cycle model: loop passes and calls (millions).
+                static uint64_t s_lastLoops = 0u;
+                static uint64_t s_lastCalls = 0u;
+                const uint64_t loopsNow = g_eeLoopCheckpoints.load(std::memory_order_relaxed);
+                const uint64_t callsNow = g_eeCallCheckpoints.load(std::memory_order_relaxed);
+                const double loopsM = static_cast<double>(loopsNow - s_lastLoops) / 1e6;
+                const double callsM = static_cast<double>(callsNow - s_lastCalls) / 1e6;
+                s_lastLoops = loopsNow;
+                s_lastCalls = callsNow;
+                std::cerr << line << " guest loops=" << std::fixed << std::setprecision(1) << loopsM << "M calls=" << callsM
+                          << "M" << std::defaultfloat << std::endl;
+                // A hitch: full speed but few game frames and little 3D work (the
+                // game busy elsewhere, e.g. Manhunt's execution camera search).
+                // Profile the guest calls for 3 s, at most four times a session.
+                {
+                    static int s_hitchProfiles = 0;
+                    if (s_hitchProfiles < 4 && now > 30.0 && speed >= 95.0 && gameFlips >= 1u && gameFlips <= 30u &&
+                        vif1Percent < 35.0 && !ps2xMpegPlaying())
+                    {
+                        ++s_hitchProfiles;
+                        std::cerr << "[hitch] t=" << now << ": " << gameFlips << " game frames in 2 s at full speed; profiling the next 3 s"
+                                  << std::endl;
+                        g_callProfileRequest.store(true, std::memory_order_relaxed);
+                    }
+                }
                 s_perfStart = now;
                 s_perfVsync = vsyncNow;
                 stats.latches = 0u;

@@ -942,11 +942,16 @@ namespace
 
         uint64_t nextU64()
         {
-            // O32 ABI aligns 64-bit variadic values on even 32-bit slots.
-            if ((m_slotIndex & 1u) != 0u)
+            // The EE's registers are 64 bits wide: a double (soft-float) or
+            // long long argument fills one whole register, one slot (Manhunt:
+            // __extendsfdf2's result goes to a1 with daddu for "%3.2f").
+            if (m_slotIndex < 8u)
             {
+                const uint64_t value = GPR_U64(m_ctx, 4 + static_cast<int>(m_slotIndex));
                 ++m_slotIndex;
+                return value;
             }
+            // Past the eight argument registers: as before, two stack words.
             const uint64_t low = readWordAtSlot(m_slotIndex);
             const uint64_t high = readWordAtSlot(m_slotIndex + 1u);
             m_slotIndex += 2u;
@@ -985,20 +990,28 @@ namespace
         {
         }
 
+        // The EE's gcc gives every variadic argument an 8-byte slot (its
+        // registers are 64 bits): a variadic function saves a2..t3 with sd at
+        // 8-byte steps and its va_list points at the first unnamed slot. A
+        // 32-bit value is the slot's low word. Stepping 4 bytes read the high
+        // half of the first slot (0) as the second argument: "Style Points
+        // [(null)]" on Manhunt's scene-complete screen.
         uint32_t nextU32()
         {
             uint32_t value = 0;
             (void)tryReadWordFromGuest(m_rdram, m_runtime, m_curr, value);
-            m_curr += 4;
+            m_curr += 8;
             return value;
         }
 
         uint64_t nextU64()
         {
-            m_curr = (m_curr + 7u) & ~7u;
-            const uint64_t low = nextU32();
-            const uint64_t high = nextU32();
-            return low | (high << 32);
+            uint32_t low = 0;
+            uint32_t high = 0;
+            (void)tryReadWordFromGuest(m_rdram, m_runtime, m_curr, low);
+            (void)tryReadWordFromGuest(m_rdram, m_runtime, m_curr + 4u, high);
+            m_curr += 8;
+            return static_cast<uint64_t>(low) | (static_cast<uint64_t>(high) << 32);
         }
 
     private:
