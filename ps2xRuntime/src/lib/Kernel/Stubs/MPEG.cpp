@@ -1672,6 +1672,13 @@ namespace ps2_stubs
             runtime->eeScheduler().queueInvocation(std::move(invocation));
         }
 
+        // Tag of a queued sound offer (RpcCallback invocations), apart from
+        // the RPC layer's own tags.
+        uint64_t mpegSoundOfferTag(uint32_t mpegAddr)
+        {
+            return (uint64_t{0x4D504547u} << 32) | mpegAddr; // "MPEG"
+        }
+
         // Offers the next movie sound packet to the game's audio handler, if
         // none is on offer. Taken (a non-zero return): the next one follows at
         // once. Refused (0: its buffer is full): offered again on the game's
@@ -1737,6 +1744,7 @@ namespace ps2_stubs
 
             GuestInvocation invocation{};
             invocation.kind = GuestInvocationKind::RpcCallback;
+            invocation.tag = mpegSoundOfferTag(mpegAddr);
             invocation.context = callbackCtx;
             invocation.onComplete = [rdram, runtime, mpegAddr, serial, packetAddr, cbDataAddr](const R5900Context &done, R5900Context &resume)
             {
@@ -2210,6 +2218,16 @@ namespace ps2_stubs
         setReturnU32(ctx, setDynamicRet);
     }
 
+    namespace
+    {
+        void cancelMpegSoundOffers(PS2Runtime *runtime, uint32_t mpegAddr, const char *why)
+        {
+            const size_t dropped = runtime->eeScheduler().cancelQueuedInvocations(GuestInvocationKind::RpcCallback,
+                                                                                   mpegSoundOfferTag(mpegAddr));
+            std::fprintf(stderr, "[MPEG:%s] mpeg=0x%x queued sound packets dropped=%zu\n", why, mpegAddr, dropped);
+        }
+    }
+
     void sceMpegDelete(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         (void)rdram;
@@ -2220,6 +2238,11 @@ namespace ps2_stubs
             g_mpeg_stub_state.callbacksByMpeg.erase(mpegAddr);
             g_mpeg_stub_state.playbackByMpeg.erase(mpegAddr);
         }
+        // A sound packet still waiting to be handed over must not reach the
+        // game after this: on the PS2 the handler only runs inside the
+        // library's own calls, and the game frees the movie's buffers next
+        // (a late packet landed in level memory once a movie was skipped).
+        cancelMpegSoundOffers(runtime, mpegAddr, "Delete");
         runtime->eeScheduler().completeExternalWait(kMpegPictureWaitType, mpegAddr, KE_WAIT_DELETE);
         setReturnU32(ctx, 0u);
     }
@@ -2732,7 +2755,6 @@ namespace ps2_stubs
 
     void sceMpegReset(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)runtime;
         const uint32_t param_1 = getRegU32(ctx, 4);
         {
             std::lock_guard<std::mutex> lock(g_mpeg_stub_mutex);
@@ -2746,6 +2768,7 @@ namespace ps2_stubs
             }
             playback = std::move(resetState);
         }
+        cancelMpegSoundOffers(runtime, param_1, "Reset");
         uint8_t *base = getMemPtr(rdram, param_1);
         if (!base)
         {

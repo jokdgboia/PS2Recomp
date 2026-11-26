@@ -632,6 +632,7 @@ extern std::atomic<uint64_t> g_gsAa1Primitives;                   // gs_cpu_back
 extern std::atomic<uint64_t> g_eeVblankWaitNs, g_eeIdleWaitNs;     // EeScheduler.cpp
 extern std::atomic<uint64_t> g_gameFlipsTotal;                     // EeScheduler.cpp
 extern std::atomic<bool> g_freezeReportRequested;                  // EeScheduler.cpp
+bool ps2xMpegPlaying();                                             // Kernel/Stubs/MPEG.cpp
 extern std::atomic<uint64_t> g_padLastReadVsync;                    // Stubs/Pad.cpp
 std::atomic<bool> g_callProfileRequest{false};
 // Diagnostic: the last 400 guest transfers (calls, jumps, scheduler
@@ -4117,7 +4118,8 @@ void PS2Runtime::run()
                 static bool s_reported = false;
                 const uint64_t flips = g_gameFlipsTotal.load(std::memory_order_relaxed);
                 const double now = ps2xHostSeconds();
-                if (flips != s_lastFlips || s_lastFlipChange == 0.0)
+                // Movies are shown without game flips: not a freeze.
+                if (flips != s_lastFlips || s_lastFlipChange == 0.0 || ps2xMpegPlaying())
                 {
                     s_lastFlips = flips;
                     s_lastFlipChange = now;
