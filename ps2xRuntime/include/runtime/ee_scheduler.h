@@ -324,6 +324,9 @@ public:
     int setAlarm(uint16_t ticks, uint32_t handler, uint32_t argument, uint32_t gp, uint32_t sp);
     int cancelAlarm(int id);
     void queueInvocation(GuestInvocation invocation);
+    // Drops queued (not yet started) invocations of that kind and tag; their
+    // onComplete runs with v0 = 0, as if the guest had refused. Returns how many.
+    size_t cancelQueuedInvocations(GuestInvocationKind kind, uint64_t tag);
     [[noreturn]] void invokeCurrent(GuestInvocation invocation);
     [[noreturn]] void invokeCurrentSequence(std::vector<GuestInvocation> invocations);
     [[nodiscard]] bool hasInvocation(GuestInvocationKind kind, uint64_t tag) const;

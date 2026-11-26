@@ -1510,6 +1510,34 @@ int EeScheduler::cancelAlarm(int id)
     return KE_OK;
 }
 
+size_t EeScheduler::cancelQueuedInvocations(GuestInvocationKind kind, uint64_t tag)
+{
+    assertExecutor();
+    std::vector<GuestInvocation> cancelled;
+    for (auto it = m_pendingInvocations.begin(); it != m_pendingInvocations.end();)
+    {
+        if (it->kind == kind && it->tag == tag)
+        {
+            cancelled.push_back(std::move(*it));
+            it = m_pendingInvocations.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    for (GuestInvocation &invocation : cancelled)
+    {
+        if (!invocation.onComplete)
+            continue;
+        R5900Context done = invocation.context;
+        SET_GPR_U32(&done, 2, 0u);
+        R5900Context unused{};
+        invocation.onComplete(done, unused);
+    }
+    return cancelled.size();
+}
+
 void EeScheduler::queueInvocation(GuestInvocation invocation)
 {
     assertExecutor();
