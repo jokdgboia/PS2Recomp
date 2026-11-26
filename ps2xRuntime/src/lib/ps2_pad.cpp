@@ -1,5 +1,6 @@
 #include "runtime/ps2_pad.h"
 #include "ps2_host_backend.h"
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -459,84 +460,68 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     data[4] = data[5] = data[6] = data[7] = kPadStickCenter;
 
     uint16_t btns = 0xFFFFu;
-    constexpr int kGamepad = 0;
-    const bool useGamepad = IsGamepadAvailable(kGamepad);
     auto clearBit = [&btns](uint16_t mask)
     { btns &= ~mask; };
 
-    if (useGamepad)
-    {
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_UP))
-            clearBit(PAD_UP);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_DOWN))
-            clearBit(PAD_DOWN);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_LEFT))
-            clearBit(PAD_LEFT);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_FACE_RIGHT))
-            clearBit(PAD_RIGHT);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_DOWN))
-            clearBit(PAD_CROSS);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_RIGHT))
-            clearBit(PAD_CIRCLE);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_LEFT))
-            clearBit(PAD_SQUARE);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_FACE_UP))
-            clearBit(PAD_TRIANGLE);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_1))
-            clearBit(PAD_L1);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_1))
-            clearBit(PAD_R1);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_TRIGGER_2))
-            clearBit(PAD_L2);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_TRIGGER_2))
-            clearBit(PAD_R2);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_RIGHT))
-            clearBit(PAD_START);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_MIDDLE_LEFT))
-            clearBit(PAD_SELECT);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_LEFT_THUMB))
-            clearBit(PAD_L3);
-        if (IsGamepadButtonDown(kGamepad, GAMEPAD_BUTTON_RIGHT_THUMB))
-            clearBit(PAD_R3);
+    // Keyboard, as bound in controls.txt (defaults: arrows = d-pad, WASD =
+    // left stick, IJKL = right stick; see keyMap above). Always read, so a
+    // connected controller never locks the keyboard out.
+    const std::pair<Action, uint16_t> keyButtons[] = {
+        {ActUp, PAD_UP}, {ActDown, PAD_DOWN}, {ActLeft, PAD_LEFT}, {ActRight, PAD_RIGHT},
+        {ActCross, PAD_CROSS}, {ActCircle, PAD_CIRCLE}, {ActSquare, PAD_SQUARE}, {ActTriangle, PAD_TRIANGLE},
+        {ActL1, PAD_L1}, {ActR1, PAD_R1}, {ActL2, PAD_L2}, {ActR2, PAD_R2}, {ActL3, PAD_L3}, {ActR3, PAD_R3},
+        {ActStart, PAD_START}, {ActSelect, PAD_SELECT},
+    };
+    for (const auto &[action, bit] : keyButtons)
+        if (actionDown(action))
+            clearBit(bit);
+    if (actionDown(ActMoveUp))
+        data[7] = 0x00;
+    else if (actionDown(ActMoveDown))
+        data[7] = 0xFF;
+    if (actionDown(ActMoveLeft))
+        data[6] = 0x00;
+    else if (actionDown(ActMoveRight))
+        data[6] = 0xFF;
+    if (actionDown(ActLookUp))
+        data[5] = 0x00;
+    else if (actionDown(ActLookDown))
+        data[5] = 0xFF;
+    if (actionDown(ActLookLeft))
+        data[4] = 0x00;
+    else if (actionDown(ActLookRight))
+        data[4] = 0xFF;
 
-        float lx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_X);
-        float ly = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_LEFT_Y);
-        float rx = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_X);
-        float ry = GetGamepadAxisMovement(kGamepad, GAMEPAD_AXIS_RIGHT_Y);
-        data[6] = static_cast<uint8_t>(128 + lx * 127);
-        data[7] = static_cast<uint8_t>(128 + ly * 127);
-        data[4] = static_cast<uint8_t>(128 + rx * 127);
-        data[5] = static_cast<uint8_t>(128 + ry * 127);
-    }
-    else
+    // A controller (Xbox layout names: face buttons A B X Y = cross circle
+    // square triangle, LB/RB = L1/R1, LT/RT = L2/R2, Menu/View = Start/Select,
+    // stick clicks = L3/R3). Its buttons add to the keyboard's; a stick counts
+    // once pushed past a small dead zone.
+    constexpr int kGamepad = 0;
+    if (IsGamepadAvailable(kGamepad))
     {
-        // Keyboard, as bound in controls.txt (defaults: arrows = d-pad, WASD =
-        // left stick, IJKL = right stick; see keyMap above).
-        const std::pair<Action, uint16_t> buttons[] = {
-            {ActUp, PAD_UP}, {ActDown, PAD_DOWN}, {ActLeft, PAD_LEFT}, {ActRight, PAD_RIGHT},
-            {ActCross, PAD_CROSS}, {ActCircle, PAD_CIRCLE}, {ActSquare, PAD_SQUARE}, {ActTriangle, PAD_TRIANGLE},
-            {ActL1, PAD_L1}, {ActR1, PAD_R1}, {ActL2, PAD_L2}, {ActR2, PAD_R2}, {ActL3, PAD_L3}, {ActR3, PAD_R3},
-            {ActStart, PAD_START}, {ActSelect, PAD_SELECT},
+        const std::pair<int, uint16_t> padButtons[] = {
+            {GAMEPAD_BUTTON_LEFT_FACE_UP, PAD_UP}, {GAMEPAD_BUTTON_LEFT_FACE_DOWN, PAD_DOWN},
+            {GAMEPAD_BUTTON_LEFT_FACE_LEFT, PAD_LEFT}, {GAMEPAD_BUTTON_LEFT_FACE_RIGHT, PAD_RIGHT},
+            {GAMEPAD_BUTTON_RIGHT_FACE_DOWN, PAD_CROSS}, {GAMEPAD_BUTTON_RIGHT_FACE_RIGHT, PAD_CIRCLE},
+            {GAMEPAD_BUTTON_RIGHT_FACE_LEFT, PAD_SQUARE}, {GAMEPAD_BUTTON_RIGHT_FACE_UP, PAD_TRIANGLE},
+            {GAMEPAD_BUTTON_LEFT_TRIGGER_1, PAD_L1}, {GAMEPAD_BUTTON_RIGHT_TRIGGER_1, PAD_R1},
+            {GAMEPAD_BUTTON_LEFT_TRIGGER_2, PAD_L2}, {GAMEPAD_BUTTON_RIGHT_TRIGGER_2, PAD_R2},
+            {GAMEPAD_BUTTON_MIDDLE_RIGHT, PAD_START}, {GAMEPAD_BUTTON_MIDDLE_LEFT, PAD_SELECT},
+            {GAMEPAD_BUTTON_LEFT_THUMB, PAD_L3}, {GAMEPAD_BUTTON_RIGHT_THUMB, PAD_R3},
         };
-        for (const auto &[action, bit] : buttons)
-            if (actionDown(action))
+        for (const auto &[button, bit] : padButtons)
+            if (IsGamepadButtonDown(kGamepad, button))
                 clearBit(bit);
-        if (actionDown(ActMoveUp))
-            data[7] = 0x00;
-        else if (actionDown(ActMoveDown))
-            data[7] = 0xFF;
-        if (actionDown(ActMoveLeft))
-            data[6] = 0x00;
-        else if (actionDown(ActMoveRight))
-            data[6] = 0xFF;
-        if (actionDown(ActLookUp))
-            data[5] = 0x00;
-        else if (actionDown(ActLookDown))
-            data[5] = 0xFF;
-        if (actionDown(ActLookLeft))
-            data[4] = 0x00;
-        else if (actionDown(ActLookRight))
-            data[4] = 0xFF;
+        constexpr float kDeadZone = 0.15f;
+        const std::pair<int, int> axes[] = {
+            {GAMEPAD_AXIS_LEFT_X, 6}, {GAMEPAD_AXIS_LEFT_Y, 7}, {GAMEPAD_AXIS_RIGHT_X, 4}, {GAMEPAD_AXIS_RIGHT_Y, 5},
+        };
+        for (const auto &[axis, byte] : axes)
+        {
+            const float value = GetGamepadAxisMovement(kGamepad, axis);
+            if (value > kDeadZone || value < -kDeadZone)
+                data[byte] = static_cast<uint8_t>(std::clamp(128.0f + value * 127.0f, 0.0f, 255.0f));
+        }
     }
 
     const uint64_t vsyncTick = g_autoPressVsync.load(std::memory_order_relaxed);
