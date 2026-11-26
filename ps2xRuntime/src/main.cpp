@@ -14,6 +14,10 @@
 #include <exception>
 #include <algorithm>
 #include <cstdlib>
+#include <cstdio>
+#if defined(__APPLE__) || defined(__linux__)
+#include <unistd.h>
+#endif
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -168,6 +172,12 @@ int main(int argc, char *argv[])
 {
 #if defined(__ANDROID__)
     redirectStdioToLogcat();
+#endif
+#if defined(__APPLE__) || defined(__linux__)
+    // Written to a log file (the Mac app launcher) stdout would be block
+    // buffered and its last lines lost if the game is closed or crashes.
+    if (!isatty(fileno(stdout)))
+        std::setvbuf(stdout, nullptr, _IOLBF, 0);
 #endif
     setupTerminateLogger();
 
