@@ -3,12 +3,20 @@
 #include "runtime/gs/gs_frontend.h"
 #include "ps2_log.h"
 #include <atomic>
+#include <chrono>
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <algorithm>
 #include <string>
 #include <vector>
+
+// True on the DMA worker thread (VIF1/GIF transfers; see the end of this file).
+static thread_local bool t_onDmaWorker = false;
 
 // Set by the runtime while GS drawing runs on a worker thread (ps2_runtime.cpp).
 extern void (*g_ps2GsSyncHook)();
@@ -282,6 +290,7 @@ PS2Memory::PS2Memory()
 
 PS2Memory::~PS2Memory()
 {
+    stopDmaWorker();
     if (m_rdram)
     {
         delete[] m_rdram;
@@ -570,6 +579,8 @@ uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offs
 
 const uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit) const
 {
+    if (m_dmaWorkerStarted && physAddr >= PS2_VU1_CODE_BASE)
+        waitDmaWorkerIdle(); // VU1 memory: let queued VIF1/VU1 work finish first
     auto mapRange = [&](uint32_t base, uint32_t rangeSize, const uint8_t *ptr) -> const uint8_t *
     {
         if (!ptr || physAddr < base)
@@ -1127,6 +1138,15 @@ void PS2Memory::write128(uint32_t address, __m128i value)
     {
         alignas(16) uint8_t fifoData[16];
         _mm_storeu_si128(reinterpret_cast<__m128i *>(fifoData), value);
+        if (startDmaWorkerIfWanted())
+        {
+            std::vector<DmaJob> jobs(1);
+            jobs[0].kind = DmaJob::Kind::Vif1;
+            jobs[0].fbrst = m_dmaVu0Fbrst ? m_dmaVu0Fbrst() : 0u;
+            jobs[0].data.assign(fifoData, fifoData + sizeof(fifoData));
+            enqueueDmaJobs(jobs);
+            return;
+        }
         processVIF1Data(fifoData, sizeof(fifoData));
         return;
     }
@@ -1170,6 +1190,10 @@ void PS2Memory::write128(uint32_t address, __m128i value)
 
 bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 {
+    // VIF1 and GIF registers belong to the DMA worker's state while it runs.
+    if (m_dmaWorkerStarted && ((address >= 0x10003C00u && address < 0x10003E00u) ||
+                               (address >= 0x10003000u && address < 0x10003100u)))
+        waitDmaWorkerIdle();
     if ((address == 0x10009000u || address == 0x1000A000u) && (value & 0x100u) != 0u)
     {
         // Diagnostic: DMA starts on VIF1 (0x10009000) / GIF (0x1000A000) by register write.
@@ -1754,6 +1778,7 @@ void PS2Memory::completeDmacChannel(uint32_t channelBase, uint32_t cause)
 
 void PS2Memory::processPendingTransfers()
 {
+    applyDmaWorkerCompletions();
     const bool hadGif = !m_pendingGifTransfers.empty();
     uint32_t observedGifQwc = 0u;
     for (const auto &transfer : m_pendingGifTransfers)
@@ -1769,6 +1794,36 @@ void PS2Memory::processPendingTransfers()
         constexpr uint32_t kGifFqcMask = 0x1F000000u;
         uint32_t &gifStat = m_ioRegisters[kGifStat];
         gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
+    }
+
+    // DMA worker: GIF then VIF1 transfers, in the order processed in line below
+    // (VIF0 stays here: it never reaches the GS). Completed by the worker.
+    bool queuedGif = false;
+    if ((!m_pendingGifTransfers.empty() || !m_pendingVif1Transfers.empty()) && startDmaWorkerIfWanted())
+    {
+        std::vector<DmaJob> jobs;
+        const uint32_t fbrst = m_dmaVu0Fbrst ? m_dmaVu0Fbrst() : 0u;
+        for (size_t i = 0; i < m_pendingGifTransfers.size(); ++i)
+        {
+            DmaJob job;
+            job.kind = DmaJob::Kind::Gif;
+            job.data = snapshotTransfer(m_pendingGifTransfers[i]);
+            job.completesCause = (i + 1 == m_pendingGifTransfers.size()) ? 2 : -1;
+            jobs.push_back(std::move(job));
+        }
+        queuedGif = !m_pendingGifTransfers.empty();
+        m_pendingGifTransfers.clear();
+        for (size_t i = 0; i < m_pendingVif1Transfers.size(); ++i)
+        {
+            DmaJob job;
+            job.kind = DmaJob::Kind::Vif1;
+            job.fbrst = fbrst;
+            job.data = snapshotTransfer(m_pendingVif1Transfers[i]);
+            job.completesCause = (i + 1 == m_pendingVif1Transfers.size()) ? 1 : -1;
+            jobs.push_back(std::move(job));
+        }
+        m_pendingVif1Transfers.clear();
+        enqueueDmaJobs(jobs);
     }
 
     for (size_t idx = 0; idx < m_pendingGifTransfers.size(); ++idx)
@@ -1951,7 +2006,7 @@ void PS2Memory::processPendingTransfers()
     }
     m_pendingVif1Transfers.clear();
 
-    if (m_gifArbiter)
+    if (m_gifArbiter && !m_dmaWorkerStarted) // the worker owns the arbiter while it runs
         m_gifArbiter->drain();
 
     static constexpr uint32_t GIF_CHANNEL = 0x1000A000;
@@ -1974,7 +2029,7 @@ void PS2Memory::processPendingTransfers()
         m_ioRegisters[D_STAT] = dstat;
     };
 
-    if (hadGif)
+    if (hadGif && !queuedGif)
     {
         raiseDStatChannel(2u); // GIF channel
         queueCompletedDmacCause(2u);
@@ -2412,6 +2467,13 @@ int PS2Memory::pollDmaRegisters()
 
 uint32_t PS2Memory::readIORegister(uint32_t address)
 {
+    if (m_dmaWorkerStarted && !t_onDmaWorker)
+    {
+        if (address >= 0x10003C00u && address < 0x10003E00u)
+            waitDmaWorkerIdle();
+        else if (address >= 0x10008000u && address < 0x1000F000u)
+            applyDmaWorkerCompletions();
+    }
     size_t timerIndex = 0u;
     uint32_t timerOffset = 0u;
     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
@@ -2495,6 +2557,13 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
         {
             if ((address & 0xFF) == 0x00)
             {
+                if (m_dmaWorkerStarted && (address == 0x10009000u || address == 0x1000A000u))
+                {
+                    std::lock_guard<std::mutex> lock(m_dmaWorkerMutex);
+                    const uint32_t cause = (address == 0x10009000u) ? 1u : 2u;
+                    if (m_dmaOutstanding[cause] != 0u)
+                        return m_ioRegisters[address] | 0x100u; // still running on the worker
+                }
                 uint32_t channelStatus = m_ioRegisters[address] & ~0x100u;
                 m_ioRegisters[address] = channelStatus;
                 return channelStatus;
@@ -2675,4 +2744,301 @@ void PS2Memory::clearModifiedFlag(uint32_t address, uint32_t size)
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// DMA worker: VIF1 and GIF (PATH3) transfers off the game thread.
+//
+// On a PS2 the CPU starts a frame's VIF1 DMA and goes on with the next frame
+// while VU1 transforms the models. Here that work (VIF1 codes, VU1 programs,
+// XGKICKs) ran inside the DMA start, on the game thread: ~60-70% of real time
+// in Manhunt's heavy cutscenes, which ran at ~73%. The worker takes every
+// VIF1 and GIF transfer, in the order they were started, from one queue, so
+// the GS receives exactly what it did before, in the same order (PATH3
+// textures interleave with VIF1 through MSKPATH3, which only the worker
+// touches now). Transfers are copied when started, so the game may reuse its
+// buffers. The game thread keeps the I/O registers: the worker only reports
+// a finished transfer, and the game thread raises D_STAT, clears CHCR.STR and
+// dispatches the DMAC handlers (an EE scheduler event). Access to VIF1
+// registers and VU1 memory from the game waits until the worker is idle.
+// PS2X_VU1_ASYNC=0 keeps everything in line.
+// ---------------------------------------------------------------------------
+namespace
+{
+    bool dmaWorkerWanted()
+    {
+        static const bool s_wanted = []()
+        {
+            const char *text = std::getenv("PS2X_VU1_ASYNC");
+            return !(text && text[0] == '0');
+        }();
+        return s_wanted;
+    }
+
+    constexpr uint64_t kDmaWorkerMaxQueuedBytes = 64ull << 20;
+}
+
+// Game-thread time spent waiting for the DMA worker (reported by [perf]).
+std::atomic<uint64_t> g_dmaWorkerWaitNs{0};
+
+bool PS2Memory::onDmaWorkerThread() const
+{
+    return t_onDmaWorker;
+}
+
+void PS2Memory::setDmaWorkerHooks(std::function<void()> onCompletion,
+                                  std::function<void(uint32_t, uint64_t, uint64_t)> displayWrite,
+                                  std::function<uint32_t()> vu0Fbrst)
+{
+    m_dmaOnCompletion = std::move(onCompletion);
+    m_dmaDisplayWrite = std::move(displayWrite);
+    m_dmaVu0Fbrst = std::move(vu0Fbrst);
+}
+
+bool PS2Memory::startDmaWorkerIfWanted()
+{
+    if (m_dmaWorkerStarted)
+        return true;
+    if (!dmaWorkerWanted() || !m_dmaOnCompletion || !m_dmaDisplayWrite || !m_gifArbiter)
+        return false;
+    {
+        std::lock_guard<std::mutex> lock(m_dmaWorkerMutex);
+        m_dmaWorkerStop = false;
+    }
+    m_dmaWorkerThread = std::thread([this]() { dmaWorkerLoop(); });
+    m_dmaWorkerStarted = true;
+    return true;
+}
+
+void PS2Memory::stopDmaWorker()
+{
+    if (!m_dmaWorkerStarted)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(m_dmaWorkerMutex);
+        m_dmaWorkerStop = true;
+    }
+    m_dmaWorkerWork.notify_all();
+    m_dmaWorkerProgress.notify_all();
+    if (m_dmaWorkerThread.joinable())
+        m_dmaWorkerThread.join();
+    m_dmaWorkerStarted = false;
+}
+
+void PS2Memory::dmaWorkerLoop()
+{
+    t_onDmaWorker = true;
+#if defined(__APPLE__)
+    pthread_setname_np("DMAWorker");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    for (;;)
+    {
+        DmaJob job;
+        {
+            std::unique_lock<std::mutex> lock(m_dmaWorkerMutex);
+            m_dmaWorkerWork.wait(lock, [&]() { return m_dmaWorkerStop || !m_dmaJobs.empty(); });
+            if (m_dmaJobs.empty())
+                return; // stop requested and nothing left
+            job = std::move(m_dmaJobs.front());
+            m_dmaJobs.pop_front();
+        }
+
+        switch (job.kind)
+        {
+        case DmaJob::Kind::Gif:
+            if (!job.data.empty())
+            {
+                m_seenGifCopy = true;
+                m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+                submitGifPacket(GifPathId::Path3, job.data.data(), static_cast<uint32_t>(job.data.size()), false);
+            }
+            break;
+        case DmaJob::Kind::Vif1:
+            m_dmaWorkerFbrst.store(job.fbrst, std::memory_order_relaxed);
+            if (!job.data.empty())
+                processVIF1Data(job.data.data(), static_cast<uint32_t>(job.data.size()));
+            break;
+        case DmaJob::Kind::Display:
+            if (m_dmaDisplayWrite)
+                m_dmaDisplayWrite(job.regOffset, job.value, job.vsyncTick);
+            break;
+        }
+        if (job.completesCause >= 0 && m_gifArbiter)
+            m_gifArbiter->drain();
+
+        bool finished = false;
+        {
+            std::lock_guard<std::mutex> lock(m_dmaWorkerMutex);
+            ++m_dmaJobsDone;
+            m_dmaQueuedBytes -= job.data.size();
+            if (job.kind == DmaJob::Kind::Display)
+            {
+                --m_dmaPendingDisplay;
+                m_dmaForwardedDisplayTick = job.vsyncTick;
+            }
+            if (job.completesCause >= 0)
+            {
+                m_dmaFinishedCauses.push_back(static_cast<uint32_t>(job.completesCause));
+                finished = true;
+            }
+        }
+        m_dmaWorkerProgress.notify_all();
+        if (finished && m_dmaOnCompletion)
+            m_dmaOnCompletion();
+    }
+}
+
+std::vector<uint8_t> PS2Memory::snapshotTransfer(PendingTransfer &transfer)
+{
+    if (!transfer.chainData.empty())
+        return std::move(transfer.chainData);
+    std::vector<uint8_t> data;
+    if (transfer.qwc == 0u)
+        return data;
+    uint32_t srcPhys = 0u;
+    try
+    {
+        srcPhys = translateAddress(transfer.srcAddr);
+    }
+    catch (const std::exception &)
+    {
+        return data;
+    }
+    const uint8_t *base = transfer.fromScratchpad ? m_scratchpad : m_rdram;
+    const uint32_t limit = transfer.fromScratchpad ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
+    const uint64_t bytes64 = static_cast<uint64_t>(transfer.qwc) * 16ull;
+    uint32_t bytesLeft = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
+    data.reserve(bytesLeft);
+    while (bytesLeft > 0u)
+    {
+        if (srcPhys >= limit)
+            srcPhys = 0u;
+        uint32_t chunk = std::min(bytesLeft, limit - srcPhys);
+        if (chunk == 0u)
+            break;
+        data.insert(data.end(), base + srcPhys, base + srcPhys + chunk);
+        bytesLeft -= chunk;
+        srcPhys += chunk;
+    }
+    return data;
+}
+
+void PS2Memory::enqueueDmaJobs(std::vector<DmaJob> &jobs)
+{
+    if (jobs.empty())
+        return;
+    uint64_t bytes = 0u;
+    for (const DmaJob &job : jobs)
+        bytes += job.data.size();
+    {
+        std::unique_lock<std::mutex> lock(m_dmaWorkerMutex);
+        // Back-pressure: at most ~64 MB of transfers waiting.
+        if (m_dmaQueuedBytes + bytes > kDmaWorkerMaxQueuedBytes)
+        {
+            const auto start = std::chrono::steady_clock::now();
+            m_dmaWorkerProgress.wait(lock, [&]()
+                                     { return m_dmaWorkerStop || m_dmaQueuedBytes + bytes <= kDmaWorkerMaxQueuedBytes || m_dmaJobs.empty(); });
+            g_dmaWorkerWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            std::chrono::steady_clock::now() - start).count()),
+                                        std::memory_order_relaxed);
+        }
+        for (DmaJob &job : jobs)
+        {
+            if (job.completesCause >= 0 && job.completesCause < 3)
+                ++m_dmaOutstanding[static_cast<size_t>(job.completesCause)];
+            m_dmaQueuedBytes += job.data.size();
+            m_dmaJobs.push_back(std::move(job));
+            ++m_dmaJobsQueued;
+        }
+    }
+    jobs.clear();
+    m_dmaWorkerWork.notify_one();
+}
+
+void PS2Memory::applyDmaWorkerCompletions()
+{
+    if (!m_dmaWorkerStarted || t_onDmaWorker)
+        return;
+    std::vector<uint32_t> finished;
+    std::array<uint32_t, 3> outstanding{};
+    {
+        std::lock_guard<std::mutex> lock(m_dmaWorkerMutex);
+        if (m_dmaFinishedCauses.empty())
+            return;
+        finished.swap(m_dmaFinishedCauses);
+        for (uint32_t cause : finished)
+            if (cause < 3u && m_dmaOutstanding[cause] > 0u)
+                --m_dmaOutstanding[cause];
+        outstanding = m_dmaOutstanding;
+    }
+    static constexpr uint32_t D_STAT = 0x1000E010u;
+    for (uint32_t cause : finished)
+    {
+        uint32_t dstat = m_ioRegisters.count(D_STAT) ? m_ioRegisters[D_STAT] : 0u;
+        dstat |= (1u << cause);
+        const uint32_t status = dstat & 0x3FFu;
+        const uint32_t mask = (dstat >> 16) & 0x3FFu;
+        if ((status & mask) != 0u)
+            dstat |= (1u << 31);
+        else
+            dstat &= ~(1u << 31);
+        m_ioRegisters[D_STAT] = dstat;
+        queueCompletedDmacCause(cause);
+        const uint32_t channel = (cause == 1u) ? 0x10009000u : 0x1000A000u;
+        if (cause < 3u && outstanding[cause] == 0u)
+        {
+            m_ioRegisters[channel + 0x00] &= ~0x100u;
+            m_ioRegisters[channel + 0x20] = 0;
+        }
+    }
+}
+
+void PS2Memory::waitDmaWorkerIdle() const
+{
+    if (!m_dmaWorkerStarted || t_onDmaWorker)
+        return;
+    std::unique_lock<std::mutex> lock(m_dmaWorkerMutex);
+    const uint64_t target = m_dmaJobsQueued;
+    if (m_dmaJobsDone >= target)
+        return;
+    const auto start = std::chrono::steady_clock::now();
+    m_dmaWorkerProgress.wait(lock, [&]() { return m_dmaWorkerStop || m_dmaJobsDone >= target; });
+    g_dmaWorkerWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - start).count()),
+                                std::memory_order_relaxed);
+}
+
+void PS2Memory::queueOrderedDisplayWrite(uint32_t regOffset, uint64_t value, uint64_t vsyncTick)
+{
+    if (!m_dmaWorkerStarted || t_onDmaWorker)
+    {
+        if (m_dmaDisplayWrite)
+            m_dmaDisplayWrite(regOffset, value, vsyncTick);
+        return;
+    }
+    {
+        std::unique_lock<std::mutex> lock(m_dmaWorkerMutex);
+        // Bounded lag: the game may run at most two vblanks ahead of the
+        // transfers (and drawing) that come before its display changes.
+        if (m_dmaPendingDisplay != 0u && vsyncTick > m_dmaForwardedDisplayTick + 2u)
+        {
+            const auto start = std::chrono::steady_clock::now();
+            m_dmaWorkerProgress.wait(lock, [&]()
+                                     { return m_dmaWorkerStop || m_dmaPendingDisplay == 0u ||
+                                              vsyncTick <= m_dmaForwardedDisplayTick + 2u; });
+            g_dmaWorkerWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            std::chrono::steady_clock::now() - start).count()),
+                                        std::memory_order_relaxed);
+        }
+        DmaJob job;
+        job.kind = DmaJob::Kind::Display;
+        job.regOffset = regOffset;
+        job.value = value;
+        job.vsyncTick = vsyncTick;
+        ++m_dmaPendingDisplay;
+        m_dmaJobs.push_back(std::move(job));
+        ++m_dmaJobsQueued;
+    }
+    m_dmaWorkerWork.notify_one();
 }

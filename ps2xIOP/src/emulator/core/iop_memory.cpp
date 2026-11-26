@@ -1,4 +1,6 @@
 #include "iop_memory.h"
+#include <vector>
+#include <cstdio>
 #include "iop_spu2.h"
 
 #include <algorithm>
@@ -34,6 +36,7 @@ namespace ps2x::iop::detail
         m_hardware.clear();
         m_allocations.clear();
         m_heapCursor = HeapBase;
+        m_moduleArenaEnd = 0x00010000u;
         m_interruptStatus = 0;
         m_interruptMask = 0;
         m_interruptControl = 1;
@@ -350,7 +353,12 @@ namespace ps2x::iop::detail
             return address;
         }
 
-        uint32_t candidate = alignUp(m_heapCursor, alignment);
+        // First fit from the start of the heap, as the IOP's sysmem does, so
+        // blocks the game freed (a movie's sound buffer, a level's data) are
+        // used again. Searching up from the highest block ever handed out ran
+        // out of heap after a few movies and loads: allocations then returned
+        // 0, and Manhunt streamed the reporter movie's sound to address 0.
+        uint32_t candidate = alignUp(HeapBase, alignment);
         for (;;)
         {
             bool overlap = false;
@@ -367,7 +375,15 @@ namespace ps2x::iop::detail
                 break;
         }
         if (candidate > HeapLimit || size > HeapLimit - candidate)
+        {
+            if (const uint32_t below = allocateBelowHeap(size, alignment))
+                return below;
+            static uint32_t s_failures = 0u;
+            if (s_failures++ < 16u)
+                std::fprintf(stderr, "[iop:heap] no room for 0x%x bytes (largest free block 0x%x, %zu blocks)\n",
+                             size, maxFreeMemory(), m_allocations.size());
             return 0u;
+        }
         m_allocations.push_back({candidate, size});
         markOwned(candidate, size);
         m_heapCursor = std::max(m_heapCursor, candidate + size);
@@ -388,9 +404,100 @@ namespace ps2x::iop::detail
         return true;
     }
 
+    bool IopMemory::rangeFree(uint32_t address, uint32_t size) const
+    {
+        for (const auto &block : m_allocations)
+            if (address < block.address + block.size && block.address < address + size)
+                return false;
+        return true;
+    }
+
+    uint32_t IopMemory::spillOverFloor() const noexcept
+    {
+        // Room above the modules for one more (128 KB), should the game load
+        // one after the heap filled up.
+        constexpr uint32_t kLateModuleRoom = 0x20000u;
+        return alignUp(m_moduleArenaEnd, 0x1000u) + kLateModuleRoom;
+    }
+
+    uint32_t IopMemory::allocateBelowHeap(uint32_t size, uint32_t alignment)
+    {
+        // The heap is full: the free RAM between the loaded modules and the
+        // heap, filled from the top down. (The IOP's own sysmem shares all of
+        // RAM between modules and allocations; here modules get the bottom
+        // and the heap the top, and Manhunt's levels filled the 832 KB heap.)
+        const uint32_t floor = spillOverFloor();
+        if (floor >= HeapBase || size > HeapBase - floor)
+            return 0u;
+        uint32_t candidate = (HeapBase - size) & ~(alignment - 1u);
+        for (;;)
+        {
+            if (candidate < floor)
+                return 0u;
+            bool overlap = false;
+            for (const auto &block : m_allocations)
+            {
+                if (candidate < block.address + block.size && block.address < candidate + size)
+                {
+                    if (block.address < floor + size)
+                        return 0u;
+                    candidate = (block.address - size) & ~(alignment - 1u);
+                    overlap = true;
+                    break;
+                }
+            }
+            if (!overlap)
+                break;
+        }
+        m_allocations.push_back({candidate, size});
+        markOwned(candidate, size);
+        static uint32_t s_logged = 0u;
+        if (s_logged++ < 16u)
+            std::fprintf(stderr, "[iop:heap] full: 0x%x bytes at 0x%06x, below the heap\n", size, candidate);
+        return candidate;
+    }
+
     uint32_t IopMemory::maxFreeMemory() const
     {
-        return m_heapCursor < HeapLimit ? HeapLimit - m_heapCursor : 0u;
+        // The largest free block of the heap.
+        std::vector<Allocation> blocks;
+        for (const auto &block : m_allocations)
+            if (block.address < HeapLimit && block.address + block.size > HeapBase)
+                blocks.push_back(block);
+        std::sort(blocks.begin(), blocks.end(), [](const Allocation &left, const Allocation &right)
+                  { return left.address < right.address; });
+        uint32_t cursor = HeapBase;
+        uint32_t largest = 0u;
+        for (const auto &block : blocks)
+        {
+            if (block.address > cursor)
+                largest = std::max(largest, block.address - cursor);
+            cursor = std::max(cursor, block.address + block.size);
+        }
+        if (HeapLimit > cursor)
+            largest = std::max(largest, HeapLimit - cursor);
+        // The spill-over region below the heap, from its top down.
+        const uint32_t floor = spillOverFloor();
+        if (floor < HeapBase)
+        {
+            uint32_t top = HeapBase;
+            std::vector<Allocation> low;
+            for (const auto &block : m_allocations)
+                if (block.address < HeapBase && block.address + block.size > floor)
+                    low.push_back(block);
+            std::sort(low.begin(), low.end(), [](const Allocation &left, const Allocation &right)
+                      { return left.address > right.address; });
+            for (const auto &block : low)
+            {
+                const uint32_t blockEnd = block.address + block.size;
+                if (top > blockEnd)
+                    largest = std::max(largest, top - std::max(blockEnd, floor));
+                top = std::min(top, std::max(block.address, floor));
+            }
+            if (top > floor)
+                largest = std::max(largest, top - floor);
+        }
+        return largest;
     }
 
     std::optional<IopMemory::Allocation> IopMemory::allocationContaining(uint32_t address) const

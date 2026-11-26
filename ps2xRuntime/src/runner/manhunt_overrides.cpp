@@ -94,6 +94,17 @@ namespace
         ctx->r[2] = _mm_set_epi64x(0, static_cast<int64_t>(static_cast<int32_t>(value)));
     }
 
+    // Leave like the guest code's `jr ra`. A call reached through
+    // dispatchGuestBranch takes "pc unchanged" as a return, but when a
+    // scheduler checkpoint falls on the call, the dispatcher calls the
+    // override itself and simply runs pc again: an override that left pc at
+    // its own address was called forever (Manhunt froze, 1 run in 2-6 once
+    // the DMA worker's events made checkpoints frequent).
+    void returnToCaller(R5900Context *ctx)
+    {
+        ctx->pc = argument(ctx, 31);
+    }
+
     bool isEffectsTarget(const uint8_t *rdram, uint32_t raster)
     {
         if (raster == 0u)
@@ -136,6 +147,7 @@ namespace
         const uint32_t cbp = (tbp + read32(rdram, ext + kExtClutOffset)) & 0x3FFFu;
         write32(rdram, ext + kExtTex0Hi, (read32(rdram, ext + kExtTex0Hi) & 0xFFF8001Fu) | (cbp << 5));
         setResult(ctx, 1u);
+        returnToCaller(ctx);
     }
 
     void unlockRaster(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -155,6 +167,7 @@ namespace
                 if (read32(rdram, kTexCacheCurrentRaster) == raster)
                     write32(rdram, kTexCacheCurrentRaster, 0u);
                 setResult(ctx, 1u);
+                returnToCaller(ctx);
                 return;
             }
         }

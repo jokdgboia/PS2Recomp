@@ -10,6 +10,9 @@
 #include <atomic>
 #include <iostream>
 #include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 
 #include "gs/ps2_gif_arbiter.h"
 #if defined(_MSC_VER)
@@ -346,6 +349,22 @@ public:
     void processPendingTransfers();
     std::vector<uint32_t> consumeCompletedDmacCauses();
 
+    // VIF1 and GIF (PATH3) DMA on a worker thread, as the PS2's VU1 transforms a
+    // frame while its CPU goes on (PS2X_VU1_ASYNC=0: in line, as before). One
+    // ordered queue keeps everything reaching the GS in the same order as before.
+    // The game thread applies the completions (D_STAT, CHCR, interrupts).
+    void setDmaWorkerHooks(std::function<void()> onCompletion,
+                           std::function<void(uint32_t, uint64_t, uint64_t)> displayWrite,
+                           std::function<uint32_t()> vu0Fbrst);
+    void applyDmaWorkerCompletions();
+    void waitDmaWorkerIdle() const;
+    bool dmaWorkerActive() const { return m_dmaWorkerStarted; }
+    bool onDmaWorkerThread() const;
+    uint32_t dmaWorkerFbrst() const { return m_dmaWorkerFbrst.load(std::memory_order_relaxed); }
+    // A display register write, kept in order behind the DMA queued before it.
+    void queueOrderedDisplayWrite(uint32_t regOffset, uint64_t value, uint64_t vsyncTick);
+    void stopDmaWorker();
+
     int pollDmaRegisters();
 
     // Track code modifications for self-modifying code
@@ -423,6 +442,45 @@ public:
     std::vector<PendingTransfer> m_pendingVif1Transfers;
     std::mutex m_completedDmacMutex;
     std::vector<uint32_t> m_completedDmacCauses;
+
+    struct DmaJob
+    {
+        enum class Kind : uint8_t
+        {
+            Gif,
+            Vif1,
+            Display
+        };
+        Kind kind = Kind::Vif1;
+        int completesCause = -1; // DMAC cause to report when done (1 VIF1, 2 GIF), -1 none
+        std::vector<uint8_t> data;
+        uint32_t regOffset = 0u;
+        uint64_t value = 0u;
+        uint64_t vsyncTick = 0u;
+        uint32_t fbrst = 0u;
+    };
+    bool startDmaWorkerIfWanted();
+    void dmaWorkerLoop();
+    void enqueueDmaJobs(std::vector<DmaJob> &jobs);
+    std::vector<uint8_t> snapshotTransfer(PendingTransfer &transfer);
+    std::thread m_dmaWorkerThread;
+    mutable std::mutex m_dmaWorkerMutex;
+    mutable std::condition_variable m_dmaWorkerWork;
+    mutable std::condition_variable m_dmaWorkerProgress;
+    std::deque<DmaJob> m_dmaJobs;
+    uint64_t m_dmaJobsQueued = 0u;
+    uint64_t m_dmaJobsDone = 0u;
+    uint64_t m_dmaQueuedBytes = 0u;
+    uint32_t m_dmaPendingDisplay = 0u;
+    uint64_t m_dmaForwardedDisplayTick = 0u;
+    std::array<uint32_t, 3> m_dmaOutstanding{};
+    std::vector<uint32_t> m_dmaFinishedCauses;
+    bool m_dmaWorkerStop = false;
+    bool m_dmaWorkerStarted = false;
+    std::atomic<uint32_t> m_dmaWorkerFbrst{0u};
+    std::function<void()> m_dmaOnCompletion;
+    std::function<void(uint32_t, uint64_t, uint64_t)> m_dmaDisplayWrite;
+    std::function<uint32_t()> m_dmaVu0Fbrst;
 
     struct CodeRegion
     {

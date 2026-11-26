@@ -5,6 +5,11 @@
 // Game frames: vblanks at which a display buffer address changed (the game
 // flipped). Read by the [perf] line in ps2_runtime.cpp.
 std::atomic<uint64_t> g_gameFlips{0};
+// Never reset (the [perf] line resets g_gameFlips): the freeze watchdog's measure.
+std::atomic<uint64_t> g_gameFlipsTotal{0};
+// Set by the window thread when no game frame came for a while: the game thread
+// prints its own state at its next dispatch (ps2_runtime.cpp).
+std::atomic<bool> g_freezeReportRequested{false};
 // Game-thread time held back to real time at vblanks, and idle (nothing to run).
 std::atomic<uint64_t> g_eeVblankWaitNs{0}, g_eeIdleWaitNs{0};
 #include <cstdio>
@@ -18,6 +23,7 @@ std::atomic<uint64_t> g_eeVblankWaitNs{0}, g_eeIdleWaitNs{0};
 #include "ps2_runtime_macros.h"
 
 #include <algorithm>
+#include <sstream>
 #include <cassert>
 #include <cstring>
 #include <limits>
@@ -111,6 +117,76 @@ namespace
         s_perfLastValue = static_cast<uint32_t>(eeCycle - s_perfOffset);
         context.cop0_perf = s_perfLastValue;
         s_perfContext = &context;
+    }
+
+    // Interrupts and the DI instruction. On the PS2 a thread that ran DI
+    // (Status.EIE clear) takes no interrupt until its EI. Games rely on it:
+    // Manhunt swaps the DMA lists its DMA-end handler chains with interrupts
+    // off, and a handler run in the middle of that loses a transfer, after
+    // which the game waits for it forever. Translated DI/EI only flip the bit
+    // in the context, so the scheduler holds queued interrupt-context work
+    // (handlers, alarms, callbacks) while the running thread has it clear,
+    // and a checkpoint is due as soon as the thread sets it again.
+    // PS2X_DI_HOLDS_IRQ=0: deliver as before, at the next checkpoint.
+    constexpr uint32_t kCop0StatusEie = 0x10000u;
+    // Safety valve, in host time: a thread may legitimately keep interrupts off
+    // while it polls the GS/VIF status for the DMA worker (Manhunt does, for
+    // tens of ms, and its polling races the EE clock ahead), so only a thread
+    // stuck that way for 1.5 s gets interrupts and events anyway.
+    constexpr double kMaxInterruptHoldSeconds = 1.5;
+    bool s_interruptsHeld = false;
+    double s_interruptsHeldSince = 0.0;
+
+    double holdClockSeconds() noexcept
+    {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    bool diHoldsInterrupts()
+    {
+        static const bool s_on = []()
+        {
+            const char *text = std::getenv("PS2X_DI_HOLDS_IRQ");
+            return !(text && text[0] == '0');
+        }();
+        return s_on;
+    }
+
+    // Holding the handlers alone was not enough: the scheduler could still
+    // switch away from a thread in DI (its time slice ran out, or an event
+    // woke a higher-priority thread), and the other thread, with interrupts
+    // on, took the pending DMA-end handler in the middle of the first one's
+    // list swap. On the PS2 the timer and every wake-up source are
+    // interrupts too, so a thread in DI sees nothing asynchronous at all: no
+    // events, no preemption, no handlers, until its EI. Only a stop request
+    // gets through, and the same two-frame safety valve.
+    double s_diSince = 0.0;
+
+    bool asyncHeldBy(const R5900Context *context, uint64_t eeCycle)
+    {
+        (void)eeCycle;
+        if (!context || !diHoldsInterrupts())
+            return false;
+        if ((context->cop0_status & kCop0StatusEie) != 0u)
+        {
+            s_diSince = 0.0;
+            return false;
+        }
+        const double now = holdClockSeconds();
+        if (s_diSince == 0.0)
+            s_diSince = now;
+        if (now - s_diSince <= kMaxInterruptHoldSeconds)
+            return true;
+        static double s_lastReport = 0.0;
+        static uint32_t s_reports = 0u;
+        if (now - s_lastReport >= 1.0 && s_reports < 100u)
+        {
+            s_lastReport = now;
+            ++s_reports;
+            std::cerr << "[irq] interrupts off for " << (now - s_diSince) << " s at pc=0x" << std::hex
+                      << context->pc << std::dec << ": letting events through" << std::endl;
+        }
+        return false;
     }
 }
 
@@ -239,9 +315,77 @@ void EeScheduler::run()
     assertExecutor();
     m_running.store(true, std::memory_order_release);
 
+    // The running thread's own context while it has interrupts off (DI):
+    // events wait (asyncHeldBy).
+    const auto diContext = [this]() -> const R5900Context *
+    {
+        const GuestThread *thread = m_currentThreadId != 0 ? currentThread() : nullptr;
+        return (thread && thread->invocations.empty()) ? &thread->context : nullptr;
+    };
+
     while (!m_stopRequested.load(std::memory_order_acquire))
     {
-        processPendingEvents();
+        if (g_freezeReportRequested.load(std::memory_order_relaxed) && g_freezeReportRequested.exchange(false))
+        {
+            // Diagnostic: no game frame for a while. The game thread's view of
+            // the scheduler, the DMA worker and the DMA registers.
+            std::ostringstream out;
+            out << std::hex << "[freeze] current=" << std::dec << m_currentThreadId;
+            if (const GuestThread *current = m_currentThreadId != 0 ? currentThread() : nullptr)
+                out << std::hex << " pc=0x" << current->activeContext().pc << " ra=0x" << getRegU32(&current->activeContext(), 31)
+                    << " eie=" << ((current->activeContext().cop0_status & kCop0StatusEie) ? 1 : 0) << std::dec
+                    << " invocations=" << current->invocations.size();
+            out << " pending=" << m_pendingInvocations.size() << " held=" << s_interruptsHeld
+                << std::hex << " dmacMask=0x" << m_enabledDmacMask << " intcMask=0x" << m_enabledIntcMask << std::dec
+                << " eeCycle=" << m_eeCycle << " vsync=" << m_vsyncTick;
+            for (const auto &[id, thread] : m_threads)
+                out << " | t" << id << " st=" << static_cast<int>(thread.status) << " wait=" << static_cast<int>(thread.wait.reason)
+                    << std::hex << " pc=0x" << thread.context.pc << " ra=0x" << getRegU32(&thread.context, 31) << std::dec
+                    << " pri=" << thread.currentPriority;
+            std::cerr << out.str() << std::endl;
+            PS2Memory &memory = m_runtime.memory();
+            {
+                std::lock_guard<std::mutex> lock(memory.m_dmaWorkerMutex);
+                std::cerr << "[freeze] dma worker started=" << memory.m_dmaWorkerStarted << " queued=" << memory.m_dmaJobsQueued
+                          << " done=" << memory.m_dmaJobsDone << " jobs=" << memory.m_dmaJobs.size()
+                          << " outstanding=" << memory.m_dmaOutstanding[0] << "/" << memory.m_dmaOutstanding[1] << "/" << memory.m_dmaOutstanding[2]
+                          << " finished=" << memory.m_dmaFinishedCauses.size() << " displayPending=" << memory.m_dmaPendingDisplay << std::endl;
+            }
+            {
+                std::lock_guard<std::mutex> lock(memory.m_completedDmacMutex);
+                std::cerr << "[freeze] completed causes waiting=" << memory.m_completedDmacCauses.size() << std::endl;
+            }
+            std::ostringstream regs;
+            regs << std::hex << "[freeze] regs";
+            for (const uint32_t address : {0x1000E000u, 0x1000E010u, 0x1000E020u, 0x10009000u, 0x10009010u, 0x10009020u, 0x10009030u,
+                                           0x1000A000u, 0x1000A010u, 0x1000A020u, 0x1000A030u, 0x10003020u, 0x10003C00u, 0x1000D000u})
+            {
+                const auto it = memory.m_ioRegisters.find(address);
+                regs << " " << address << "=" << (it == memory.m_ioRegisters.end() ? 0u : it->second);
+            }
+            regs << " path3Masked=" << memory.m_path3Masked;
+            std::cerr << regs.str() << std::endl;
+            // The game's double-buffered drawing-list state (Manhunt: gp-0x42b0..gp-0x4240).
+            if (const GuestThread *main = thread(kMainThreadId))
+            {
+                const uint32_t gp = getRegU32(&main->context, 28);
+                std::ostringstream words;
+                words << std::hex << "[freeze] gp=0x" << gp << " words from gp-0x42b0:";
+                for (uint32_t offset = 0x42B0u; offset >= 0x4240u; offset -= 4u)
+                {
+                    const uint32_t physical = (gp - offset) & 0x1FFFFFFFu;
+                    uint32_t value = 0u;
+                    if (m_rdram && physical + 4u <= PS2_RAM_SIZE)
+                        std::memcpy(&value, m_rdram + physical, sizeof(value));
+                    words << " " << value;
+                }
+                std::cerr << words.str() << std::endl;
+            }
+        }
+        if (!asyncHeldBy(diContext(), m_eeCycle))
+        {
+            processPendingEvents();
+        }
         if (m_stopRequested.load(std::memory_order_acquire))
         {
             break;
@@ -336,7 +480,35 @@ void EeScheduler::run()
             continue;
         }
 
-        if (!m_pendingInvocations.empty() && running->invocations.empty())
+        const bool wasHeld = s_interruptsHeld;
+        s_interruptsHeld = false;
+        if (!m_pendingInvocations.empty() && running->invocations.empty() && diHoldsInterrupts() &&
+            (context.cop0_status & kCop0StatusEie) == 0u)
+        {
+            // The thread has interrupts off (DI): it runs on, and the first
+            // checkpoint after its EI comes back here (checkpointDue).
+            const double now = holdClockSeconds();
+            if (!wasHeld)
+                s_interruptsHeldSince = now;
+            if (now - s_interruptsHeldSince <= kMaxInterruptHoldSeconds)
+            {
+                s_interruptsHeld = true;
+            }
+            else
+            {
+                static double s_lastReport = 0.0;
+                static uint32_t s_reports = 0u;
+                if (now - s_lastReport >= 1.0 && s_reports < 100u)
+                {
+                    s_lastReport = now;
+                    ++s_reports;
+                    std::cerr << "[irq] interrupts held " << (now - s_interruptsHeldSince)
+                              << " s with DI at pc=0x" << std::hex << context.pc << std::dec
+                              << ": delivering" << std::endl;
+                }
+            }
+        }
+        if (!s_interruptsHeld && !m_pendingInvocations.empty() && running->invocations.empty())
         {
             GuestInvocation invocation = std::move(m_pendingInvocations.front());
             m_pendingInvocations.pop_front();
@@ -446,7 +618,10 @@ void EeScheduler::run()
             throw;
         }
 
-        processPendingEvents();
+        if (!asyncHeldBy(diContext(), m_eeCycle))
+        {
+            processPendingEvents();
+        }
         if (m_rescheduleRequested && m_currentThreadId != 0)
         {
             GuestThread *preempted = currentThread();
@@ -510,8 +685,20 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
             accountCycles(static_cast<uint32_t>(charge));
     }
 
+    // A thread with interrupts off (DI) runs on undisturbed (see asyncHeldBy).
+    if (asyncHeldBy(s_perfContext, m_eeCycle))
+    {
+        return m_stopRequested.load(std::memory_order_acquire);
+    }
+
     if (m_checkpointPending.load(std::memory_order_acquire) ||
         m_stopRequested.load(std::memory_order_acquire))
+    {
+        return true;
+    }
+
+    // Interrupts held by DI: due once the thread turns them back on (EI).
+    if (s_interruptsHeld && s_perfContext != nullptr && (s_perfContext->cop0_status & kCop0StatusEie) != 0u)
     {
         return true;
     }
@@ -2144,6 +2331,7 @@ void EeScheduler::processEvent(const EeEvent &event)
             {
                 s_lastDisplay = display;
                 g_gameFlips.fetch_add(1u, std::memory_order_relaxed);
+                g_gameFlipsTotal.fetch_add(1u, std::memory_order_relaxed);
             }
         }
         if ((m_vsyncTick & 1u) != 0u)
@@ -2187,6 +2375,10 @@ void EeScheduler::processEvent(const EeEvent &event)
         dispatchIrq(false, 3u);
         break;
     case EeEventType::Dmac:
+        // The DMA worker finished a VIF1/GIF transfer: D_STAT, CHCR and the
+        // DMAC handlers are applied here, on the game thread.
+        m_runtime.memory().applyDmaWorkerCompletions();
+        m_runtime.drainCompletedDmacHandlers(m_rdram);
         break;
     case EeEventType::Alarm:
     {

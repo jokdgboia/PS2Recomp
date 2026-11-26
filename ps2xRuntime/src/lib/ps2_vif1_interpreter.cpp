@@ -609,7 +609,9 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 uint32_t first = 0u;
                 if (m_vu1Code)
                     std::memcpy(&first, m_vu1Code + (startPC & 0x3FF8u), 4);
-                const auto dctrl = m_ioRegisters.find(0x1000E000u);
+                // Not from the DMA worker: the I/O registers belong to the game thread.
+                const bool onWorker = onDmaWorkerThread();
+                const auto dctrl = onWorker ? m_ioRegisters.end() : m_ioRegisters.find(0x1000E000u);
                 std::fprintf(stderr, "[vu1prog] MSCAL%s pc=0x%04x top=%u itop=%u code=%08x dctrl=%x\n", opcode == VIF_MSCALF ? "F" : "",
                              startPC, runTop, runItop, first, dctrl == m_ioRegisters.end() ? 0u : dctrl->second);
             }

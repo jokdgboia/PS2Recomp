@@ -21,6 +21,7 @@
 #include "iop_emulator_const.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cctype>
 #include <map>
 #include <optional>
@@ -114,6 +115,7 @@ namespace ps2x::iop::detail
               loadcore(memory, imports)
         {
             memory.attachSpu2(&spu2);
+            spu2.attachIopRam(memory.ram().data(), static_cast<uint32_t>(memory.ram().size()));
             reset();
         }
 
@@ -137,6 +139,7 @@ namespace ps2x::iop::detail
             totalInstructions = 0;
             eeCycleCarry = 0;
             eeTime = 0;
+            soundTime = 0;
             activeCpu = nullptr;
             lastError.clear();
             servicingDmaInterrupts = false;
@@ -549,7 +552,16 @@ namespace ps2x::iop::detail
         {
             if (servicingSpu2)
                 return;
-            if (!spu2.advanceTo(totalCycles))
+            // The sound processor plays at the EE's pace, never ahead of it: an
+            // IOP burst (a load, an RPC) used to make it produce the burst's
+            // sound at once, and the host, playing in real time, kept only the
+            // last 0.2 s (the menu music skipped ~1.3 s at the new-game load).
+            static const bool s_followsIop = []()
+            {
+                const char *text = std::getenv("PS2X_SOUND_FOLLOWS_IOP"); // 1: the old pacing
+                return text && text[0] == '1';
+            }();
+            if (!spu2.advanceTo(s_followsIop ? totalCycles : std::min(totalCycles, soundTime)))
                 return;
             servicingSpu2 = true;
             try
@@ -654,6 +666,7 @@ namespace ps2x::iop::detail
             ModuleLoadResult result{true, -1, -1};
             const IopImageLoadResult loaded = IopModuleLoader::load(image, memory, moduleCursor);
             moduleCursor = loaded.nextModuleCursor;
+            memory.setModuleArenaEnd(moduleCursor);
             if (!loaded)
             {
                 if (loaded.error == IopImageLoadError::InvalidElf)
@@ -697,6 +710,7 @@ namespace ps2x::iop::detail
             out << "[IOP] loaded IRX id=" << result.moduleId
                 << " entry=0x" << std::hex << modules[result.moduleId].entry
                 << " base=0x" << modules[result.moduleId].base
+                << " end=0x" << modules[result.moduleId].base + modules[result.moduleId].size
                 << " start=" << std::dec << result.startResult;
             log(LogLevel::Info, out.str());
             return result;
@@ -770,6 +784,9 @@ namespace ps2x::iop::detail
         // How far the EE clock has come, in IOP cycles (EE cycles / 8). The IOP
         // may run ahead of it in RPC bursts, never behind.
         uint64_t eeTime = 0;
+        // The same clock without the leads forgiven at long loads: the pace of
+        // the sound (see serviceSpu2).
+        uint64_t soundTime = 0;
         CpuState *activeCpu = nullptr;
         std::string lastError;
         bool servicingDmaInterrupts = false;
@@ -822,10 +839,20 @@ namespace ps2x::iop::detail
         const uint64_t total = m_impl->eeCycleCarry + eeCycles;
         m_impl->eeCycleCarry = total % 8u;
         m_impl->eeTime += total / 8u;
+        m_impl->soundTime += total / 8u;
         if (m_impl->totalCycles > m_impl->eeTime + kMaxLead)
             m_impl->eeTime = m_impl->totalCycles - kMaxLead;
         if (m_impl->totalCycles < m_impl->eeTime)
             m_impl->runCycles(m_impl->eeTime - m_impl->totalCycles);
+        // While the IOP waits for the EE to catch up, the sound keeps playing.
+        try
+        {
+            m_impl->serviceSpu2();
+        }
+        catch (...)
+        {
+            // Never throw through EeScheduler::accountCycles() (as runCycles).
+        }
     }
 
     void IopEmulator::runAhead(uint64_t iopCycles) noexcept
@@ -911,6 +938,21 @@ namespace ps2x::iop::detail
     size_t IopEmulator::takeAudioSamples(int16_t *out, size_t maxFrames)
     {
         return m_impl->spu2.takeSamples(out, maxFrames);
+    }
+
+    void IopEmulator::startPcmInput(int core, uint32_t address, uint32_t size, uint32_t startOffset, bool loop)
+    {
+        m_impl->spu2.startPcmInput(core, address, size, startOffset, loop);
+    }
+
+    uint32_t IopEmulator::pcmInputStatus(int core)
+    {
+        return m_impl->spu2.pcmInputStatus(core);
+    }
+
+    uint32_t IopEmulator::stopPcmInput(int core)
+    {
+        return m_impl->spu2.stopPcmInput(core);
     }
 
     std::string IopEmulator::describeThreads() const

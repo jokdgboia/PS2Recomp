@@ -61,6 +61,11 @@ namespace ps2x::iop::detail
         [[nodiscard]] bool freeAllocation(uint32_t address);
         [[nodiscard]] uint32_t maxFreeMemory() const;
         [[nodiscard]] std::optional<Allocation> allocationContaining(uint32_t address) const;
+        // Where the loaded modules end (they are placed upwards from 0x10000).
+        // A full heap spills into the free RAM between them and the heap.
+        void setModuleArenaEnd(uint32_t end) noexcept { m_moduleArenaEnd = end; }
+        // No allocated block overlaps [address, address + size).
+        [[nodiscard]] bool rangeFree(uint32_t address, uint32_t size) const;
 
         [[nodiscard]] uint32_t interruptStatus() const noexcept { return m_interruptStatus; }
         [[nodiscard]] uint32_t interruptMask() const noexcept { return m_interruptMask; }
@@ -83,6 +88,8 @@ namespace ps2x::iop::detail
         [[nodiscard]] uint32_t readHardware32(uint32_t address) const;
         void writeHardware32(uint32_t address, uint32_t value);
         void markOwned(uint32_t address, size_t size);
+        [[nodiscard]] uint32_t spillOverFloor() const noexcept;
+        [[nodiscard]] uint32_t allocateBelowHeap(uint32_t size, uint32_t alignment);
 
         std::vector<uint8_t> m_ram;
         std::vector<uint8_t> m_owned;
@@ -90,6 +97,7 @@ namespace ps2x::iop::detail
         std::unordered_map<uint32_t, uint32_t> m_hardware;
         std::vector<Allocation> m_allocations;
         uint32_t m_heapCursor = HeapBase;
+        uint32_t m_moduleArenaEnd = 0x00010000u;
         uint32_t m_interruptStatus = 0;
         uint32_t m_interruptMask = 0;
         uint32_t m_interruptControl = 1;

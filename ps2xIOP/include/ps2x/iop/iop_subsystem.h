@@ -36,6 +36,11 @@ namespace ps2x::iop
         [[nodiscard]] int64_t iopLeadCycles() const noexcept;
         // Interleaved 48 kHz stereo frames from the emulated sound processor.
         size_t takeAudioSamples(int16_t *out, size_t maxFrames);
+        // PCM streamed to the sound processor from IOP RAM (sceSdBlockTrans,
+        // movie sound): start, position (sceSdBlockTransStatus) and stop.
+        void startPcmInput(int core, uint32_t address, uint32_t size, uint32_t startOffset, bool loop);
+        [[nodiscard]] uint32_t pcmInputStatus(int core);
+        uint32_t stopPcmInput(int core);
 
         [[nodiscard]] RpcAbi selectRpcAbi(const RpcAbiRequest &request) const;
         [[nodiscard]] bool canBindRpc(uint32_t sid) const noexcept;
