@@ -1,3 +1,4 @@
+#include "runtime/ps2_framelog.h"
 #include <vector>
 #include <atomic>
 #include "runtime/ps2_idle_loops.h"
@@ -391,7 +392,7 @@ void EeScheduler::run()
                 std::cerr << "[freeze] dma worker started=" << memory.m_dmaWorkerStarted << " queued=" << memory.m_dmaJobsQueued
                           << " done=" << memory.m_dmaJobsDone << " jobs=" << memory.m_dmaJobs.size()
                           << " outstanding=" << memory.m_dmaOutstanding[0] << "/" << memory.m_dmaOutstanding[1] << "/" << memory.m_dmaOutstanding[2]
-                          << " finished=" << memory.m_dmaFinishedCauses.size() << " displayPending=" << memory.m_dmaPendingDisplay << std::endl;
+                          << " finished=" << memory.m_dmaFinishedCauses.size() << " displayPending=" << memory.m_dmaPendingDisplayTicks.size() << std::endl;
             }
             {
                 std::lock_guard<std::mutex> lock(memory.m_completedDmacMutex);
@@ -2350,9 +2351,12 @@ void EeScheduler::processDueDeadlines()
                 m_eventCv.wait_until(lock, pacingDeadline, [this]()
                                      { return !m_events.empty() ||
                                               m_stopRequested.load(std::memory_order_acquire); });
-                g_eeVblankWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                               std::chrono::steady_clock::now() - now).count()),
+                const auto paced = std::chrono::steady_clock::now() - now;
+                g_eeVblankWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(paced).count()),
                                            std::memory_order_relaxed);
+                if (g_frameLogOn)
+                    ps2xFrameLog('P', std::chrono::duration_cast<std::chrono::microseconds>(paced).count(),
+                                 m_events.empty() ? 0 : 1);
                 if (!m_events.empty() || m_stopRequested.load(std::memory_order_acquire))
                 {
                     updateNextDeadline();
@@ -2434,12 +2438,15 @@ void EeScheduler::processEvent(const EeEvent &event)
             static uint64_t s_lastDisplay = ~0ull;
             const uint64_t display = (m_runtime.memory().gs().dispfb1 & 0x1FFu) |
                                      ((m_runtime.memory().gs().dispfb2 & 0x1FFu) << 9);
-            if (display != s_lastDisplay)
+            const bool flipped = display != s_lastDisplay;
+            if (flipped)
             {
                 s_lastDisplay = display;
                 g_gameFlips.fetch_add(1u, std::memory_order_relaxed);
                 g_gameFlipsTotal.fetch_add(1u, std::memory_order_relaxed);
             }
+            if (g_frameLogOn)
+                ps2xFrameLog('V', static_cast<int64_t>(m_vsyncTick), flipped ? 1 : 0);
         }
         if ((m_vsyncTick & 1u) != 0u)
         {

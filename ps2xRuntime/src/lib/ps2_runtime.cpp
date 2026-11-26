@@ -10,6 +10,7 @@
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/ps2_framelog.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
@@ -643,6 +644,75 @@ extern "C" const char *glfwGetJoystickGUID(int jid);
 bool ps2xFullscreenAtStart();                                       // ps2_pad.cpp
 extern std::atomic<uint64_t> g_padLastReadVsync;                    // Stubs/Pad.cpp
 std::atomic<bool> g_callProfileRequest{false};
+
+// Frame timeline (runtime/ps2_framelog.h).
+extern const bool g_frameLogOn = std::getenv("PS2X_FRAMELOG") != nullptr;
+namespace
+{
+    struct FrameLogEvent
+    {
+        int64_t us;
+        int64_t a, b, c;
+        char kind;
+    };
+    struct FrameLogWindow
+    {
+        double start = 0.0, end = 0.0;
+        std::vector<FrameLogEvent> events;
+        std::atomic<size_t> count{0u};
+        std::atomic<bool> written{false};
+        FrameLogWindow()
+        {
+            if (const char *text = std::getenv("PS2X_FRAMELOG"))
+            {
+                start = std::strtod(text, nullptr);
+                const char *colon = std::strchr(text, ':');
+                end = start + (colon ? std::strtod(colon + 1, nullptr) : 5.0);
+                events.resize(1u << 20);
+            }
+        }
+    };
+    FrameLogWindow &frameLogWindow()
+    {
+        static FrameLogWindow s_window;
+        return s_window;
+    }
+}
+
+void ps2xFrameLog(char kind, int64_t a, int64_t b, int64_t c)
+{
+    if (!g_frameLogOn)
+        return;
+    FrameLogWindow &window = frameLogWindow();
+    const double now = ps2xHostSeconds();
+    if (now < window.start || now >= window.end)
+        return;
+    const size_t index = window.count.fetch_add(1u, std::memory_order_relaxed);
+    if (index < window.events.size())
+        window.events[index] = FrameLogEvent{static_cast<int64_t>(now * 1e6), a, b, c, kind};
+}
+
+void ps2xFrameLogFlushIfDone()
+{
+    if (!g_frameLogOn)
+        return;
+    FrameLogWindow &window = frameLogWindow();
+    if (ps2xHostSeconds() < window.end + 0.5 || window.written.exchange(true))
+        return;
+    const size_t count = std::min(window.count.load(), window.events.size());
+    std::vector<FrameLogEvent> events(window.events.begin(), window.events.begin() + static_cast<std::ptrdiff_t>(count));
+    std::stable_sort(events.begin(), events.end(), [](const FrameLogEvent &x, const FrameLogEvent &y)
+                     { return x.us < y.us; });
+    if (FILE *file = std::fopen("framelog.txt", "w"))
+    {
+        for (const FrameLogEvent &event : events)
+            std::fprintf(file, "%lld %c %lld %lld %lld\n", static_cast<long long>(event.us), event.kind,
+                         static_cast<long long>(event.a), static_cast<long long>(event.b), static_cast<long long>(event.c));
+        std::fclose(file);
+    }
+    std::cerr << "[framelog] " << count << " events written to framelog.txt" << std::endl;
+}
+
 // Diagnostic: the last 400 guest transfers (calls, jumps, scheduler
 // dispatches) of every thread, kept while PS2X_XFER_TRIGGER=pc is set and
 // printed the first time a transfer arrives at that pc with ra == pc (a
@@ -1265,7 +1335,12 @@ namespace
         // drawing queued before it has been taken, so the presentation never shows
         // a buffer the game flipped to before its drawing was processed. The game
         // itself does not wait, unless the drawing falls more than two vblanks
-        // behind (bounded lag).
+        // behind (bounded lag): a flip written more than two vblanks ago is still
+        // waiting for its drawing. (Measuring from the last flip *applied* made
+        // every flip after a 3-vblank frame wait until the GS had drawn the whole
+        // previous frame, already from its second register write. The caller is
+        // the DMA worker, so VU1 work stopped while the GS drew: Manhunt fell
+        // from 30 to 20-26 frames/s with neither worker busy.)
         void submitDisplayWrite(uint32_t regOffset, uint64_t value, uint64_t vsyncTick)
         {
             Item item;
@@ -1275,8 +1350,8 @@ namespace
             item.vsyncTick = vsyncTick;
             std::unique_lock<std::mutex> lock(m_mutex);
             m_done.wait(lock, [&]()
-                        { return m_stop || m_pendingDisplay == 0u || vsyncTick <= m_appliedDisplayTick + 2u; });
-            ++m_pendingDisplay;
+                        { return m_stop || m_pendingDisplayTicks.empty() || vsyncTick <= m_pendingDisplayTicks.front() + 2u; });
+            m_pendingDisplayTicks.push_back(vsyncTick);
             m_queue.push_back(std::move(item));
             ++m_submitted;
             lock.unlock();
@@ -1312,14 +1387,12 @@ namespace
                 }
                 uint64_t bytes = 0;
                 uint32_t displayItems = 0u;
-                uint64_t lastDisplayTick = 0u;
                 for (const Item &item : batch)
                 {
                     if (item.display)
                     {
                         m_gs->applyDisplayWrite(item.regOffset, item.value);
                         ++displayItems;
-                        lastDisplayTick = item.vsyncTick;
                         continue;
                     }
                     m_gs->processGIFPacket(item.packet.data(), static_cast<uint32_t>(item.packet.size()));
@@ -1329,9 +1402,8 @@ namespace
                     std::lock_guard<std::mutex> lock(m_mutex);
                     m_completed += batch.size();
                     m_queuedBytes -= bytes;
-                    m_pendingDisplay -= displayItems;
-                    if (displayItems != 0u)
-                        m_appliedDisplayTick = lastDisplayTick;
+                    for (uint32_t i = 0; i < displayItems && !m_pendingDisplayTicks.empty(); ++i)
+                        m_pendingDisplayTicks.pop_front(); // applied in submission order
                 }
                 batch.clear();
                 m_done.notify_all();
@@ -1356,8 +1428,7 @@ namespace
         uint64_t m_submitted = 0;
         uint64_t m_completed = 0;
         uint64_t m_queuedBytes = 0;
-        uint32_t m_pendingDisplay = 0u;
-        uint64_t m_appliedDisplayTick = 0u;
+        std::deque<uint64_t> m_pendingDisplayTicks; // vsync of each display write not yet applied
         bool m_stop = false;
         bool m_running = false;
     };
@@ -4397,6 +4468,7 @@ void PS2Runtime::run()
             ++stats.loops;
             static double s_perfStart = now;
             static uint64_t s_perfVsync = m_eeScheduler->currentVSyncTick();
+            ps2xFrameLogFlushIfDone();
             if (now - s_perfStart >= 2.0)
             {
                 const uint64_t vsyncNow = m_eeScheduler->currentVSyncTick();
