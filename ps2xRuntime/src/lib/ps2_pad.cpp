@@ -1,6 +1,7 @@
 #include "runtime/ps2_pad.h"
 #include "ps2_host_backend.h"
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +30,238 @@ namespace
     constexpr uint16_t PAD_L1 = 0x0400u;
     constexpr uint16_t PAD_R2 = 0x0200u;
     constexpr uint16_t PAD_L2 = 0x0100u;
+}
+
+// Keyboard controls. Defaults below; a text file named by PS2X_KEYMAP (the
+// launchers pass controls.txt) can rebind any of them, one per line:
+//     cross = X, SPACE        # the keys, comma separated, "none" for none
+//     fullscreen_at_start = yes
+// Key names: A-Z, 0-9, F1-F12, UP DOWN LEFT RIGHT, SPACE, RETURN/ENTER, ESC,
+// TAB, BACKSPACE, DELETE, SHIFT/RSHIFT, CTRL/RCTRL, OPTION/ROPTION, CMD/RCMD,
+// KP0-KP9, and , . / ; ' [ ] \ - = ` (as COMMA PERIOD SLASH SEMICOLON
+// APOSTROPHE LBRACKET RBRACKET BACKSLASH MINUS EQUAL GRAVE).
+namespace
+{
+    enum Action
+    {
+        ActUp, ActDown, ActLeft, ActRight,
+        ActCross, ActCircle, ActSquare, ActTriangle,
+        ActL1, ActR1, ActL2, ActR2, ActL3, ActR3,
+        ActStart, ActSelect,
+        ActMoveUp, ActMoveDown, ActMoveLeft, ActMoveRight,
+        ActLookUp, ActLookDown, ActLookLeft, ActLookRight,
+        ActSaveState, ActLoadState, ActPicture, ActFullscreen,
+        ActCount
+    };
+
+    struct ActionInfo
+    {
+        const char *name;
+        std::vector<int> defaults;
+    };
+
+    const std::vector<ActionInfo> &actionInfo()
+    {
+        static const std::vector<ActionInfo> s_info = {
+            {"up", {KEY_UP}}, {"down", {KEY_DOWN}}, {"left", {KEY_LEFT}}, {"right", {KEY_RIGHT}},
+            {"cross", {KEY_X, KEY_SPACE}}, {"circle", {KEY_C, KEY_ESCAPE}},
+            {"square", {KEY_Z, KEY_KP_0}}, {"triangle", {KEY_V, KEY_KP_1}},
+            {"l1", {KEY_Q}}, {"r1", {KEY_E}}, {"l2", {KEY_LEFT_SHIFT}}, {"r2", {KEY_RIGHT_SHIFT}},
+            {"l3", {}}, {"r3", {}},
+            {"start", {KEY_ENTER}}, {"select", {KEY_TAB}},
+            {"move_up", {KEY_W}}, {"move_down", {KEY_S}}, {"move_left", {KEY_A}}, {"move_right", {KEY_D}},
+            {"look_up", {KEY_I}}, {"look_down", {KEY_K}}, {"look_left", {KEY_J}}, {"look_right", {KEY_L}},
+            {"save_state", {KEY_F5}}, {"load_state", {KEY_F9}}, {"picture", {KEY_G}}, {"fullscreen", {KEY_F11}},
+        };
+        return s_info;
+    }
+
+    int keyFromName(std::string raw)
+    {
+        // Forgiving spelling: case, underscores, dashes and spaces do not
+        // matter ("KP_ENTER", "left shift"), LEFT/RIGHT may be spelt out.
+        std::string name;
+        for (const char c : raw)
+            if (c != '_' && c != '-' && c != ' ')
+                name += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        static const std::vector<std::pair<const char *, const char *>> s_spelling = {
+            {"LEFTSHIFT", "SHIFT"}, {"RIGHTSHIFT", "RSHIFT"}, {"LEFTCTRL", "CTRL"}, {"RIGHTCTRL", "RCTRL"},
+            {"LEFTCONTROL", "CTRL"}, {"RIGHTCONTROL", "RCTRL"}, {"CONTROL", "CTRL"},
+            {"LEFTALT", "OPTION"}, {"RIGHTALT", "ROPTION"}, {"LEFTOPTION", "OPTION"}, {"RIGHTOPTION", "ROPTION"},
+            {"LEFTCMD", "CMD"}, {"RIGHTCMD", "RCMD"}, {"LEFTCOMMAND", "CMD"}, {"RIGHTCOMMAND", "RCMD"},
+            {"LEFTBRACKET", "LBRACKET"}, {"RIGHTBRACKET", "RBRACKET"}, {"ARROWUP", "UP"}, {"ARROWDOWN", "DOWN"},
+            {"ARROWLEFT", "LEFT"}, {"ARROWRIGHT", "RIGHT"}, {"KEYPADENTER", "KPENTER"},
+        };
+        for (const auto &[from, to] : s_spelling)
+            if (name == from)
+                name = to;
+        if (name.size() == 9 && name.compare(0, 6, "KEYPAD") == 0)
+            name = "KP" + name.substr(6);
+        if (name.size() == 1 && name[0] >= 'A' && name[0] <= 'Z')
+            return KEY_A + (name[0] - 'A');
+        if (name.size() == 1 && name[0] >= '0' && name[0] <= '9')
+            return KEY_ZERO + (name[0] - '0');
+        if (name.size() >= 2 && name[0] == 'F' && std::isdigit(static_cast<unsigned char>(name[1])))
+        {
+            const int n = std::atoi(name.c_str() + 1);
+            if (n >= 1 && n <= 12)
+                return KEY_F1 + (n - 1);
+        }
+        if (name.size() == 3 && name[0] == 'K' && name[1] == 'P' && std::isdigit(static_cast<unsigned char>(name[2])))
+            return KEY_KP_0 + (name[2] - '0');
+        static const std::vector<std::pair<const char *, int>> s_named = {
+            {"UP", KEY_UP}, {"DOWN", KEY_DOWN}, {"LEFT", KEY_LEFT}, {"RIGHT", KEY_RIGHT},
+            {"SPACE", KEY_SPACE}, {"RETURN", KEY_ENTER}, {"ENTER", KEY_ENTER}, {"ESC", KEY_ESCAPE}, {"ESCAPE", KEY_ESCAPE},
+            {"TAB", KEY_TAB}, {"BACKSPACE", KEY_BACKSPACE}, {"DELETE", KEY_DELETE},
+            {"SHIFT", KEY_LEFT_SHIFT}, {"LSHIFT", KEY_LEFT_SHIFT}, {"RSHIFT", KEY_RIGHT_SHIFT},
+            {"CTRL", KEY_LEFT_CONTROL}, {"LCTRL", KEY_LEFT_CONTROL}, {"RCTRL", KEY_RIGHT_CONTROL},
+            {"OPTION", KEY_LEFT_ALT}, {"ALT", KEY_LEFT_ALT}, {"ROPTION", KEY_RIGHT_ALT}, {"RALT", KEY_RIGHT_ALT},
+            {"CMD", KEY_LEFT_SUPER}, {"COMMAND", KEY_LEFT_SUPER}, {"RCMD", KEY_RIGHT_SUPER},
+            {"KPENTER", KEY_KP_ENTER}, {"KPPLUS", KEY_KP_ADD}, {"KPMINUS", KEY_KP_SUBTRACT},
+            {"KPSTAR", KEY_KP_MULTIPLY}, {"KPSLASH", KEY_KP_DIVIDE}, {"KPPERIOD", KEY_KP_DECIMAL},
+            {"COMMA", KEY_COMMA}, {"PERIOD", KEY_PERIOD}, {"SLASH", KEY_SLASH}, {"SEMICOLON", KEY_SEMICOLON},
+            {"APOSTROPHE", KEY_APOSTROPHE}, {"LBRACKET", KEY_LEFT_BRACKET}, {"RBRACKET", KEY_RIGHT_BRACKET},
+            {"BACKSLASH", KEY_BACKSLASH}, {"MINUS", KEY_MINUS}, {"EQUAL", KEY_EQUAL}, {"GRAVE", KEY_GRAVE},
+            {"PAGEUP", KEY_PAGE_UP}, {"PAGEDOWN", KEY_PAGE_DOWN}, {"HOME", KEY_HOME}, {"END", KEY_END},
+        };
+        for (const auto &[text, key] : s_named)
+            if (name == text)
+                return key;
+        return -1;
+    }
+
+    struct KeyMap
+    {
+        std::vector<std::vector<int>> keys; // per Action
+        bool fullscreenAtStart = false;
+    };
+
+    std::string trimmed(const std::string &text)
+    {
+        const size_t a = text.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos)
+            return std::string();
+        const size_t b = text.find_last_not_of(" \t\r\n");
+        return text.substr(a, b - a + 1);
+    }
+
+    const KeyMap &keyMap()
+    {
+        static const KeyMap s_map = []()
+        {
+            KeyMap map;
+            for (const ActionInfo &info : actionInfo())
+                map.keys.push_back(info.defaults);
+            const char *path = std::getenv("PS2X_KEYMAP");
+            if (!path)
+                return map;
+            std::FILE *file = std::fopen(path, "r");
+            if (!file)
+            {
+                std::fprintf(stderr, "[keys] %s not found, using the default controls\n", path);
+                return map;
+            }
+            char buffer[512];
+            int lineNumber = 0;
+            while (std::fgets(buffer, sizeof(buffer), file))
+            {
+                ++lineNumber;
+                std::string line(buffer);
+                if (const size_t hash = line.find('#'); hash != std::string::npos)
+                    line.resize(hash);
+                const size_t equals = line.find('=');
+                if (equals == std::string::npos)
+                {
+                    if (!trimmed(line).empty())
+                        std::fprintf(stderr, "[keys] line %d: no '=' (ignored)\n", lineNumber);
+                    continue;
+                }
+                std::string action = trimmed(line.substr(0, equals));
+                for (char &c : action)
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                const std::string value = trimmed(line.substr(equals + 1));
+                if (action == "fullscreen_at_start")
+                {
+                    map.fullscreenAtStart = !value.empty() && (value[0] == 'y' || value[0] == 'Y' || value[0] == '1');
+                    continue;
+                }
+                int index = -1;
+                for (size_t i = 0; i < actionInfo().size(); ++i)
+                    if (action == actionInfo()[i].name)
+                        index = static_cast<int>(i);
+                if (index < 0)
+                {
+                    std::fprintf(stderr, "[keys] line %d: unknown control '%s' (ignored)\n", lineNumber, action.c_str());
+                    continue;
+                }
+                std::vector<int> keys;
+                bool ok = true;
+                size_t start = 0;
+                while (start <= value.size())
+                {
+                    size_t comma = value.find(',', start);
+                    if (comma == std::string::npos)
+                        comma = value.size();
+                    const std::string name = trimmed(value.substr(start, comma - start));
+                    start = comma + 1;
+                    if (name.empty())
+                        continue;
+                    std::string lower = name;
+                    for (char &c : lower)
+                        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (lower == "none")
+                        continue;
+                    const int key = keyFromName(name);
+                    if (key < 0)
+                    {
+                        std::fprintf(stderr, "[keys] line %d: unknown key '%s', '%s' keeps its default\n", lineNumber,
+                                     name.c_str(), action.c_str());
+                        ok = false;
+                        break;
+                    }
+                    keys.push_back(key);
+                }
+                if (ok)
+                    map.keys[static_cast<size_t>(index)] = keys;
+            }
+            std::fclose(file);
+            std::fprintf(stderr, "[keys] controls read from %s\n", path);
+            return map;
+        }();
+        return s_map;
+    }
+
+    bool actionDown(Action action)
+    {
+        for (const int key : keyMap().keys[static_cast<size_t>(action)])
+            if (IsKeyDown(key))
+                return true;
+        return false;
+    }
+
+    bool actionPressed(Action action)
+    {
+        for (const int key : keyMap().keys[static_cast<size_t>(action)])
+            if (IsKeyPressed(key))
+                return true;
+        return false;
+    }
+}
+
+// Window hotkeys for the runtime (ps2_runtime.cpp): "save_state", "load_state",
+// "picture", "fullscreen".
+bool ps2xHotkeyPressed(const char *name)
+{
+    const std::vector<ActionInfo> &info = actionInfo();
+    for (size_t i = 0; i < info.size(); ++i)
+        if (std::strcmp(info[i].name, name) == 0)
+            return actionPressed(static_cast<Action>(i));
+    return false;
+}
+
+bool ps2xFullscreenAtStart()
+{
+    return keyMap().fullscreenAtStart;
 }
 
 // Seconds since the runner started; shared by the scripted presses and the
@@ -277,52 +510,33 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
     }
     else
     {
-        // Arrow keys: d-pad (menus). WASD: left stick (walking).
-        // I J K L: right stick (camera).
-        if (IsKeyDown(KEY_UP))
-            clearBit(PAD_UP);
-        if (IsKeyDown(KEY_DOWN))
-            clearBit(PAD_DOWN);
-        if (IsKeyDown(KEY_LEFT))
-            clearBit(PAD_LEFT);
-        if (IsKeyDown(KEY_RIGHT))
-            clearBit(PAD_RIGHT);
-        if (IsKeyDown(KEY_W))
+        // Keyboard, as bound in controls.txt (defaults: arrows = d-pad, WASD =
+        // left stick, IJKL = right stick; see keyMap above).
+        const std::pair<Action, uint16_t> buttons[] = {
+            {ActUp, PAD_UP}, {ActDown, PAD_DOWN}, {ActLeft, PAD_LEFT}, {ActRight, PAD_RIGHT},
+            {ActCross, PAD_CROSS}, {ActCircle, PAD_CIRCLE}, {ActSquare, PAD_SQUARE}, {ActTriangle, PAD_TRIANGLE},
+            {ActL1, PAD_L1}, {ActR1, PAD_R1}, {ActL2, PAD_L2}, {ActR2, PAD_R2}, {ActL3, PAD_L3}, {ActR3, PAD_R3},
+            {ActStart, PAD_START}, {ActSelect, PAD_SELECT},
+        };
+        for (const auto &[action, bit] : buttons)
+            if (actionDown(action))
+                clearBit(bit);
+        if (actionDown(ActMoveUp))
             data[7] = 0x00;
-        else if (IsKeyDown(KEY_S))
+        else if (actionDown(ActMoveDown))
             data[7] = 0xFF;
-        if (IsKeyDown(KEY_A))
+        if (actionDown(ActMoveLeft))
             data[6] = 0x00;
-        else if (IsKeyDown(KEY_D))
+        else if (actionDown(ActMoveRight))
             data[6] = 0xFF;
-        if (IsKeyDown(KEY_I))
+        if (actionDown(ActLookUp))
             data[5] = 0x00;
-        else if (IsKeyDown(KEY_K))
+        else if (actionDown(ActLookDown))
             data[5] = 0xFF;
-        if (IsKeyDown(KEY_J))
+        if (actionDown(ActLookLeft))
             data[4] = 0x00;
-        else if (IsKeyDown(KEY_L))
+        else if (actionDown(ActLookRight))
             data[4] = 0xFF;
-        if (IsKeyDown(KEY_X) || IsKeyDown(KEY_SPACE))
-            clearBit(PAD_CROSS);
-        if (IsKeyDown(KEY_C) || IsKeyDown(KEY_ESCAPE))
-            clearBit(PAD_CIRCLE);
-        if (IsKeyDown(KEY_Z) || IsKeyDown(KEY_KP_0))
-            clearBit(PAD_SQUARE);
-        if (IsKeyDown(KEY_V) || IsKeyDown(KEY_KP_1))
-            clearBit(PAD_TRIANGLE);
-        if (IsKeyDown(KEY_Q))
-            clearBit(PAD_L1);
-        if (IsKeyDown(KEY_E))
-            clearBit(PAD_R1);
-        if (IsKeyDown(KEY_LEFT_SHIFT))
-            clearBit(PAD_L2);
-        if (IsKeyDown(KEY_RIGHT_SHIFT))
-            clearBit(PAD_R2);
-        if (IsKeyDown(KEY_ENTER))
-            clearBit(PAD_START);
-        if (IsKeyDown(KEY_TAB))
-            clearBit(PAD_SELECT);
     }
 
     const uint64_t vsyncTick = g_autoPressVsync.load(std::memory_order_relaxed);

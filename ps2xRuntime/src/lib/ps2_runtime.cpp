@@ -633,6 +633,8 @@ extern std::atomic<uint64_t> g_eeVblankWaitNs, g_eeIdleWaitNs;     // EeSchedule
 extern std::atomic<uint64_t> g_gameFlipsTotal;                     // EeScheduler.cpp
 extern std::atomic<bool> g_freezeReportRequested;                  // EeScheduler.cpp
 bool ps2xMpegPlaying();                                             // Kernel/Stubs/MPEG.cpp
+bool ps2xHotkeyPressed(const char *name);                           // ps2_pad.cpp (controls.txt)
+bool ps2xFullscreenAtStart();                                       // ps2_pad.cpp
 extern std::atomic<uint64_t> g_padLastReadVsync;                    // Stubs/Pad.cpp
 std::atomic<bool> g_callProfileRequest{false};
 // Diagnostic: the last 400 guest transfers (calls, jumps, scheduler
@@ -1693,6 +1695,12 @@ bool PS2Runtime::initialize(const char *title)
 #else
         SetConfigFlags(FLAG_WINDOW_RESIZABLE | (s_hostVsync ? FLAG_VSYNC_HINT : 0u));
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
+        // controls.txt "fullscreen_at_start = yes" or PS2X_FULLSCREEN=1.
+        if (const char *full = std::getenv("PS2X_FULLSCREEN"); ps2xFullscreenAtStart() || (full && full[0] == '1'))
+        {
+            ToggleBorderlessWindowed();
+            HideCursor();
+        }
         InitAudioDevice();
         // PS2X_MUTE=1: silent (test runs), the sound path still runs and is measured.
         if (const char *mute = std::getenv("PS2X_MUTE"); mute && mute[0] == '1')
@@ -4437,10 +4445,23 @@ void PS2Runtime::run()
         static double s_smoothNoticeUntil = 0.0;
         // Save states: F5 saves, F9 loads (the game thread does it at a quiet
         // moment). PS2X_SAVESTATE_AT="save:SECONDS,load:SECONDS,..." for tests.
-        if (IsKeyPressed(KEY_F5))
+        if (ps2xHotkeyPressed("save_state"))
             g_saveStateRequest.store(1, std::memory_order_release);
-        if (IsKeyPressed(KEY_F9))
+        if (ps2xHotkeyPressed("load_state"))
             g_saveStateRequest.store(2, std::memory_order_release);
+        // Fullscreen: the bound key (F11 by default) or Cmd+F, the Mac's own
+        // shortcut. A borderless window over the whole screen (no display mode
+        // change); the mouse pointer hides while it is on.
+        if (ps2xHotkeyPressed("fullscreen") ||
+            ((IsKeyDown(KEY_LEFT_SUPER) || IsKeyDown(KEY_RIGHT_SUPER)) && IsKeyPressed(KEY_F)))
+        {
+            ToggleBorderlessWindowed();
+            if (IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE))
+                HideCursor();
+            else
+                ShowCursor();
+            std::cerr << "[video] fullscreen " << (IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE) ? "on" : "off") << std::endl;
+        }
         {
             struct Timed
             {
@@ -4478,7 +4499,7 @@ void PS2Runtime::run()
                 }
             }
         }
-        if (IsKeyPressed(KEY_G))
+        if (ps2xHotkeyPressed("picture"))
         {
             smooth.mode = (smooth.mode + 1) % 3;
             s_smoothNoticeUntil = GetTime() + 2.0;
