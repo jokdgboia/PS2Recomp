@@ -1,5 +1,8 @@
 #pragma once
 
+#include "ps2x/iop/savestate.h"
+#include <string>
+
 #include "ps2x/iop/iop_types.h"
 
 #include "../core/iop_cpu.h"
@@ -72,6 +75,11 @@ namespace ps2x::iop::detail
         // waiting in sceSifRpcLoop. Returns false if no request was pending.
         bool finishThreadHandler(IopCpuState &cpu);
         void setCurrentCycle(uint64_t cycle) noexcept { m_currentCycle = cycle; }
+
+        // Save states: only with no call in flight and every server idle.
+        [[nodiscard]] bool canSaveState(std::string &why) const;
+        void saveState(ps2x::savestate::Writer &w) const;
+        void loadState(ps2x::savestate::Reader &r);
 
         [[nodiscard]] bool hasServer(uint32_t sid) const noexcept;
         [[nodiscard]] size_t serverCount() const noexcept { return m_servers.size(); }

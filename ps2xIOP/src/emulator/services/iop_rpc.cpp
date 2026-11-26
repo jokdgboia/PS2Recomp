@@ -585,3 +585,101 @@ namespace ps2x::iop::detail
         return server != m_servers.end() && server->second.function != 0u;
     }
 }
+
+namespace ps2x::iop::detail
+{
+    bool IopRpcBridge::canSaveState(std::string &why) const
+    {
+        if (!m_outstanding.empty())
+        {
+            why = "a call from the EE to the I/O processor is in flight";
+            return false;
+        }
+        if (!m_eeCalls.empty())
+        {
+            why = "a call from the I/O processor to the EE is in flight";
+            return false;
+        }
+        for (const auto &[id, server] : m_serverThreads)
+            if (server.busy || !server.queued.empty())
+            {
+                why = "an I/O processor server is busy";
+                return false;
+            }
+        return true;
+    }
+
+    void IopRpcBridge::saveState(ps2x::savestate::Writer &w) const
+    {
+        w.begin("IRPC");
+        w.u64(m_servers.size());
+        for (const auto &[sid, server] : m_servers)
+        {
+            for (const uint32_t value : {server.sid, server.serverData, server.function, server.gp, server.buffer,
+                                         server.callback, server.callbackBuffer, server.queue})
+                w.u32(value);
+        }
+        w.u64(m_loopThreadByQueue.size());
+        for (const auto &[queue, thread] : m_loopThreadByQueue)
+        {
+            w.u32(queue);
+            w.i32(thread);
+        }
+        w.u64(m_serverThreads.size());
+        for (const auto &[id, server] : m_serverThreads)
+        {
+            w.i32(id);
+            w.pod(server.saved);
+        }
+        ps2x::savestate::writePodMap<uint32_t, uint32_t>(w, m_eeClients);
+        w.u64(m_nextToken);
+        w.u64(m_nextEeCall);
+        w.u64(m_currentCycle);
+        w.boolean(m_eeWaitSeen);
+        w.u32(m_nextDmaId);
+        w.boolean(m_sifInitialized);
+        w.end();
+    }
+
+    void IopRpcBridge::loadState(ps2x::savestate::Reader &r)
+    {
+        r.begin("IRPC");
+        m_servers.clear();
+        const uint64_t serverCount = r.u64();
+        for (uint64_t i = 0; i < serverCount; ++i)
+        {
+            RpcServer server{};
+            for (uint32_t *value : {&server.sid, &server.serverData, &server.function, &server.gp, &server.buffer,
+                                    &server.callback, &server.callbackBuffer, &server.queue})
+                *value = r.u32();
+            m_servers[server.sid] = server;
+        }
+        m_loopThreadByQueue.clear();
+        const uint64_t loopCount = r.u64();
+        for (uint64_t i = 0; i < loopCount; ++i)
+        {
+            const uint32_t queue = r.u32();
+            m_loopThreadByQueue[queue] = r.i32();
+        }
+        m_serverThreads.clear();
+        const uint64_t threadCount = r.u64();
+        for (uint64_t i = 0; i < threadCount; ++i)
+        {
+            const int id = r.i32();
+            ServerThread server{};
+            r.pod(server.saved);
+            m_serverThreads[id] = std::move(server);
+        }
+        ps2x::savestate::readPodMap<uint32_t, uint32_t>(r, m_eeClients);
+        m_outstanding.clear();
+        m_eeCalls.clear();
+        m_nextToken = r.u64();
+        m_nextEeCall = r.u64();
+        m_currentCycle = r.u64();
+        m_eeWaitSeen = r.boolean();
+        m_nextDmaId = r.u32();
+        m_sifInitialized = r.boolean();
+        r.end();
+    }
+
+}

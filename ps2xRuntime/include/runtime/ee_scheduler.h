@@ -14,6 +14,7 @@
 #include <thread>
 #include <unordered_map>
 #include <variant>
+#include <string>
 #include <vector>
 
 // This exception is the EE equivalent of a longjmp to the dispatcher.  It is
@@ -21,6 +22,12 @@
 struct EeDispatcherTransfer final
 {
 };
+
+namespace ps2x::savestate
+{
+    class Writer;
+    class Reader;
+}
 
 enum class EeThreadStatus : uint8_t
 {
@@ -60,6 +67,7 @@ struct EeVSyncWait
 {
     uint64_t afterTick = 0;
     int fixedResult = -1;
+    uint32_t resumePc = 0; // non-zero: continue there (generated "wait N vblanks" code)
 };
 
 struct EeExternalWait
@@ -359,6 +367,17 @@ public:
 
     [[nodiscard]] EeKernelSnapshot snapshot() const;
     void publishSnapshot();
+
+    // Save states (ps2x/iop/savestate.h). canSaveState says why not when
+    // something cannot be written down (a callback running, a thread waiting
+    // on the I/O processor, a disc read or a movie). Called on the game thread
+    // between dispatches.
+    // A vblank wait that then continues at resumePc (generated "wait N
+    // vblanks" code), kept as data rather than a closure.
+    [[noreturn]] void waitVSyncThenResume(uint64_t afterTick, uint32_t resumePc);
+    [[nodiscard]] bool canSaveState(std::string &why) const;
+    void saveState(ps2x::savestate::Writer &w) const;
+    void loadState(ps2x::savestate::Reader &r);
 
 private:
     struct ScheduledEvent

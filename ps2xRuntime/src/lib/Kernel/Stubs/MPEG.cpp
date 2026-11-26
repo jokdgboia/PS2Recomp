@@ -1,5 +1,8 @@
 #include "runtime/ps2_private_arena.h"
 #include "Common.h"
+#include <atomic>
+extern std::atomic<double> g_mpegLastActivity; // below: last movie library call (host seconds)
+double ps2xHostSeconds();
 #include <optional>
 #include "MPEG.h"
 #include "runtime/ee_scheduler.h"
@@ -2223,6 +2226,7 @@ namespace ps2_stubs
 
     void sceMpegDemuxPss(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        g_mpegLastActivity.store(ps2xHostSeconds(), std::memory_order_relaxed);
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         const uint32_t dataAddr = getRegU32(ctx, 5);
         const uint32_t byteCount = getRegU32(ctx, 6);
@@ -2294,6 +2298,7 @@ namespace ps2_stubs
 
     void sceMpegDemuxPssRing(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        g_mpegLastActivity.store(ps2xHostSeconds(), std::memory_order_relaxed);
         static std::atomic<uint32_t> s_demuxRingEntryCount{0u};
         const uint32_t entryIdx = s_demuxRingEntryCount.fetch_add(1u, std::memory_order_relaxed);
         if (entryIdx < 4u)
@@ -2431,6 +2436,7 @@ namespace ps2_stubs
 
     void sceMpegGetPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        g_mpegLastActivity.store(ps2xHostSeconds(), std::memory_order_relaxed);
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         offerMpegAudio(rdram, ctx, runtime, mpegAddr); // sound refused earlier
         const uint32_t imageAddr = getRegU32(ctx, 5);
@@ -2795,4 +2801,15 @@ namespace ps2_stubs
         getPlaybackState(mpegAddr).imageBufferAddr = imageBufferAddr;
         setReturnS32(ctx, 0);
     }
+}
+
+// A movie is being played (save states wait until it is over): the game
+// called the movie library within the last second. (Playback records of
+// skipped movies are never marked as ended, so they do not count.)
+std::atomic<double> g_mpegLastActivity{-100.0};
+double ps2xHostSeconds();
+
+bool ps2xMpegPlaying()
+{
+    return ps2xHostSeconds() - g_mpegLastActivity.load(std::memory_order_relaxed) < 1.0;
 }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ps2x/iop/savestate.h"
+
 #include "ps2x/iop/iop_host.h"
 #include "ps2x/iop/iop_types.h"
 
@@ -50,6 +52,10 @@ namespace ps2x::iop::detail
         [[nodiscard]] std::string describeThreads() const;
         // Interleaved 48 kHz stereo frames mixed by the emulated SPU2.
         size_t takeAudioSamples(int16_t *out, size_t maxFrames);
+        // Save states: refused while IOP code is running or an RPC is in flight.
+        [[nodiscard]] bool canSaveState(std::string &why) const;
+        void saveState(ps2x::savestate::Writer &w) const;
+        void loadState(ps2x::savestate::Reader &r);
         // The SPU2's auto-DMA PCM input (sceSdBlockTrans; see IopSpu2).
         void startPcmInput(int core, uint32_t address, uint32_t size, uint32_t startOffset, bool loop);
         [[nodiscard]] uint32_t pcmInputStatus(int core);

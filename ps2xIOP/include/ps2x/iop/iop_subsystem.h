@@ -2,6 +2,7 @@
 
 #include "ps2x/iop/iop_host.h"
 #include "ps2x/iop/iop_types.h"
+#include "ps2x/iop/savestate.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +37,10 @@ namespace ps2x::iop
         [[nodiscard]] int64_t iopLeadCycles() const noexcept;
         // Interleaved 48 kHz stereo frames from the emulated sound processor.
         size_t takeAudioSamples(int16_t *out, size_t maxFrames);
+        // Save states (savestate.h): refused while IOP code runs or an RPC is in flight.
+        [[nodiscard]] bool canSaveState(std::string &why) const;
+        void saveState(ps2x::savestate::Writer &w) const;
+        void loadState(ps2x::savestate::Reader &r);
         // PCM streamed to the sound processor from IOP RAM (sceSdBlockTrans,
         // movie sound): start, position (sceSdBlockTransStatus) and stop.
         void startPcmInput(int core, uint32_t address, uint32_t size, uint32_t startOffset, bool loop);

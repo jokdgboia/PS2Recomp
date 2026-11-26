@@ -10,6 +10,12 @@
 
 #include "runtime/gs/gs_backend.h"
 
+namespace ps2x::savestate
+{
+    class Writer;
+    class Reader;
+}
+
 struct GSDebugSnapshot
 {
     GSContext ctx[2]{};
@@ -103,6 +109,10 @@ public:
     ~GS() = default;
 
     void init(uint8_t *vram, uint32_t vramSize, struct GSRegisters *privRegs = nullptr);
+    // Save states (ps2x/iop/savestate.h): register and vertex state; GS memory
+    // itself is saved with PS2Memory. Taken with the GS worker synced.
+    void saveState(ps2x::savestate::Writer &w) const;
+    void loadState(ps2x::savestate::Reader &r);
     void reset();
     void setRasterBackend(std::unique_ptr<GSRasterBackend> backend);
 

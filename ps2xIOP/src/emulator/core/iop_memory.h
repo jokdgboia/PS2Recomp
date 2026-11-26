@@ -1,5 +1,8 @@
 #pragma once
 
+#include "ps2x/iop/savestate.h"
+#include <string>
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -83,6 +86,10 @@ namespace ps2x::iop::detail
         // and have side effects; once attached they are routed to it, and SPU2
         // DMA (channels 4 and 7) copies into its sound RAM.
         void attachSpu2(IopSpu2 *spu2) noexcept { m_spu2 = spu2; }
+
+        // Save states (ps2x/iop/savestate.h).
+        void saveState(ps2x::savestate::Writer &w) const;
+        void loadState(ps2x::savestate::Reader &r);
 
     private:
         [[nodiscard]] uint32_t readHardware32(uint32_t address) const;

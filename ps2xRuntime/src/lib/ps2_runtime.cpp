@@ -587,6 +587,12 @@ static void closeSpu2Stream()
 // for the EE's sceSdRemote stand-in (Kernel/Stubs/Audio.cpp).
 static std::atomic<ps2x::iop::IopSubsystem *> s_soundIop{nullptr};
 
+// The I/O processor, for save states (ps2_savestate.cpp).
+ps2x::iop::IopSubsystem *ps2xIopSubsystem()
+{
+    return s_soundIop.load(std::memory_order_acquire);
+}
+
 bool ps2xSoundPcmStart(uint32_t core, uint32_t iopAddress, uint32_t size, uint32_t startOffset, bool loop)
 {
     ps2x::iop::IopSubsystem *iop = s_soundIop.load(std::memory_order_acquire);
@@ -626,6 +632,9 @@ extern std::atomic<uint64_t> g_gsAa1Primitives;                   // gs_cpu_back
 extern std::atomic<uint64_t> g_eeVblankWaitNs, g_eeIdleWaitNs;     // EeScheduler.cpp
 extern std::atomic<uint64_t> g_gameFlipsTotal;                     // EeScheduler.cpp
 extern std::atomic<bool> g_freezeReportRequested;                  // EeScheduler.cpp
+extern std::atomic<int> g_saveStateRequest;                        // ps2_savestate.cpp: 1 save, 2 load
+extern std::atomic<uint32_t> g_saveStateLoads;                     // ps2_savestate.cpp: states loaded so far
+bool ps2xSaveStateNotice(std::string &text);                       // ps2_savestate.cpp
 extern std::atomic<uint64_t> g_vif1Ns;                             // ps2_vif1_interpreter.cpp
 extern std::atomic<uint64_t> g_dmaWorkerWaitNs;                    // ps2_memory.cpp
 namespace ps2x::iop::detail
@@ -893,6 +902,18 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             }
             return list;
         }();
+        // After a save state is loaded the vsync count goes back: take the
+        // shots again, named vsync_<n>_load<k>.png.
+        static const std::vector<uint64_t> s_allVsyncShots = s_vsyncShots;
+        static uint32_t s_seenLoads = 0u;
+        if (const uint32_t loads = g_saveStateLoads.load(std::memory_order_acquire); loads != s_seenLoads)
+        {
+            s_seenLoads = loads;
+            s_vsyncShots.clear();
+            for (const uint64_t value : s_allVsyncShots)
+                if (value > currentTick)
+                    s_vsyncShots.push_back(value);
+        }
         bool vsyncShot = false;
         uint64_t vsyncShotValue = 0u;
         if (!s_vsyncShots.empty() && s_hasUploadedFrame && currentTick >= s_vsyncShots.front())
@@ -914,7 +935,8 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
             for (size_t i = 3; i < opaque.size(); i += 4)
                 opaque[i] = 0xFFu;   // PS2 alpha (0x80 = opaque) would make the PNG see-through
             Image shot{opaque.data(), static_cast<int>(shotWidth), static_cast<int>(shotHeight), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
-            const std::string name = vsyncShot ? "vsync_" + std::to_string(vsyncShotValue) + ".png"
+            const std::string loadSuffix = s_seenLoads ? "_load" + std::to_string(s_seenLoads) : std::string();
+            const std::string name = vsyncShot ? "vsync_" + std::to_string(vsyncShotValue) + loadSuffix + ".png"
                                                : "frame_" + std::to_string(hostFrame) + ".png";
             ExportImage(shot, name.c_str());
             static const bool s_windowShots = std::getenv("PS2X_SHOT_WINDOW") != nullptr;
@@ -3302,12 +3324,7 @@ bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
 {
     const uint64_t currentTick = m_eeScheduler->currentVSyncTick();
     const uint64_t waitTicks = std::max<uint64_t>(1u, ticks);
-    m_eeScheduler->waitVSync(currentTick + waitTicks - 1u,
-                             0,
-                             [resumePc](R5900Context &context)
-                             {
-                                 context.pc = resumePc;
-                             });
+    m_eeScheduler->waitVSyncThenResume(currentTick + waitTicks - 1u, resumePc);
 }
 
 void PS2Runtime::addEeExitHandler(int threadId, uint32_t function, uint32_t argument)
@@ -4083,7 +4100,10 @@ void PS2Runtime::run()
             if (now - s_perfStart >= 2.0)
             {
                 const uint64_t vsyncNow = m_eeScheduler->currentVSyncTick();
-                const double speed = static_cast<double>(vsyncNow - s_perfVsync) / ((now - s_perfStart) * 59.94) * 100.0;
+                // (A loaded save state sets the vsync count back: no speed for that window.)
+                const double speed = vsyncNow >= s_perfVsync
+                                         ? static_cast<double>(vsyncNow - s_perfVsync) / ((now - s_perfStart) * 59.94) * 100.0
+                                         : 0.0;
                 HostAudio &audio = hostAudio();
                 const uint64_t calls = audio.queueCalls.exchange(0u);
                 const uint64_t queueSum = audio.queueSum.exchange(0u);
@@ -4148,6 +4168,49 @@ void PS2Runtime::run()
         // that is scaled to the window (see Smoothing above).
         Smoothing &smooth = smoothing();
         static double s_smoothNoticeUntil = 0.0;
+        // Save states: F5 saves, F9 loads (the game thread does it at a quiet
+        // moment). PS2X_SAVESTATE_AT="save:SECONDS,load:SECONDS,..." for tests.
+        if (IsKeyPressed(KEY_F5))
+            g_saveStateRequest.store(1, std::memory_order_release);
+        if (IsKeyPressed(KEY_F9))
+            g_saveStateRequest.store(2, std::memory_order_release);
+        {
+            struct Timed
+            {
+                int request;
+                double at;
+                bool done;
+            };
+            static std::vector<Timed> s_timed = []()
+            {
+                std::vector<Timed> list;
+                if (const char *text = std::getenv("PS2X_SAVESTATE_AT"))
+                {
+                    std::string spec(text);
+                    size_t pos = 0;
+                    while (pos < spec.size())
+                    {
+                        const size_t comma = spec.find(',', pos);
+                        const std::string item = spec.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                        const size_t colon = item.find(':');
+                        if (colon != std::string::npos)
+                            list.push_back({item.substr(0, colon) == "load" ? 2 : 1, std::atof(item.c_str() + colon + 1), false});
+                        if (comma == std::string::npos)
+                            break;
+                        pos = comma + 1;
+                    }
+                }
+                return list;
+            }();
+            for (Timed &timed : s_timed)
+            {
+                if (!timed.done && ps2xHostSeconds() >= timed.at)
+                {
+                    timed.done = true;
+                    g_saveStateRequest.store(timed.request, std::memory_order_release);
+                }
+            }
+        }
         if (IsKeyPressed(KEY_G))
         {
             smooth.mode = (smooth.mode + 1) % 3;
@@ -4241,6 +4304,13 @@ void PS2Runtime::run()
             const int fontSize = std::max(20, GetScreenHeight() / 30);
             DrawRectangle(16, 16, MeasureText(notice.c_str(), fontSize) + 24, fontSize + 16, Fade(BLACK, 0.6f));
             DrawText(notice.c_str(), 28, 24, fontSize, RAYWHITE);
+        }
+        if (std::string stateNotice; ps2xSaveStateNotice(stateNotice))
+        {
+            const int fontSize = std::max(20, GetScreenHeight() / 30);
+            const int y = 16 + fontSize + 24;
+            DrawRectangle(16, y, MeasureText(stateNotice.c_str(), fontSize) + 24, fontSize + 16, Fade(BLACK, 0.6f));
+            DrawText(stateNotice.c_str(), 28, y + 8, fontSize, RAYWHITE);
         }
         if (!g_windowShotPending.empty())
         {

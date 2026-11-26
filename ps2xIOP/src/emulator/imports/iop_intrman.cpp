@@ -111,3 +111,50 @@ namespace ps2x::iop::detail
         return true;
     }
 }
+
+namespace ps2x::iop::detail
+{
+    void IopIntrman::saveState(ps2x::savestate::Writer &w) const
+    {
+        w.begin("IINT");
+        w.u64(m_handlers.size());
+        for (const auto &[line, handler] : m_handlers)
+        {
+            w.i32(line);
+            w.u32(handler.function);
+            w.u32(handler.argument);
+            w.u32(handler.gp);
+        }
+        w.u64(m_enabled.size());
+        for (const auto &[line, enabled] : m_enabled)
+        {
+            w.i32(line);
+            w.boolean(enabled);
+        }
+        w.end();
+    }
+
+    void IopIntrman::loadState(ps2x::savestate::Reader &r)
+    {
+        r.begin("IINT");
+        m_handlers.clear();
+        const uint64_t handlerCount = r.u64();
+        for (uint64_t i = 0; i < handlerCount; ++i)
+        {
+            const int line = r.i32();
+            Handler handler{};
+            handler.function = r.u32();
+            handler.argument = r.u32();
+            handler.gp = r.u32();
+            m_handlers[line] = handler;
+        }
+        m_enabled.clear();
+        const uint64_t enabledCount = r.u64();
+        for (uint64_t i = 0; i < enabledCount; ++i)
+        {
+            const int line = r.i32();
+            m_enabled[line] = r.boolean();
+        }
+        r.end();
+    }
+}

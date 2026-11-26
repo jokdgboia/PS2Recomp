@@ -1,5 +1,8 @@
 #pragma once
 
+#include "ps2x/iop/savestate.h"
+#include <string>
+
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -63,6 +66,10 @@ namespace ps2x::iop::detail
         // played (bit 24), as sceSdBlockTransStatus reports them.
         [[nodiscard]] uint32_t pcmInputStatus(int core);
         uint32_t stopPcmInput(int core);
+
+        // Save states (ps2x/iop/savestate.h).
+        void saveState(ps2x::savestate::Writer &w);
+        void loadState(ps2x::savestate::Reader &r);
 
     private:
         struct PcmInput

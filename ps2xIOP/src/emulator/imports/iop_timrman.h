@@ -1,5 +1,8 @@
 #pragma once
 
+#include "ps2x/iop/savestate.h"
+#include <string>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +21,9 @@ namespace ps2x::iop::detail
         void serviceDue(uint64_t currentCycle, IopGuestExecutor &executor);
         [[nodiscard]] uint64_t nextEventCycle(uint64_t fallback) const noexcept;
 
+        // Save states (ps2x/iop/savestate.h).
+        void saveState(ps2x::savestate::Writer &w) const;
+        void loadState(ps2x::savestate::Reader &r);
     private:
         struct Callback
         {

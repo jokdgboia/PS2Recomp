@@ -764,3 +764,104 @@ namespace ps2x::iop::detail
         }
     }
 }
+
+namespace ps2x::iop::detail
+{
+    // Save states: threads (registers included), semaphores, event flags.
+    void IopKernel::saveState(ps2x::savestate::Writer &w) const
+    {
+        w.begin("IKRN");
+        w.u64(m_threads.size());
+        for (const auto &[id, thread] : m_threads)
+        {
+            w.i32(thread.id);
+            w.u8(static_cast<uint8_t>(thread.state));
+            w.pod(thread.cpu);
+            for (const uint32_t value : {thread.entry, thread.stackBase, thread.stackSize, thread.priority,
+                                         thread.initialPriority, thread.option, thread.attr})
+                w.u32(value);
+            w.u64(thread.wakeCycle);
+            w.i32(thread.waitId);
+            w.u32(thread.waitBits);
+            w.u32(thread.waitMode);
+            w.u32(thread.waitResultAddress);
+            w.i32(thread.wakeupCount);
+        }
+        w.u64(m_semaphores.size());
+        for (const auto &[id, sema] : m_semaphores)
+        {
+            w.i32(sema.id);
+            w.u32(sema.attr);
+            w.u32(sema.option);
+            w.i32(sema.current);
+            w.i32(sema.maximum);
+        }
+        w.u64(m_eventFlags.size());
+        for (const auto &[id, flag] : m_eventFlags)
+        {
+            w.i32(flag.id);
+            w.u32(flag.bits);
+            w.u32(flag.attr);
+            w.u32(flag.option);
+        }
+        w.u32(m_nextThreadId);
+        w.u32(m_nextSemaphoreId);
+        w.u32(m_nextEventFlagId);
+        w.i32(m_currentThread ? m_currentThread->id : 0);
+        w.end();
+    }
+
+    void IopKernel::loadState(ps2x::savestate::Reader &r)
+    {
+        r.begin("IKRN");
+        m_threads.clear();
+        const uint64_t threadCount = r.u64();
+        for (uint64_t i = 0; i < threadCount; ++i)
+        {
+            IopThread thread{};
+            thread.id = r.i32();
+            thread.state = static_cast<IopThreadState>(r.u8());
+            r.pod(thread.cpu);
+            for (uint32_t *value : {&thread.entry, &thread.stackBase, &thread.stackSize, &thread.priority,
+                                    &thread.initialPriority, &thread.option, &thread.attr})
+                *value = r.u32();
+            thread.wakeCycle = r.u64();
+            thread.waitId = r.i32();
+            thread.waitBits = r.u32();
+            thread.waitMode = r.u32();
+            thread.waitResultAddress = r.u32();
+            thread.wakeupCount = r.i32();
+            m_threads[thread.id] = thread;
+        }
+        m_semaphores.clear();
+        const uint64_t semaphoreCount = r.u64();
+        for (uint64_t i = 0; i < semaphoreCount; ++i)
+        {
+            Semaphore sema{};
+            sema.id = r.i32();
+            sema.attr = r.u32();
+            sema.option = r.u32();
+            sema.current = r.i32();
+            sema.maximum = r.i32();
+            m_semaphores[sema.id] = sema;
+        }
+        m_eventFlags.clear();
+        const uint64_t flagCount = r.u64();
+        for (uint64_t i = 0; i < flagCount; ++i)
+        {
+            EventFlag flag{};
+            flag.id = r.i32();
+            flag.bits = r.u32();
+            flag.attr = r.u32();
+            flag.option = r.u32();
+            m_eventFlags[flag.id] = flag;
+        }
+        m_nextThreadId = r.u32();
+        m_nextSemaphoreId = r.u32();
+        m_nextEventFlagId = r.u32();
+        const int current = r.i32();
+        const auto it = m_threads.find(current);
+        m_currentThread = it == m_threads.end() ? nullptr : &it->second;
+        r.end();
+    }
+}

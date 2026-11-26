@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_frontend.h"
+#include "ps2x/iop/savestate.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
@@ -1806,4 +1807,76 @@ void GS::updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch)
         m_preferredDisplayDestFbp = ctx.frame.fbp;
         m_hasPreferredDisplaySource = true;
     }
+}
+
+void GS::saveState(ps2x::savestate::Writer &w) const
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    w.begin("GSFE");
+    w.pod(m_ctx);
+    w.pod(m_prim);
+    w.pod(m_primRegister);
+    w.pod(m_prmodeRegister);
+    for (const uint8_t value : {m_curR, m_curG, m_curB, m_curA, m_curFog, m_fogR, m_fogG, m_fogB})
+        w.u8(value);
+    w.pod(m_curQ);
+    w.pod(m_curS);
+    w.pod(m_curT);
+    w.pod(m_curU);
+    w.pod(m_curV);
+    w.boolean(m_prmodecont);
+    w.boolean(m_pabe);
+    for (const uint64_t value : {m_scanmsk, m_dimx, m_dthe, m_colclamp})
+        w.u64(value);
+    w.pod(m_texa);
+    w.pod(m_texclut);
+    w.pod(m_bitbltbuf);
+    w.pod(m_trxpos);
+    w.pod(m_trxreg);
+    w.u32(m_trxdir);
+    w.pod(m_vtxQueue);
+    w.i32(m_vtxCount);
+    w.i32(m_vtxIndex);
+    w.u32(m_lastDisplayBaseBytes);
+    w.pod(m_preferredDisplaySourceFrame);
+    w.u32(m_preferredDisplayDestFbp);
+    w.boolean(m_hasPreferredDisplaySource);
+    w.pod(m_shownDisplay);
+    w.end();
+}
+
+void GS::loadState(ps2x::savestate::Reader &r)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    r.begin("GSFE");
+    r.pod(m_ctx);
+    r.pod(m_prim);
+    r.pod(m_primRegister);
+    r.pod(m_prmodeRegister);
+    for (uint8_t *value : {&m_curR, &m_curG, &m_curB, &m_curA, &m_curFog, &m_fogR, &m_fogG, &m_fogB})
+        *value = r.u8();
+    r.pod(m_curQ);
+    r.pod(m_curS);
+    r.pod(m_curT);
+    r.pod(m_curU);
+    r.pod(m_curV);
+    m_prmodecont = r.boolean();
+    m_pabe = r.boolean();
+    for (uint64_t *value : {&m_scanmsk, &m_dimx, &m_dthe, &m_colclamp})
+        *value = r.u64();
+    r.pod(m_texa);
+    r.pod(m_texclut);
+    r.pod(m_bitbltbuf);
+    r.pod(m_trxpos);
+    r.pod(m_trxreg);
+    m_trxdir = r.u32();
+    r.pod(m_vtxQueue);
+    m_vtxCount = r.i32();
+    m_vtxIndex = r.i32();
+    m_lastDisplayBaseBytes = r.u32();
+    r.pod(m_preferredDisplaySourceFrame);
+    m_preferredDisplayDestFbp = r.u32();
+    m_hasPreferredDisplaySource = r.boolean();
+    r.pod(m_shownDisplay);
+    r.end();
 }

@@ -10,6 +10,10 @@ std::atomic<uint64_t> g_gameFlipsTotal{0};
 // Set by the window thread when no game frame came for a while: the game thread
 // prints its own state at its next dispatch (ps2_runtime.cpp).
 std::atomic<bool> g_freezeReportRequested{false};
+// Save states (ps2_savestate.cpp): F5/F9 set the request, served between dispatches.
+extern std::atomic<int> g_saveStateRequest;
+class PS2Runtime;
+void ps2xServiceSaveStateRequest(PS2Runtime &runtime);
 // Game-thread time held back to real time at vblanks, and idle (nothing to run).
 std::atomic<uint64_t> g_eeVblankWaitNs{0}, g_eeIdleWaitNs{0};
 #include <cstdio>
@@ -18,6 +22,8 @@ std::atomic<uint64_t> g_eeVblankWaitNs{0}, g_eeIdleWaitNs{0};
 #include "Syscalls/IopRpcLink.h"
 #include <fstream>
 #include "runtime/ee_scheduler.h"
+#include "ps2x/iop/savestate.h"
+#include <variant>
 
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
@@ -325,6 +331,10 @@ void EeScheduler::run()
 
     while (!m_stopRequested.load(std::memory_order_acquire))
     {
+        if (g_saveStateRequest.load(std::memory_order_relaxed) != 0)
+        {
+            ps2xServiceSaveStateRequest(m_runtime);
+        }
         if (g_freezeReportRequested.load(std::memory_order_relaxed) && g_freezeReportRequested.exchange(false))
         {
             // Diagnostic: no game frame for a while. The game thread's view of
@@ -1730,8 +1740,14 @@ uint32_t EeScheduler::setGsVSyncCallback(uint32_t callback, uint32_t gp, uint32_
 {
     blockCurrent(EeWaitState{
         EeWaitReason::VSync,
-        EeVSyncWait{afterTick, fixedResult},
+        EeVSyncWait{afterTick, fixedResult, 0u},
         std::move(completion)});
+}
+
+[[noreturn]] void EeScheduler::waitVSyncThenResume(uint64_t afterTick, uint32_t resumePc)
+{
+    // No closure: the resume pc is part of the wait, so a save state can keep it.
+    blockCurrent(EeWaitState{EeWaitReason::VSync, EeVSyncWait{afterTick, 0, resumePc}, {}});
 }
 
 void EeScheduler::completeVSync(uint64_t tick)
@@ -1756,6 +1772,8 @@ void EeScheduler::completeVSync(uint64_t tick)
         const int result = wait.fixedResult >= 0
                                ? wait.fixedResult
                                : static_cast<int>((tick - 1u) & 1u);
+        if (wait.resumePc != 0u)
+            waiter->activeContext().pc = wait.resumePc;
         makeReady(*waiter, result, false);
     }
     publishSnapshot();
@@ -2617,4 +2635,424 @@ void EeScheduler::publishIdleDebugContext()
     {
         publishDebugContext(selected->activeContext());
     }
+}
+// ---------------------------------------------------------------------------
+// Save states (runtime/ps2_savestate.h): the scheduler's threads, waits,
+// kernel objects, handlers, queues and clocks. Host-time deadlines are kept
+// as offsets from now and re-based on load.
+// ---------------------------------------------------------------------------
+namespace
+{
+    using ps2x::savestate::Reader;
+    using ps2x::savestate::Writer;
+
+    void writeWaitState(Writer &w, const EeWaitState &wait)
+    {
+        w.u8(static_cast<uint8_t>(wait.reason));
+        w.u8(static_cast<uint8_t>(wait.payload.index()));
+        if (const auto *p = std::get_if<EeSemaphoreWait>(&wait.payload))
+        {
+            w.i32(p->id);
+        }
+        else if (const auto *p = std::get_if<EeEventFlagWait>(&wait.payload))
+        {
+            w.i32(p->id);
+            w.u32(p->bits);
+            w.u32(p->mode);
+            w.u32(p->resultAddress);
+        }
+        else if (const auto *p = std::get_if<EeVSyncWait>(&wait.payload))
+        {
+            w.u64(p->afterTick);
+            w.i32(p->fixedResult);
+            w.u32(p->resumePc);
+        }
+        else if (const auto *p = std::get_if<EeExternalWait>(&wait.payload))
+        {
+            w.u32(p->type);
+            w.u64(p->token);
+        }
+    }
+
+    EeWaitState readWaitState(Reader &r)
+    {
+        EeWaitState wait{};
+        wait.reason = static_cast<EeWaitReason>(r.u8());
+        switch (r.u8())
+        {
+        case 0:
+            wait.payload = std::monostate{};
+            break;
+        case 1:
+        {
+            EeSemaphoreWait p{};
+            p.id = r.i32();
+            wait.payload = p;
+            break;
+        }
+        case 2:
+        {
+            EeEventFlagWait p{};
+            p.id = r.i32();
+            p.bits = r.u32();
+            p.mode = r.u32();
+            p.resultAddress = r.u32();
+            wait.payload = p;
+            break;
+        }
+        case 3:
+        {
+            EeVSyncWait p{};
+            p.afterTick = r.u64();
+            p.fixedResult = r.i32();
+            p.resumePc = r.u32();
+            wait.payload = p;
+            break;
+        }
+        case 4:
+        {
+            EeExternalWait p{};
+            p.type = r.u32();
+            p.token = r.u64();
+            wait.payload = p;
+            break;
+        }
+        default:
+            throw ps2x::savestate::Error("savestate: unknown thread wait");
+        }
+        return wait;
+    }
+
+    template <typename Map>
+    std::vector<int> sortedIds(const Map &map)
+    {
+        std::vector<int> ids;
+        ids.reserve(map.size());
+        for (const auto &[id, value] : map)
+            ids.push_back(id);
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    }
+
+    void writeIds(Writer &w, const std::deque<int> &ids)
+    {
+        w.u64(ids.size());
+        for (const int id : ids)
+            w.i32(id);
+    }
+
+    void readIds(Reader &r, std::deque<int> &ids)
+    {
+        ids.clear();
+        const uint64_t n = r.u64();
+        for (uint64_t i = 0; i < n; ++i)
+            ids.push_back(r.i32());
+    }
+
+    void writeHandler(Writer &w, const EeIrqHandler &h)
+    {
+        w.i32(h.id);
+        w.u32(h.cause);
+        w.u32(h.handler);
+        w.u32(h.argument);
+        w.u32(h.gp);
+        w.u32(h.sp);
+        w.boolean(h.enabled);
+        w.i32(h.order);
+    }
+
+    EeIrqHandler readHandler(Reader &r)
+    {
+        EeIrqHandler h{};
+        h.id = r.i32();
+        h.cause = r.u32();
+        h.handler = r.u32();
+        h.argument = r.u32();
+        h.gp = r.u32();
+        h.sp = r.u32();
+        h.enabled = r.boolean();
+        h.order = r.i32();
+        return h;
+    }
+}
+
+bool EeScheduler::canSaveState(std::string &why) const
+{
+    if (!m_pendingInvocations.empty())
+    {
+        why = "an interrupt handler or callback is about to run";
+        return false;
+    }
+    for (const auto &[id, item] : m_threads)
+    {
+        const std::string who = "thread " + std::to_string(id);
+        if (!item.invocations.empty())
+        {
+            why = who + " is inside a callback";
+            return false;
+        }
+        if (item.resumeCompletion || item.wait.completion)
+        {
+            why = who + " is in the middle of a system call (disc read or movie)";
+            return false;
+        }
+        if (item.wait.reason == EeWaitReason::External || item.wait.reason == EeWaitReason::Mpeg)
+        {
+            why = who + " waits on the I/O processor";
+            return false;
+        }
+    }
+    return true;
+}
+
+void EeScheduler::saveState(Writer &w) const
+{
+    w.begin("SCHD");
+    for (const auto &queue : m_readyQueues)
+        writeIds(w, queue);
+    w.u64(m_threads.size());
+    for (const int id : sortedIds(m_threads))
+    {
+        const GuestThread &t = m_threads.at(id);
+        w.i32(t.id);
+        w.pod(t.context);
+        w.u32(t.entry);
+        w.u32(t.stack);
+        w.u32(t.stackSize);
+        w.u32(t.gp);
+        w.u32(t.attr);
+        w.u32(t.option);
+        w.u32(t.arg);
+        w.i32(t.initialPriority);
+        w.i32(t.currentPriority);
+        w.u8(static_cast<uint8_t>(t.status));
+        w.i32(t.suspendCount);
+        w.u32(t.wakeupCount);
+        w.boolean(t.ownsStack);
+        w.u32(t.tlsBase);
+        writeWaitState(w, t.wait);
+    }
+    w.u64(m_semaphores.size());
+    for (const int id : sortedIds(m_semaphores))
+    {
+        const EeSemaphore &s = m_semaphores.at(id);
+        w.i32(s.id);
+        w.i32(s.count);
+        w.i32(s.maxCount);
+        w.i32(s.initCount);
+        w.u32(s.attr);
+        w.u32(s.option);
+        writeIds(w, s.waiters);
+    }
+    w.u64(m_eventFlags.size());
+    for (const int id : sortedIds(m_eventFlags))
+    {
+        const EeEventFlag &f = m_eventFlags.at(id);
+        w.i32(f.id);
+        w.u32(f.attr);
+        w.u32(f.option);
+        w.u32(f.initBits);
+        w.u32(f.bits);
+        writeIds(w, f.waiters);
+    }
+    w.u64(m_alarms.size());
+    for (const int id : sortedIds(m_alarms))
+    {
+        const EeAlarm &a = m_alarms.at(id);
+        w.i32(a.id);
+        w.u32(a.ticks);
+        w.u32(a.handler);
+        w.u32(a.argument);
+        w.u32(a.gp);
+        w.u32(a.sp);
+    }
+    for (const auto *handlers : {&m_intcHandlers, &m_dmacHandlers})
+    {
+        w.u64(handlers->size());
+        for (const int id : sortedIds(*handlers))
+            writeHandler(w, handlers->at(id));
+    }
+    for (const int value : {m_nextThreadId, m_nextInvocationThreadId, m_nextSemaphoreId, m_nextEventFlagId,
+                            m_nextAlarmId, m_nextIntcHandlerId, m_nextDmacHandlerId, m_intcHeadOrder,
+                            m_intcTailOrder, m_dmacHeadOrder, m_dmacTailOrder, m_currentThreadId})
+        w.i32(value);
+    w.u32(m_enabledIntcMask);
+    w.u32(m_enabledDmacMask);
+    w.boolean(m_rescheduleRequested);
+    w.boolean(m_timeSliceExpired);
+    w.u32(m_pendingEeTimerInterrupts);
+    w.u64(m_eeCycle);
+    w.u64(m_sliceEndCycle);
+    {
+        std::lock_guard lock(m_eventMutex);
+        w.u64(m_events.size());
+        for (const EeEvent &event : m_events)
+        {
+            w.u8(static_cast<uint8_t>(event.type));
+            w.u32(event.id);
+            w.u64(event.value);
+        }
+        const auto now = std::chrono::steady_clock::now();
+        w.u64(m_deadlines.size());
+        for (const ScheduledEvent &deadline : m_deadlines)
+        {
+            w.u64(deadline.deadlineCycle);
+            w.pod<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.hostDeadline - now).count());
+            w.u8(static_cast<uint8_t>(deadline.event.type));
+            w.u32(deadline.event.id);
+            w.u64(deadline.event.value);
+            w.u64(deadline.sequence);
+        }
+    }
+    w.u64(m_eventSequence);
+    w.u64(m_invocationSequence);
+    w.u64(m_vsyncTick);
+    for (const uint32_t value : {m_vsyncFlagAddress, m_vsyncTickAddress, m_gsVSyncCallback, m_gsVSyncCallbackGp,
+                                 m_gsVSyncCallbackSp})
+        w.u32(value);
+    ps2x::savestate::writePodMap<uint64_t, uint32_t>(w, m_invocationStackTops);
+    w.u64(s_perfOffset);
+    w.u32(s_perfLastValue);
+    w.end();
+}
+
+void EeScheduler::loadState(Reader &r)
+{
+    assertExecutor();
+    r.begin("SCHD");
+    for (auto &queue : m_readyQueues)
+        readIds(r, queue);
+    m_threads.clear();
+    const uint64_t threadCount = r.u64();
+    for (uint64_t i = 0; i < threadCount; ++i)
+    {
+        GuestThread t{};
+        t.id = r.i32();
+        r.pod(t.context);
+        t.entry = r.u32();
+        t.stack = r.u32();
+        t.stackSize = r.u32();
+        t.gp = r.u32();
+        t.attr = r.u32();
+        t.option = r.u32();
+        t.arg = r.u32();
+        t.initialPriority = r.i32();
+        t.currentPriority = r.i32();
+        t.status = static_cast<EeThreadStatus>(r.u8());
+        t.suspendCount = r.i32();
+        t.wakeupCount = r.u32();
+        t.ownsStack = r.boolean();
+        t.tlsBase = r.u32();
+        t.wait = readWaitState(r);
+        const int id = t.id;
+        m_threads.emplace(id, std::move(t));
+    }
+    m_semaphores.clear();
+    const uint64_t semaphoreCount = r.u64();
+    for (uint64_t i = 0; i < semaphoreCount; ++i)
+    {
+        EeSemaphore s{};
+        s.id = r.i32();
+        s.count = r.i32();
+        s.maxCount = r.i32();
+        s.initCount = r.i32();
+        s.attr = r.u32();
+        s.option = r.u32();
+        readIds(r, s.waiters);
+        const int id = s.id;
+        m_semaphores.emplace(id, std::move(s));
+    }
+    m_eventFlags.clear();
+    const uint64_t flagCount = r.u64();
+    for (uint64_t i = 0; i < flagCount; ++i)
+    {
+        EeEventFlag f{};
+        f.id = r.i32();
+        f.attr = r.u32();
+        f.option = r.u32();
+        f.initBits = r.u32();
+        f.bits = r.u32();
+        readIds(r, f.waiters);
+        const int id = f.id;
+        m_eventFlags.emplace(id, std::move(f));
+    }
+    m_alarms.clear();
+    const uint64_t alarmCount = r.u64();
+    for (uint64_t i = 0; i < alarmCount; ++i)
+    {
+        EeAlarm a{};
+        a.id = r.i32();
+        a.ticks = static_cast<uint16_t>(r.u32());
+        a.handler = r.u32();
+        a.argument = r.u32();
+        a.gp = r.u32();
+        a.sp = r.u32();
+        m_alarms.emplace(a.id, a);
+    }
+    for (auto *handlers : {&m_intcHandlers, &m_dmacHandlers})
+    {
+        handlers->clear();
+        const uint64_t n = r.u64();
+        for (uint64_t i = 0; i < n; ++i)
+        {
+            const EeIrqHandler h = readHandler(r);
+            handlers->emplace(h.id, h);
+        }
+    }
+    for (int *value : {&m_nextThreadId, &m_nextInvocationThreadId, &m_nextSemaphoreId, &m_nextEventFlagId,
+                       &m_nextAlarmId, &m_nextIntcHandlerId, &m_nextDmacHandlerId, &m_intcHeadOrder,
+                       &m_intcTailOrder, &m_dmacHeadOrder, &m_dmacTailOrder, &m_currentThreadId})
+        *value = r.i32();
+    m_enabledIntcMask = r.u32();
+    m_enabledDmacMask = r.u32();
+    m_rescheduleRequested = r.boolean();
+    m_timeSliceExpired = r.boolean();
+    m_pendingEeTimerInterrupts = r.u32();
+    m_eeCycle = r.u64();
+    m_sliceEndCycle = r.u64();
+    {
+        std::lock_guard lock(m_eventMutex);
+        m_events.clear();
+        const uint64_t eventCount = r.u64();
+        for (uint64_t i = 0; i < eventCount; ++i)
+        {
+            EeEvent event{};
+            event.type = static_cast<EeEventType>(r.u8());
+            event.id = r.u32();
+            event.value = r.u64();
+            m_events.push_back(event);
+        }
+        g_queuedEvents.store(static_cast<uint32_t>(m_events.size()), std::memory_order_seq_cst);
+        const auto now = std::chrono::steady_clock::now();
+        m_deadlines.clear();
+        const uint64_t deadlineCount = r.u64();
+        for (uint64_t i = 0; i < deadlineCount; ++i)
+        {
+            ScheduledEvent deadline{};
+            deadline.deadlineCycle = r.u64();
+            deadline.hostDeadline = now + std::chrono::nanoseconds(r.pod<int64_t>());
+            deadline.event.type = static_cast<EeEventType>(r.u8());
+            deadline.event.id = r.u32();
+            deadline.event.value = r.u64();
+            deadline.sequence = r.u64();
+            m_deadlines.push_back(deadline);
+        }
+        updateNextDeadline();
+        m_pendingInvocations.clear();
+    }
+    m_eventSequence = r.u64();
+    m_invocationSequence = r.u64();
+    m_vsyncTick = r.u64();
+    for (uint32_t *value : {&m_vsyncFlagAddress, &m_vsyncTickAddress, &m_gsVSyncCallback, &m_gsVSyncCallbackGp,
+                            &m_gsVSyncCallbackSp})
+        *value = r.u32();
+    ps2x::savestate::readPodMap<uint64_t, uint32_t>(r, m_invocationStackTops);
+    s_perfOffset = r.u64();
+    s_perfLastValue = r.u32();
+    r.end();
+    m_insideInterrupt = false;
+    s_interruptsHeld = false;
+    s_diSince = 0.0;
+    m_checkpointPending.store(true, std::memory_order_release);
+    publishSnapshot();
 }
