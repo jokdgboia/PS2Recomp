@@ -376,19 +376,25 @@ bool VU1Interpreter::AotState::compare(const Snapshot &a, const Snapshot &b, std
     word("xgCredit", a.xgCredit, b.xgCredit);
     if (a.xgPacket != b.xgPacket)
         note(out, " xgPacket differs");
+    // Ready times by their effect: one that has passed waits for nothing, so
+    // every value up to the current cycle means "ready now". (Translated
+    // blocks store a ready time only where something can still wait for it.)
+    const auto ready = [](uint64_t value, uint64_t now) { return value > now ? value : now; };
+    const uint64_t na = a.cycle, nb = b.cycle;
     for (int r = 0; r < 32; ++r)
         for (int c = 0; c < 4; ++c)
-            if (a.vfReady[r][c] != b.vfReady[r][c])
+            if (ready(a.vfReady[r][c], na) != ready(b.vfReady[r][c], nb))
                 note(out, " vfReady%d.%c=%llu/%llu", r, "xyzw"[c], (unsigned long long)a.vfReady[r][c], (unsigned long long)b.vfReady[r][c]);
     for (int r = 0; r < 32; ++r)
-        if (a.vfReadyMax[r] != b.vfReadyMax[r])
+        if (ready(a.vfReadyMax[r], na) != ready(b.vfReadyMax[r], nb))
             note(out, " vfReadyMax%d=%llu/%llu", r, (unsigned long long)a.vfReadyMax[r], (unsigned long long)b.vfReadyMax[r]);
     for (int r = 0; r < 16; ++r)
-        if (a.viReady[r] != b.viReady[r])
+        if (ready(a.viReady[r], na) != ready(b.viReady[r], nb))
             note(out, " viReady%d=%llu/%llu", r, (unsigned long long)a.viReady[r], (unsigned long long)b.viReady[r]);
     for (int c = 0; c < 4; ++c)
-        if (a.accReady[c] != b.accReady[c])
+        if (ready(a.accReady[c], na) != ready(b.accReady[c], nb))
             note(out, " accReady.%c=%llu/%llu", "xyzw"[c], (unsigned long long)a.accReady[c], (unsigned long long)b.accReady[c]);
-    word("accReadyMax", a.accReadyMax, b.accReadyMax);
+    if (ready(a.accReadyMax, na) != ready(b.accReadyMax, nb))
+        word("accReadyMax", a.accReadyMax, b.accReadyMax);
     return out.size() == before;
 }

@@ -1024,81 +1024,92 @@ void VU1Interpreter::commitReadyPipelines()
 
 void VU1Interpreter::progressXgkick()
 {
+    progressXgkickCycles(1u);
+}
+
+// PATH1 (XGKICK) for `cycles` cycles: one qword every two cycles, exactly the
+// copies (and the same final credit) of that many per-cycle calls. Translated
+// blocks batch it up to the points where it matters (Vu1Aot::xgCatchUp).
+void VU1Interpreter::progressXgkickCycles(uint64_t cycles)
+{
     if (!m_xgkick.active || !m_activeVuData || m_activeVuDataSize == 0u)
         return;
 
-    ++m_xgkick.cycleCredit;
-    while (m_xgkick.active && m_xgkick.cycleCredit >= 2u)
+    for (; cycles != 0u && m_xgkick.active; --cycles)
     {
-        m_xgkick.cycleCredit -= 2u;
-        if (m_xgkick.copiedBytes > XgkickPipeline::kBufferSize - 16u)
+        ++m_xgkick.cycleCredit;
+        while (m_xgkick.active && m_xgkick.cycleCredit >= 2u)
         {
-            reportReservedInstruction(false, 0xFFFFFFFBu);
-            m_xgkick.active = false;
-            return;
-        }
-
-        const uint32_t qwordOffset = m_xgkick.copiedBytes;
-        const uint32_t firstSource = (m_xgkick.sourceAddress + m_xgkick.copiedBytes) % m_activeVuDataSize;
-        if (firstSource + 16u <= m_activeVuDataSize)
-        {
-            std::memcpy(m_xgkick.packet.data() + m_xgkick.copiedBytes, m_activeVuData + firstSource, 16u);
-        }
-        else
-        {
-            for (uint32_t i = 0; i < 16u; ++i)
-            {
-                const uint32_t source = (m_xgkick.sourceAddress + m_xgkick.copiedBytes + i) % m_activeVuDataSize;
-                m_xgkick.packet[m_xgkick.copiedBytes + i] = m_activeVuData[source];
-            }
-        }
-        m_xgkick.copiedBytes += 16u;
-
-        if (m_xgkick.currentTagEnd == 0u)
-        {
-            uint64_t tagLo = 0;
-            std::memcpy(&tagLo, m_xgkick.packet.data() + qwordOffset, sizeof(tagLo));
-            const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
-            const uint32_t format = static_cast<uint32_t>((tagLo >> 58) & 0x3u);
-            uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
-            if (nreg == 0u)
-                nreg = 16u;
-
-            uint64_t tagBytes = 16u;
-            if (format == 0u)
-                tagBytes += static_cast<uint64_t>(nloop) * nreg * 16u;
-            else if (format == 1u)
-                tagBytes += ((static_cast<uint64_t>(nloop) * nreg + 1u) & ~1ull) * 8u;
-            else if (format == 2u || format == 3u) // FLG=3 ("disabled" in the GS manual) behaves exactly like IMAGE: NLOOP qwords of image data.
-                tagBytes += static_cast<uint64_t>(nloop) * 16u;
-            else
-            {
-                reportReservedInstruction(false, 0xFFFFFFF8u);
-                m_xgkick.active = false;
-                return;
-            }
-
-            if (tagBytes > XgkickPipeline::kBufferSize - qwordOffset)
+            m_xgkick.cycleCredit -= 2u;
+            if (m_xgkick.copiedBytes > XgkickPipeline::kBufferSize - 16u)
             {
                 reportReservedInstruction(false, 0xFFFFFFFBu);
                 m_xgkick.active = false;
                 return;
             }
-            m_xgkick.currentTagEnd = qwordOffset + static_cast<uint32_t>(tagBytes);
-            m_xgkick.currentTagEop = ((tagLo >> 15) & 1u) != 0u;
-            if (m_xgkick.currentTagEop)
-                m_xgkick.totalBytes = m_xgkick.currentTagEnd;
-        }
 
-        if (m_xgkick.copiedBytes >= m_xgkick.currentTagEnd)
-        {
-            if (m_xgkick.currentTagEop)
-                finishXgkick();
+            const uint32_t qwordOffset = m_xgkick.copiedBytes;
+            const uint32_t firstSource = (m_xgkick.sourceAddress + m_xgkick.copiedBytes) % m_activeVuDataSize;
+            if (firstSource + 16u <= m_activeVuDataSize)
+            {
+                std::memcpy(m_xgkick.packet.data() + m_xgkick.copiedBytes, m_activeVuData + firstSource, 16u);
+            }
             else
             {
-                // The next transferred qword is another GIFtag.
-                m_xgkick.currentTagEnd = 0u;
-                m_xgkick.currentTagEop = false;
+                for (uint32_t i = 0; i < 16u; ++i)
+                {
+                    const uint32_t source = (m_xgkick.sourceAddress + m_xgkick.copiedBytes + i) % m_activeVuDataSize;
+                    m_xgkick.packet[m_xgkick.copiedBytes + i] = m_activeVuData[source];
+                }
+            }
+            m_xgkick.copiedBytes += 16u;
+
+            if (m_xgkick.currentTagEnd == 0u)
+            {
+                uint64_t tagLo = 0;
+                std::memcpy(&tagLo, m_xgkick.packet.data() + qwordOffset, sizeof(tagLo));
+                const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+                const uint32_t format = static_cast<uint32_t>((tagLo >> 58) & 0x3u);
+                uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
+                if (nreg == 0u)
+                    nreg = 16u;
+
+                uint64_t tagBytes = 16u;
+                if (format == 0u)
+                    tagBytes += static_cast<uint64_t>(nloop) * nreg * 16u;
+                else if (format == 1u)
+                    tagBytes += ((static_cast<uint64_t>(nloop) * nreg + 1u) & ~1ull) * 8u;
+                else if (format == 2u || format == 3u) // FLG=3 ("disabled" in the GS manual) behaves exactly like IMAGE: NLOOP qwords of image data.
+                    tagBytes += static_cast<uint64_t>(nloop) * 16u;
+                else
+                {
+                    reportReservedInstruction(false, 0xFFFFFFF8u);
+                    m_xgkick.active = false;
+                    return;
+                }
+
+                if (tagBytes > XgkickPipeline::kBufferSize - qwordOffset)
+                {
+                    reportReservedInstruction(false, 0xFFFFFFFBu);
+                    m_xgkick.active = false;
+                    return;
+                }
+                m_xgkick.currentTagEnd = qwordOffset + static_cast<uint32_t>(tagBytes);
+                m_xgkick.currentTagEop = ((tagLo >> 15) & 1u) != 0u;
+                if (m_xgkick.currentTagEop)
+                    m_xgkick.totalBytes = m_xgkick.currentTagEnd;
+            }
+
+            if (m_xgkick.copiedBytes >= m_xgkick.currentTagEnd)
+            {
+                if (m_xgkick.currentTagEop)
+                    finishXgkick();
+                else
+                {
+                    // The next transferred qword is another GIFtag.
+                    m_xgkick.currentTagEnd = 0u;
+                    m_xgkick.currentTagEop = false;
+                }
             }
         }
     }

@@ -251,6 +251,45 @@ struct Vu1Aot
             vu.progressXgkick();
     }
 
+    // PATH1 (XGKICK) in translated blocks is advanced in batches: `done` is
+    // the last cycle a running kick has been advanced for (a local of the
+    // block, the cycle at its start). It must be current where the kick can
+    // tell the difference: before VU stores become visible (the kick copies
+    // VU memory), before anything reads the kick's state (a new XGKICK's
+    // stall, cycle-by-cycle stalls, the interpreter) and at the end of the
+    // block. progressXgkickCycles makes the same copies at the same cycles.
+    static VU1AOT_INLINE void xgCatchUp(V &vu, uint64_t &done, uint64_t target)
+    {
+        if (target > done)
+        {
+            if (vu.m_xgkick.active)
+                vu.progressXgkickCycles(target - done);
+            done = target;
+        }
+    }
+
+    // tick at the end of a translated pair. A commit at cycle t happens
+    // before PATH1's step for t (advanceOneCycle), so the kick catches up to
+    // t - 1 first. m_state.cycles (read by nothing but the checker) is
+    // written at the end of the block.
+    static VU1AOT_INLINE void step(V &vu, uint64_t &xg)
+    {
+        ++vu.m_cycle;
+        if (vu.m_cycle >= vu.m_nextCommitCycle)
+        {
+            xgCatchUp(vu, xg, vu.m_cycle - 1u);
+            commit(vu);
+        }
+    }
+
+    // A stall inside a translated block: cycle by cycle, as the interpreter.
+    static VU1AOT_INLINE void stallTo(V &vu, uint64_t &xg, uint64_t target)
+    {
+        xgCatchUp(vu, xg, vu.m_cycle);
+        advanceTo(vu, target);
+        xg = vu.m_cycle;
+    }
+
     static __attribute__((noinline)) void advanceTo(V &vu, uint64_t target)
     {
         while (vu.m_cycle < target)
@@ -522,8 +561,11 @@ struct Vu1Aot
     }
 
     // pushFlagEntry + the fields queueFmacFlagsFast sets, written in one go
-    // (the same entry contents, without clearing it first).
-    static VU1AOT_INLINE void pushFmacFlags(V &vu, uint32_t mac, uint32_t status, uint32_t sticky)
+    // (the same entry contents, without clearing it first), for an FMAC op
+    // issued at cycle `issue`: translated blocks keep FMAC flags in locals
+    // and queue an entry only when something could still see it pending
+    // (tools/vu1_aot.py, emit_block).
+    static VU1AOT_INLINE void pushFmacFlagsAt(V &vu, uint32_t mac, uint32_t status, uint32_t sticky, uint64_t issue)
     {
         if (vu.m_flagCount >= 8u)
             popReadyFlags(vu);
@@ -534,8 +576,8 @@ struct Vu1Aot
         }
         V::FlagPipelineEntry &entry = vu.m_flagPipeline[(vu.m_flagHead + vu.m_flagCount) & (V::kMaxFlagEntries - 1u)];
         ++vu.m_flagCount;
-        entry.readyCycle = vu.m_cycle + V::kFmacLatency;
-        entry.issueCycle = vu.m_cycle;
+        entry.readyCycle = issue + V::kFmacLatency;
+        entry.issueCycle = issue;
         entry.mac = mac;
         entry.status = status;
         entry.extraSticky = sticky;
@@ -546,6 +588,20 @@ struct Vu1Aot
         entry.writesSticky = false;
         entry.writesClip = false;
         // No noteCommitCycle: lazy flags (see blockEnd).
+    }
+
+    static VU1AOT_INLINE void pushFmacFlags(V &vu, uint32_t mac, uint32_t status, uint32_t sticky)
+    {
+        pushFmacFlagsAt(vu, mac, status, sticky, vu.m_cycle);
+    }
+
+    // What popReadyFlags leaves after applying FMAC entries in order: the last
+    // one's MAC and current status bits, and the sticky bits of all of them
+    // (stickyOr = OR of each entry's status | extra sticky, all within 0xF).
+    static VU1AOT_INLINE void applyFoldedFmacFlags(V &vu, uint32_t mac, uint32_t current, uint32_t stickyOr)
+    {
+        vu.m_state.mac = mac;
+        vu.m_state.status = (vu.m_state.status & 0xFF0u) | (current & 0xFu) | ((stickyOr & 0xFu) << 6);
     }
 
     // normalizeFmacExactResult: flags (and the stored value) of a lane whose
@@ -579,6 +635,44 @@ struct Vu1Aot
     // for an ordinary float below FLT_MAX, else from the exact result, as
     // normalizeFmacResult does), queued with the FMAC latency, then the
     // masked write.
+    // fmacOut without the queue: the flags go back to the translated block.
+    struct FmacFlags
+    {
+        uint32_t mac;
+        uint32_t status;
+        uint32_t sticky;
+    };
+    template <uint8_t Dest, typename Exact>
+    static VU1AOT_INLINE FmacFlags fmacOutFlags(float *dst, float *result, const Exact &exact, uint32_t sticky)
+    {
+        uint32_t mac = 0u;
+        uint32_t status = 0u;
+        for (uint32_t c = 0; c < 4u; ++c)
+        {
+            const uint32_t lane = 8u >> c;
+            if ((Dest & lane) == 0u)
+                continue;
+            const uint32_t b = bits(result[c]);
+            const uint32_t exponent = (b >> 23) & 0xFFu;
+            uint32_t flags;
+            if (exponent != 0u && exponent != 0xFFu && (b & 0x7FFFFFFFu) != 0x7F7FFFFFu)
+                flags = (b & 0x80000000u) != 0u ? 0x2u : 0u;
+            else
+                flags = exactFlags(result[c], exact(c));
+            if (flags & 0x1u)
+                mac |= lane;
+            if (flags & 0x2u)
+                mac |= lane << 4;
+            if (flags & 0x4u)
+                mac |= lane << 8;
+            if (flags & 0x8u)
+                mac |= lane << 12;
+            status |= flags;
+        }
+        applyDest<Dest>(dst, result);
+        return FmacFlags{mac, status, sticky};
+    }
+
     template <uint8_t Dest, typename Exact>
     static VU1AOT_INLINE void fmacOut(V &vu, float *dst, float *result, const Exact &exact, uint32_t sticky)
     {
@@ -756,6 +850,13 @@ struct Vu1Aot
     static __attribute__((noinline, cold)) void cold(const Fn &fn)
     {
         fn();
+    }
+
+    // cold, for a path that returns a value.
+    template <typename Fn>
+    static __attribute__((noinline, cold)) auto coldValue(const Fn &fn) -> decltype(fn())
+    {
+        return fn();
     }
 
     // Anything rarely used goes through the interpreter's own code.
