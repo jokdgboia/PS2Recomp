@@ -1,5 +1,31 @@
 #include "Common.h"
+#include <atomic>
 #include "Pad.h"
+#include "runtime/ee_scheduler.h"
+
+void ps2xAutoPressSetVsync(uint64_t vsyncTick); // ps2_pad.cpp
+
+// The vsync and guest thread of the latest scePadRead (PS2X_PAD_TRACE's
+// watchdog in ps2_runtime.cpp reports when reads stop).
+std::atomic<uint64_t> g_padLastReadVsync{0u};
+std::atomic<int> g_padLastReadThread{0};
+
+namespace
+{
+    // PS2X_PAD_TRACE: the pad library calls that change the pad's state, at
+    // most 400 lines.
+    void padTraceCall(const char *name, R5900Context *ctx, PS2Runtime *runtime, int32_t result)
+    {
+        static const bool s_on = std::getenv("PS2X_PAD_TRACE") != nullptr;
+        static std::atomic<uint32_t> s_lines{0u};
+        if (!s_on || s_lines.fetch_add(1u, std::memory_order_relaxed) >= 400u)
+            return;
+        std::fprintf(stderr, "[pad] %s(%d, %d, 0x%x) = %d ra=0x%x vsync=%llu\n", name,
+                     static_cast<int>(getRegU32(ctx, 4)), static_cast<int>(getRegU32(ctx, 5)), getRegU32(ctx, 6), result,
+                     getRegU32(ctx, 31),
+                     static_cast<unsigned long long>(runtime ? runtime->eeScheduler().currentVSyncTick() : 0u));
+    }
+}
 
 namespace ps2_stubs
 {
@@ -299,6 +325,8 @@ namespace ps2_stubs
             if (!useOverride)
             {
                 uint8_t backendData[32]{};
+                if (runtime)
+                    ps2xAutoPressSetVsync(runtime->eeScheduler().currentVSyncTick());
                 if (runtime && runtime->padBackend().readState(port, slot, backendData, sizeof(backendData)))
                 {
                     state.buttons = static_cast<uint16_t>(backendData[2] | (backendData[3] << 8));
@@ -348,6 +376,7 @@ namespace ps2_stubs
             std::lock_guard<std::mutex> lock(g_padStateMutex);
             resetPadStateLocked();
         }
+        padTraceCall("scePadEnd", ctx, runtime, static_cast<int32_t>(1));
         setReturnS32(ctx, 1);
     }
 
@@ -359,6 +388,7 @@ namespace ps2_stubs
                                                            static_cast<int>(getRegU32(ctx, 5)));
         if (!portState || !portState->open)
         {
+            padTraceCall("scePadEnterPressMode", ctx, runtime, static_cast<int32_t>(0));
             setReturnS32(ctx, 0);
             return;
         }
@@ -366,6 +396,7 @@ namespace ps2_stubs
         portState->pressureEnabled = true;
         portState->reqState = 0u;
         queueExecCmdStateLocked(*portState);
+        padTraceCall("scePadEnterPressMode", ctx, runtime, static_cast<int32_t>(1));
         setReturnS32(ctx, 1);
     }
 
@@ -377,6 +408,7 @@ namespace ps2_stubs
                                                            static_cast<int>(getRegU32(ctx, 5)));
         if (!portState || !portState->open)
         {
+            padTraceCall("scePadExitPressMode", ctx, runtime, static_cast<int32_t>(0));
             setReturnS32(ctx, 0);
             return;
         }
@@ -384,6 +416,7 @@ namespace ps2_stubs
         portState->pressureEnabled = false;
         portState->reqState = 0u;
         queueExecCmdStateLocked(*portState);
+        padTraceCall("scePadExitPressMode", ctx, runtime, static_cast<int32_t>(1));
         setReturnS32(ctx, 1);
     }
 
@@ -471,6 +504,17 @@ namespace ps2_stubs
             }
         }
         setReturnS32(ctx, state);
+        static const bool s_trace = std::getenv("PS2X_PAD_TRACE") != nullptr;
+        if (s_trace)
+        {
+            // Only changes of the reported state (it is polled every frame).
+            static int32_t s_lastState = -1;
+            if (state != s_lastState)
+            {
+                s_lastState = state;
+                padTraceCall("scePadGetState", ctx, runtime, state);
+            }
+        }
     }
 
     void scePadInfoAct(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -481,15 +525,18 @@ namespace ps2_stubs
                                                                  static_cast<int>(getRegU32(ctx, 5)));
         if (!portState || !portState->open)
         {
+            padTraceCall("scePadInfoAct", ctx, runtime, static_cast<int32_t>(0));
             setReturnS32(ctx, 0);
             return;
         }
 
         if (act < 0)
         {
+            padTraceCall("scePadInfoAct", ctx, runtime, static_cast<int32_t>(2));
             setReturnS32(ctx, 2); // small + large motors
             return;
         }
+        padTraceCall("scePadInfoAct", ctx, runtime, static_cast<int32_t>((act < 2) ? 1 : 0));
         setReturnS32(ctx, (act < 2) ? 1 : 0);
     }
 
@@ -513,6 +560,7 @@ namespace ps2_stubs
                                                                  static_cast<int>(getRegU32(ctx, 5)));
         if (!portState || !portState->open)
         {
+            padTraceCall("scePadInfoMode", ctx, runtime, static_cast<int32_t>(0));
             setReturnS32(ctx, 0);
             return;
         }
@@ -521,29 +569,36 @@ namespace ps2_stubs
         switch (infoMode)
         {
         case 1: // PAD_MODECURID
+            padTraceCall("scePadInfoMode", ctx, runtime, static_cast<int32_t>(currentId));
             setReturnS32(ctx, currentId);
             return;
         case 2: // PAD_MODECUREXID
+            padTraceCall("scePadInfoMode", ctx, runtime, static_cast<int32_t>(currentId));
             setReturnS32(ctx, currentId);
             return;
         case 3: // PAD_MODECUROFFS
+            padTraceCall("scePadInfoMode", ctx, runtime, static_cast<int32_t>(0));
             setReturnS32(ctx, 0);
             return;
         case 4: // PAD_MODETABLE
             if (index == -1)
             {
+                padTraceCall("scePadInfoMode", ctx, runtime, static_cast<int32_t>(1));
                 setReturnS32(ctx, 1); // one available mode
             }
             else if (index == 0)
             {
+                padTraceCall("scePadInfoMode", ctx, runtime, static_cast<int32_t>(currentId));
                 setReturnS32(ctx, currentId);
             }
             else
             {
+                padTraceCall("scePadInfoMode", ctx, runtime, static_cast<int32_t>(0));
                 setReturnS32(ctx, 0);
             }
             return;
         default:
+            padTraceCall("scePadInfoMode", ctx, runtime, static_cast<int32_t>(0));
             setReturnS32(ctx, 0);
             return;
         }
@@ -556,6 +611,7 @@ namespace ps2_stubs
         std::lock_guard<std::mutex> lock(g_padStateMutex);
         const PadPortState *portState = lookupPadPortStateLocked(static_cast<int>(getRegU32(ctx, 4)),
                                                                  static_cast<int>(getRegU32(ctx, 5)));
+        padTraceCall("scePadInfoPressMode", ctx, runtime, static_cast<int32_t>((portState && portState->open) ? 1 : 0));
         setReturnS32(ctx, (portState && portState->open) ? 1 : 0);
     }
 
@@ -567,6 +623,7 @@ namespace ps2_stubs
             std::lock_guard<std::mutex> lock(g_padStateMutex);
             resetPadStateLocked();
         }
+        padTraceCall("scePadInit", ctx, runtime, static_cast<int32_t>(1));
         setReturnS32(ctx, 1);
     }
 
@@ -584,6 +641,7 @@ namespace ps2_stubs
                                                            static_cast<int>(getRegU32(ctx, 5)));
         if (!portState)
         {
+            padTraceCall("scePadPortClose", ctx, runtime, static_cast<int32_t>(0));
             setReturnS32(ctx, 0);
             return;
         }
@@ -592,6 +650,7 @@ namespace ps2_stubs
         portState->pressureEnabled = false;
         portState->reqState = 0u;
         portState->transientState = 0u;
+        padTraceCall("scePadPortClose", ctx, runtime, static_cast<int32_t>(1));
         setReturnS32(ctx, 1);
     }
 
@@ -605,6 +664,7 @@ namespace ps2_stubs
                                                            static_cast<int>(getRegU32(ctx, 5)));
         if (!portState || (dmaAddr != 0u && !dmaStr))
         {
+            padTraceCall("scePadPortOpen", ctx, runtime, static_cast<int32_t>(0));
             setReturnS32(ctx, 0);
             return;
         }
@@ -621,6 +681,7 @@ namespace ps2_stubs
             ps2TraceGuestRangeWrite(rdram, dmaAddr, 32u, "scePadPortOpen", ctx);
             std::memset(dmaStr, 0, 32);
         }
+        padTraceCall("scePadPortOpen", ctx, runtime, static_cast<int32_t>(1));
         setReturnS32(ctx, 1);
     }
 
@@ -637,7 +698,23 @@ namespace ps2_stubs
         }
 
         ps2TraceGuestRangeWrite(rdram, dataAddr, 32u, "scePadRead", ctx);
-        if (!readPadPortData(port, slot, runtime, data, dataAddr))
+        const bool readOk = readPadPortData(port, slot, runtime, data, dataAddr);
+        const uint64_t vsyncNow = runtime ? runtime->eeScheduler().currentVSyncTick() : 0u;
+        const int threadNow = runtime ? runtime->eeScheduler().currentThreadId() : 0;
+        g_padLastReadVsync.store(vsyncNow, std::memory_order_relaxed);
+        g_padLastReadThread.store(threadNow, std::memory_order_relaxed);
+        // PS2X_PAD_TRACE=1: one line every 300 reads (about 5 s), with the vsync.
+        static const bool s_padTrace = std::getenv("PS2X_PAD_TRACE") != nullptr;
+        if (s_padTrace)
+        {
+            static uint64_t s_reads = 0u;
+            if (++s_reads % 300u == 1u)
+                std::fprintf(stderr, "[pad] read %llu port=%d slot=%d ok=%d vsync=%llu thread=%d ra=0x%x buttons=%02x%02x lx=%02x ly=%02x\n",
+                             static_cast<unsigned long long>(s_reads), port, slot, readOk ? 1 : 0,
+                             static_cast<unsigned long long>(vsyncNow), threadNow, getRegU32(ctx, 31),
+                             data[3], data[2], data[6], data[7]);
+        }
+        if (!readOk)
         {
             setReturnS32(ctx, 0);
             return;
@@ -689,6 +766,7 @@ namespace ps2_stubs
     {
         (void)rdram;
         (void)runtime;
+        padTraceCall("scePadSetActAlign", ctx, runtime, static_cast<int32_t>(1));
         setReturnS32(ctx, 1);
     }
 
@@ -724,6 +802,7 @@ namespace ps2_stubs
                                                            static_cast<int>(getRegU32(ctx, 5)));
         if (!portState || !portState->open)
         {
+            padTraceCall("scePadSetMainMode", ctx, runtime, static_cast<int32_t>(0));
             setReturnS32(ctx, 0);
             return;
         }
@@ -731,6 +810,7 @@ namespace ps2_stubs
         portState->analogMode = (getRegU32(ctx, 6) != 0u);
         portState->reqState = 0u;
         queueExecCmdStateLocked(*portState);
+        padTraceCall("scePadSetMainMode", ctx, runtime, static_cast<int32_t>(1));
         setReturnS32(ctx, 1);
     }
 
@@ -746,6 +826,7 @@ namespace ps2_stubs
             portState->reqState = static_cast<uint32_t>(getRegU32(ctx, 6) ? 1u : 0u);
             queueExecCmdStateLocked(*portState);
         }
+        padTraceCall("scePadSetReqState", ctx, runtime, static_cast<int32_t>(1));
         setReturnS32(ctx, 1);
     }
 

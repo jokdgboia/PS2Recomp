@@ -13,6 +13,9 @@ std::atomic<bool> g_freezeReportRequested{false};
 // Save states (ps2_savestate.cpp): F5/F9 set the request, served between dispatches.
 extern std::atomic<int> g_saveStateRequest;
 class PS2Runtime;
+extern uint64_t g_eeGuestUnwinds; // ps2_runtime.cpp: generated code started unwinding to the scheduler
+void ps2xTransferTrace(const char *kind, uint32_t source, uint32_t target, const R5900Context *ctx); // ps2_runtime.cpp
+extern const bool g_transferTraceOn; // ps2_runtime.cpp: PS2X_XFER_TRIGGER set
 void ps2xServiceSaveStateRequest(PS2Runtime &runtime);
 // Game-thread time held back to real time at vblanks, and idle (nothing to run).
 std::atomic<uint64_t> g_eeVblankWaitNs{0}, g_eeIdleWaitNs{0};
@@ -470,6 +473,9 @@ void EeScheduler::run()
             {
                 GuestInvocation completed = std::move(running->invocations.back());
                 running->invocations.pop_back();
+                if (g_transferTraceOn)
+                    ps2xTransferTrace("irq-done", static_cast<uint32_t>(running->id), running->activeContext().pc,
+                                  &running->activeContext());
                 if (completed.onComplete)
                 {
                     try
@@ -526,6 +532,8 @@ void EeScheduler::run()
             {
                 SET_GPR_U32(&invocation.context, 29, invocationStackTop());
             }
+            if (g_transferTraceOn)
+                ps2xTransferTrace("irq-start", static_cast<uint32_t>(running->id), context.pc, &context);
             running->invocations.push_back(std::move(invocation));
             continue;
         }
@@ -599,6 +607,8 @@ void EeScheduler::run()
             continue;
         }
 
+        if (g_transferTraceOn)
+            ps2xTransferTrace(running->invocations.empty() ? "top" : "top-irq", static_cast<uint32_t>(running->id), context.pc, &context);
         try
         {
             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
@@ -610,6 +620,9 @@ void EeScheduler::run()
             s_perfContext = nullptr;
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
+            if (GuestThread *after = g_transferTraceOn ? currentThread() : nullptr)
+                ps2xTransferTrace(after->invocations.empty() ? "back" : "back-irq", static_cast<uint32_t>(after->id),
+                                  after->activeContext().pc, &after->activeContext());
         }
         catch (const EeDispatcherTransfer &)
         {
@@ -618,6 +631,9 @@ void EeScheduler::run()
             s_perfContext = nullptr;
             m_guestExecuting.store(false, std::memory_order_release);
             m_insideInterrupt = false;
+            if (GuestThread *after = g_transferTraceOn ? currentThread() : nullptr)
+                ps2xTransferTrace(after->invocations.empty() ? "back-exc" : "back-exc-irq", static_cast<uint32_t>(after->id),
+                                  after->activeContext().pc, &after->activeContext());
         }
         catch (...)
         {
@@ -698,18 +714,23 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     // A thread with interrupts off (DI) runs on undisturbed (see asyncHeldBy).
     if (asyncHeldBy(s_perfContext, m_eeCycle))
     {
-        return m_stopRequested.load(std::memory_order_acquire);
+        if (!m_stopRequested.load(std::memory_order_acquire))
+            return false;
+        ++g_eeGuestUnwinds;
+        return true;
     }
 
     if (m_checkpointPending.load(std::memory_order_acquire) ||
         m_stopRequested.load(std::memory_order_acquire))
     {
+        ++g_eeGuestUnwinds;
         return true;
     }
 
     // Interrupts held by DI: due once the thread turns them back on (EI).
     if (s_interruptsHeld && s_perfContext != nullptr && (s_perfContext->cop0_status & kCop0StatusEie) != 0u)
     {
+        ++g_eeGuestUnwinds;
         return true;
     }
 
@@ -717,6 +738,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     if (nextEventCycle != 0u && m_eeCycle >= nextEventCycle)
     {
         m_checkpointPending.store(true, std::memory_order_release);
+        ++g_eeGuestUnwinds;
         return true;
     }
 
@@ -730,6 +752,7 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
     {
         m_rescheduleRequested = true;
         m_timeSliceExpired = true;
+        ++g_eeGuestUnwinds;
         return true;
     }
 
