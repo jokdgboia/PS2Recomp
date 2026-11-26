@@ -303,6 +303,222 @@ namespace ps2_stubs
             return 0;
         }
 
+        // Entry order. A real card keeps each directory's entries in a fixed
+        // order: a new file takes the first free entry (one a deleted file left)
+        // or goes at the end, a rename keeps the place. Games depend on it:
+        // Manhunt reads its save slots from entries 5-12, after ".", "..",
+        // icon.sys, the icon and its data file, and a save listed earlier shows
+        // as EMPTY. Host folders have no such order, and copying a card folder
+        // (cp, Finder, backups) rewrites creation times, so each card directory
+        // keeps its order in a hidden file: one name per line, an empty line for
+        // a free entry. A directory without one (a card from an older build)
+        // starts from the host creation times.
+        constexpr const char *kMcOrderFile = ".ps2x_mc_order";
+        constexpr const char *kMcOrderHeader = "# ps2x memory card entry order (one name per line, empty = free entry)";
+
+        bool isHostOnlyMcName(const std::string &name)
+        {
+            return name.empty() || name[0] == '.'; // .DS_Store, the order file
+        }
+
+        bool readMcOrder(const std::filesystem::path &hostDir, std::vector<std::string> &order)
+        {
+            std::ifstream in(hostDir / kMcOrderFile);
+            if (!in)
+            {
+                return false;
+            }
+            std::string line;
+            bool first = true;
+            while (std::getline(in, line))
+            {
+                if (!line.empty() && line.back() == '\r')
+                {
+                    line.pop_back();
+                }
+                if (first && line.rfind("# ps2x", 0) == 0)
+                {
+                    first = false;
+                    continue;
+                }
+                first = false;
+                order.push_back(line);
+            }
+            return true;
+        }
+
+        void writeMcOrder(const std::filesystem::path &hostDir, const std::vector<std::string> &order)
+        {
+            size_t count = order.size();
+            while (count > 0u && order[count - 1u].empty())
+            {
+                --count; // free entries at the end change nothing
+            }
+            const std::filesystem::path temp = hostDir / (std::string(kMcOrderFile) + ".tmp");
+            {
+                std::ofstream out(temp, std::ios::trunc);
+                if (!out)
+                {
+                    return;
+                }
+                out << kMcOrderHeader << '\n';
+                for (size_t i = 0; i < count; ++i)
+                {
+                    out << order[i] << '\n';
+                }
+                if (!out)
+                {
+                    return;
+                }
+            }
+            std::error_code ec;
+            std::filesystem::rename(temp, hostDir / kMcOrderFile, ec);
+        }
+
+        struct McHostEntry
+        {
+            std::filesystem::directory_entry entry;
+            std::string name;
+            int64_t createdNs = 0;
+        };
+
+        // The directory's entries in card order. Brings the order file up to
+        // date first: entries gone from the folder become free entries, and new
+        // ones (created by the game, or put there by hand) take the first free
+        // entries, oldest first, then go at the end.
+        std::vector<McHostEntry> orderedMcDirEntries(const std::filesystem::path &hostDir)
+        {
+            std::vector<McHostEntry> present;
+            std::error_code ec;
+            for (const auto &entry : std::filesystem::directory_iterator(
+                     hostDir, std::filesystem::directory_options::skip_permission_denied, ec))
+            {
+                if (ec)
+                {
+                    break;
+                }
+                McHostEntry row{entry, entry.path().filename().string(), 0};
+                if (isHostOnlyMcName(row.name))
+                {
+                    continue;
+                }
+                row.createdNs = hostCreationNsMc(entry.path());
+                present.push_back(std::move(row));
+            }
+
+            std::unordered_map<std::string, size_t> byName;
+            for (size_t i = 0; i < present.size(); ++i)
+            {
+                byName.emplace(present[i].name, i);
+            }
+
+            std::vector<std::string> order;
+            bool changed = !readMcOrder(hostDir, order);
+            std::unordered_set<std::string> placed;
+            for (std::string &name : order)
+            {
+                if (name.empty())
+                {
+                    continue;
+                }
+                if (byName.count(name) == 0u || !placed.insert(name).second)
+                {
+                    name.clear(); // deleted outside the game (or listed twice)
+                    changed = true;
+                }
+            }
+
+            std::vector<const McHostEntry *> added;
+            for (const McHostEntry &row : present)
+            {
+                if (placed.count(row.name) == 0u)
+                {
+                    added.push_back(&row);
+                }
+            }
+            std::sort(added.begin(), added.end(), [](const McHostEntry *lhs, const McHostEntry *rhs)
+                      {
+                          if (lhs->createdNs != rhs->createdNs)
+                          {
+                              return lhs->createdNs < rhs->createdNs;
+                          }
+                          return lhs->name < rhs->name;
+                      });
+            size_t freeSearch = 0u;
+            for (const McHostEntry *row : added)
+            {
+                while (freeSearch < order.size() && !order[freeSearch].empty())
+                {
+                    ++freeSearch;
+                }
+                if (freeSearch < order.size())
+                {
+                    order[freeSearch] = row->name;
+                }
+                else
+                {
+                    order.push_back(row->name);
+                }
+                changed = true;
+            }
+
+            if (changed)
+            {
+                writeMcOrder(hostDir, order);
+            }
+
+            std::vector<McHostEntry> result;
+            result.reserve(present.size());
+            for (const std::string &name : order)
+            {
+                if (!name.empty())
+                {
+                    result.push_back(present[byName[name]]);
+                }
+            }
+            return result;
+        }
+
+        // A rename keeps the entry's place.
+        void renameMcOrderEntry(const std::filesystem::path &hostDir, const std::string &oldName, const std::string &newName)
+        {
+            std::vector<std::string> order;
+            if (!readMcOrder(hostDir, order))
+            {
+                return;
+            }
+            for (std::string &name : order)
+            {
+                if (name == newName)
+                {
+                    name.clear(); // the file the rename replaced
+                }
+            }
+            for (std::string &name : order)
+            {
+                if (name == oldName)
+                {
+                    name = newName;
+                    writeMcOrder(hostDir, order);
+                    return;
+                }
+            }
+        }
+
+        // Empty as the card sees it: nothing but host files such as the order file.
+        bool isMcDirEmpty(const std::filesystem::path &hostDir)
+        {
+            std::error_code ec;
+            for (const auto &entry : std::filesystem::directory_iterator(hostDir, ec))
+            {
+                if (!isHostOnlyMcName(entry.path().filename().string()))
+                {
+                    return false;
+                }
+            }
+            return !ec;
+        }
+
         void writeMcCString(uint8_t *rdram, uint32_t addr, const std::string &value)
         {
             if (addr == 0u)
@@ -642,14 +858,18 @@ namespace ps2_stubs
                         std::error_code ec;
                         if (std::filesystem::exists(hostPath, ec) && !ec)
                         {
-                            if (std::filesystem::is_directory(hostPath, ec) &&
-                                !std::filesystem::is_empty(hostPath, ec))
+                            const bool isDirectory = std::filesystem::is_directory(hostPath, ec);
+                            (void)orderedMcDirEntries(hostPath.parent_path()); // its place, before it goes
+                            if (isDirectory && !isMcDirEmpty(hostPath))
                             {
                                 result = kMcResultNotEmpty;
                             }
-                            else if (std::filesystem::remove(hostPath, ec) && !ec)
+                            else if ((isDirectory ? std::filesystem::remove_all(hostPath, ec) > 0u
+                                                  : std::filesystem::remove(hostPath, ec)) &&
+                                     !ec)
                             {
                                 result = kMcResultSucceed;
+                                (void)orderedMcDirEntries(hostPath.parent_path()); // now a free entry
                             }
                             else
                             {
@@ -815,45 +1035,8 @@ namespace ps2_stubs
                         appendSpecial(".");
                         appendSpecial("..");
 
-                        // A real card lists a directory in the order its entries were
-                        // created, and games depend on it: Manhunt reads its save slots
-                        // from entries 5-12, after ".", "..", icon.sys, the icon and its
-                        // data file. Sorted by name, MANHUNT0.SAV came before PS2VIEW.ICO
-                        // and every slot showed EMPTY. So list by creation time.
-                        struct HostEntry
-                        {
-                            std::filesystem::directory_entry entry;
-                            std::string name;
-                            int64_t createdNs = 0;
-                        };
-                        std::vector<HostEntry> dirEntries;
-                        for (const auto &entry : std::filesystem::directory_iterator(
-                                 hostDir, std::filesystem::directory_options::skip_permission_denied, ec))
-                        {
-                            if (ec)
-                            {
-                                break;
-                            }
-                            HostEntry row{entry, entry.path().filename().string(), 0};
-                            if (row.name.empty() || row.name[0] == '.')
-                            {
-                                continue; // host files such as .DS_Store are not on the card
-                            }
-                            row.createdNs = hostCreationNsMc(entry.path());
-                            dirEntries.push_back(std::move(row));
-                        }
-
-                        std::sort(dirEntries.begin(), dirEntries.end(),
-                                  [](const HostEntry &lhs, const HostEntry &rhs)
-                                  {
-                                      if (lhs.createdNs != rhs.createdNs)
-                                      {
-                                          return lhs.createdNs < rhs.createdNs;
-                                      }
-                                      return toLowerAscii(lhs.name) < toLowerAscii(rhs.name);
-                                  });
-
-                        for (const HostEntry &row : dirEntries)
+                        // In the card's own entry order (see orderedMcDirEntries).
+                        for (const McHostEntry &row : orderedMcDirEntries(hostDir))
                         {
                             const std::string &name = row.name;
                             if (!wildcardMatch(pattern, name))
@@ -1043,6 +1226,7 @@ namespace ps2_stubs
                     else if (std::filesystem::create_directory(hostPath, ec) && !ec)
                     {
                         result = kMcResultSucceed;
+                        (void)orderedMcDirEntries(hostPath.parent_path()); // record its place
                     }
                     else
                     {
@@ -1107,6 +1291,10 @@ namespace ps2_stubs
                         }
                         else
                         {
+                            if (!exists)
+                            {
+                                (void)orderedMcDirEntries(hostPath.parent_path()); // record its place
+                            }
                             result = allocateMcFdLocked(file, port, hostPath);
                             if (result < 0)
                             {
@@ -1188,8 +1376,20 @@ namespace ps2_stubs
                     if (std::filesystem::exists(oldHostPath, ec) && !ec &&
                         std::filesystem::exists(newHostPath.parent_path(), ec) && !ec)
                     {
+                        const std::filesystem::path oldDir = oldHostPath.parent_path();
+                        const std::filesystem::path newDir = newHostPath.parent_path();
+                        (void)orderedMcDirEntries(oldDir);
                         std::filesystem::rename(oldHostPath, newHostPath, ec);
                         result = ec ? kMcResultDeniedPermit : kMcResultSucceed;
+                        if (!ec && oldDir == newDir)
+                        {
+                            renameMcOrderEntry(oldDir, oldHostPath.filename().string(), newHostPath.filename().string());
+                        }
+                        else if (!ec)
+                        {
+                            (void)orderedMcDirEntries(oldDir);
+                            (void)orderedMcDirEntries(newDir);
+                        }
                     }
                 }
             }
