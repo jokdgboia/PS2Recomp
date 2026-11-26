@@ -863,8 +863,15 @@ namespace ps2_syscalls
                     }
                     return list;
                 }();
+                // PS2X_RPC_TRACE_FROM=1590: only from that emulated vsync on.
+                static const uint64_t s_traceFrom = []() -> uint64_t
+                {
+                    const char *text = std::getenv("PS2X_RPC_TRACE_FROM");
+                    return text ? std::strtoull(text, nullptr, 10) : 0u;
+                }();
                 static uint32_t s_traced = 0u;
                 if (!s_traceSids.empty() && s_traced < 3000u &&
+                    (s_traceFrom == 0u || (runtime && runtime->eeScheduler().currentVSyncTick() >= s_traceFrom)) &&
                     std::find(s_traceSids.begin(), s_traceSids.end(), sid) != s_traceSids.end())
                 {
                     ++s_traced;
@@ -872,7 +879,10 @@ namespace ps2_syscalls
                     {
                         std::ostringstream out;
                         out << std::hex;
-                        for (uint32_t i = 0; i < std::min<uint32_t>(size / 4u, 6u); ++i)
+                        static const uint32_t s_words = std::getenv("PS2X_RPC_TRACE_WORDS")
+                                                            ? static_cast<uint32_t>(std::strtoul(std::getenv("PS2X_RPC_TRACE_WORDS"), nullptr, 10))
+                                                            : 6u;
+                        for (uint32_t i = 0; i < std::min<uint32_t>(size / 4u, s_words); ++i)
                         {
                             uint32_t value = 0u;
                             if (const uint8_t *b = getConstMemPtr(rdram, address + i * 4u))
@@ -881,7 +891,8 @@ namespace ps2_syscalls
                         }
                         return out.str();
                     };
-                    std::cerr << "[rpc:trace] sid=0x" << std::hex << sid << " fn=0x" << rpcNum << " mode=" << mode
+                    std::cerr << "[rpc:trace] vsync=" << (runtime ? runtime->eeScheduler().currentVSyncTick() : 0u)
+                              << " sid=0x" << std::hex << sid << " fn=0x" << rpcNum << " mode=" << mode
                               << " ra=0x" << getRegU32(ctx, 31) << std::dec << " send=[" << words(sendBuf, sendSize)
                               << "] reply=[" << words(receiveBuffer, receiveSize) << "]" << std::endl;
                 }

@@ -356,6 +356,35 @@ void EeScheduler::run()
                     << std::hex << " pc=0x" << thread.context.pc << " ra=0x" << getRegU32(&thread.context, 31) << std::dec
                     << " pri=" << thread.currentPriority;
             std::cerr << out.str() << std::endl;
+            {
+                // Kernel objects: semaphores (count/max, waiters) and event flags.
+                std::vector<int> ids;
+                for (const auto &[id, sema] : m_semaphores)
+                    ids.push_back(id);
+                std::sort(ids.begin(), ids.end());
+                std::ostringstream objects;
+                objects << "[freeze] semas";
+                for (const int id : ids)
+                {
+                    const EeSemaphore &sema = m_semaphores.at(id);
+                    objects << " " << id << ":" << sema.count << "/" << sema.maxCount;
+                    if (!sema.waiters.empty())
+                        objects << "w" << sema.waiters.size();
+                }
+                ids.clear();
+                for (const auto &[id, flag] : m_eventFlags)
+                    ids.push_back(id);
+                std::sort(ids.begin(), ids.end());
+                objects << " | flags" << std::hex;
+                for (const int id : ids)
+                {
+                    const EeEventFlag &flag = m_eventFlags.at(id);
+                    objects << " " << std::dec << id << ":0x" << std::hex << flag.bits;
+                    if (!flag.waiters.empty())
+                        objects << "w" << std::dec << flag.waiters.size() << std::hex;
+                }
+                std::cerr << objects.str() << std::dec << std::endl;
+            }
             PS2Memory &memory = m_runtime.memory();
             {
                 std::lock_guard<std::mutex> lock(memory.m_dmaWorkerMutex);

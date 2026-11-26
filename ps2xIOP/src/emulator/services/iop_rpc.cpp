@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+double ps2xHostSeconds(); // ps2xRuntime: seconds since start (log timestamps)
+
 namespace ps2x::iop::detail
 {
     IopRpcBridge::IopRpcBridge(IopHost &host, IopMemory &memory, IopKernel &kernel) noexcept
@@ -117,6 +119,23 @@ namespace ps2x::iop::detail
                 {
                     setV0(0u);
                     return true;
+                }
+                // PS2X_SIF_WATCH=f80000-1000000: log IOP-to-EE transfers into that EE range.
+                static const std::pair<uint32_t, uint32_t> s_watch = []()
+                {
+                    std::pair<uint32_t, uint32_t> range{0u, 0u};
+                    if (const char *text = std::getenv("PS2X_SIF_WATCH"))
+                        std::sscanf(text, "%x-%x", &range.first, &range.second);
+                    return range;
+                }();
+                const uint32_t ee = transfer.destination & 0x1FFFFFFFu;
+                if (s_watch.second > s_watch.first && ee < s_watch.second && ee + transfer.size > s_watch.first)
+                {
+                    uint32_t sum = 2166136261u;
+                    for (uint32_t b = 0; b < transfer.size; ++b)
+                        sum = (sum ^ scratch[b]) * 16777619u;
+                    std::fprintf(stderr, "[sif:iop->ee] t=%.3f dst=0x%x size=0x%x src=0x%x sum=%08x\n", ps2xHostSeconds(), ee,
+                                 transfer.size, transfer.source, sum);
                 }
             }
 

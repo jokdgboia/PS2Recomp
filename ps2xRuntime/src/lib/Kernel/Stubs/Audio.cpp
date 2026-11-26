@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "Audio.h"
+#include "runtime/ee_scheduler.h"
 
 // ps2_runtime.cpp: PCM blocks played by the IOP's sound processor, with the
 // position moving as the sound plays (false when there is no IOP).
@@ -83,7 +84,6 @@ namespace ps2_stubs
 
     void sceSdRemote(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)runtime;
 
         const uint32_t cmd = getRegU32(ctx, 5);
         const uint32_t cmdArg0 = getRegU32(ctx, 6);
@@ -156,7 +156,9 @@ namespace ps2_stubs
                 blockTransfer.active = true;
                 // Writes (from the start or a given address) feed the sound
                 // processor's PCM input: movie sound streamed from IOP RAM.
-                blockTransfer.played = (direction == 0u || direction == 3u) &&
+                // PS2X_PCM_OFF=1: experiment, keep the old simulated position instead.
+                static const bool s_pcmOff = std::getenv("PS2X_PCM_OFF") != nullptr;
+                blockTransfer.played = !s_pcmOff && (direction == 0u || direction == 3u) &&
                                        ps2xSoundPcmStart(core, blockTransfer.base, blockTransfer.size,
                                                          blockTransfer.offset, blockTransfer.loop);
                 returnValue = 0u;
@@ -212,6 +214,18 @@ namespace ps2_stubs
             returnValue = 0u;
         }
 
+        // PS2X_SD_TRACE_FROM=1590: from that emulated vsync on, log every call.
+        {
+            static const uint64_t s_from = []() -> uint64_t
+            {
+                const char *text = std::getenv("PS2X_SD_TRACE_FROM");
+                return text ? std::strtoull(text, nullptr, 10) : UINT64_MAX;
+            }();
+            if (s_from != UINT64_MAX && runtime && runtime->eeScheduler().currentVSyncTick() >= s_from)
+                std::fprintf(stderr, "[sd] vsync=%llu cmd=0x%x a0=0x%x a1=0x%x a4=0x%x a5=0x%x a6=0x%x -> 0x%x ra=0x%x\n",
+                             static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()), cmd, cmdArg0, cmdArg1,
+                             arg4, arg5, arg6, returnValue, getRegU32(ctx, 31));
+        }
         setReturnU32(ctx, returnValue);
     }
 

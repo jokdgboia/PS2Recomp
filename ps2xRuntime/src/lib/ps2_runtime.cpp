@@ -3908,6 +3908,163 @@ void PS2Runtime::run()
                 }
                 ++s_dump.next;
             }
+            // PS2X_PAGEHASH="2150,2200": at those emulated vsyncs print a hash of
+            // every 4 KB page of EE RAM and of the scratchpad on one line, for
+            // finding the memory that differs between two runs.
+            // PS2X_PEEKV="2150:5e8700,70000100": at that vsync print 64 words at
+            // each address (0x70000000+ is the scratchpad).
+            {
+                static auto parseVsyncs = [](const char *text)
+                {
+                    std::vector<uint64_t> list;
+                    while (text && *text)
+                    {
+                        char *end = nullptr;
+                        const unsigned long long value = std::strtoull(text, &end, 10);
+                        if (end == text)
+                            break;
+                        list.push_back(value);
+                        text = (*end == ',') ? end + 1 : end;
+                    }
+                    return list;
+                };
+                static std::vector<uint64_t> s_hashAt = parseVsyncs(std::getenv("PS2X_PAGEHASH"));
+                const uint64_t vsyncNow = m_eeScheduler->currentVSyncTick();
+                // PS2X_FILL_AT="1700:f91640-fe1640:0": experiment, at that vsync
+                // fill that EE range with the byte value (default 0).
+                {
+                    static const char *s_fill = std::getenv("PS2X_FILL_AT");
+                    static bool s_fillDone = s_fill == nullptr;
+                    if (!s_fillDone && vsyncNow >= std::strtoull(s_fill, nullptr, 10))
+                    {
+                        s_fillDone = true;
+                        unsigned start = 0u, end = 0u, value = 0u;
+                        if (const char *range = std::strchr(s_fill, ':'))
+                            if (std::sscanf(range + 1, "%x-%x:%x", &start, &end, &value) >= 2 && end > start && end <= PS2_RAM_SIZE)
+                            {
+                                std::memset(m_memory.getRDRAM() + start, static_cast<int>(value & 0xFFu), end - start);
+                                std::fprintf(stderr, "[fill] vsync=%llu 0x%x-0x%x = 0x%02x\n",
+                                             static_cast<unsigned long long>(vsyncNow), start, end, value & 0xFFu);
+                            }
+                    }
+                }
+                // PS2X_IOPDUMP="1900:4d000,7a000": at that vsync print those 4 KB
+                // pages of IOP RAM as hex, 8 words a line.
+                {
+                    static const char *s_iopDump = std::getenv("PS2X_IOPDUMP");
+                    static bool s_iopDumpDone = s_iopDump == nullptr;
+                    if (!s_iopDumpDone && vsyncNow >= std::strtoull(s_iopDump, nullptr, 10))
+                    {
+                        s_iopDumpDone = true;
+                        ps2x::iop::IopSubsystem *iop = ps2xIopSubsystem();
+                        const char *list = std::strchr(s_iopDump, ':');
+                        while (iop && list && *list)
+                        {
+                            ++list;
+                            char *endPtr = nullptr;
+                            const uint32_t base = static_cast<uint32_t>(std::strtoul(list, &endPtr, 16)) & ~0xFFFu;
+                            if (endPtr == list)
+                                break;
+                            list = endPtr;
+                            std::vector<uint32_t> words(1024u, 0u);
+                            if (!iop->readMemory(base, words.data(), 4096u))
+                                continue;
+                            for (uint32_t row = 0; row < 128u; ++row)
+                            {
+                                std::fprintf(stderr, "[iopdump] %06x:", base + row * 32u);
+                                for (uint32_t i = 0; i < 8u; ++i)
+                                    std::fprintf(stderr, " %08x", words[row * 8u + i]);
+                                std::fprintf(stderr, "\n");
+                            }
+                        }
+                    }
+                }
+                // PS2X_THREADS_AT="2000,2200": the [freeze] thread report at those vsyncs.
+                static std::vector<uint64_t> s_threadsAt = parseVsyncs(std::getenv("PS2X_THREADS_AT"));
+                if (!s_threadsAt.empty() && vsyncNow >= s_threadsAt.front())
+                {
+                    s_threadsAt.erase(s_threadsAt.begin());
+                    std::cerr << "[threads] report requested at vsync " << vsyncNow << std::endl;
+                    g_freezeReportRequested.store(true, std::memory_order_relaxed);
+                }
+                if (!s_hashAt.empty() && vsyncNow >= s_hashAt.front())
+                {
+                    s_hashAt.erase(s_hashAt.begin());
+                    auto hashPage = [](const uint8_t *page, size_t bytes)
+                    {
+                        uint32_t h = 2166136261u;
+                        for (size_t i = 0; i < bytes; i += 4u)
+                        {
+                            uint32_t word = 0u;
+                            std::memcpy(&word, page + i, sizeof(word));
+                            h = (h ^ word) * 16777619u;
+                        }
+                        return h;
+                    };
+                    std::string line = "[pagehash] vsync=" + std::to_string(vsyncNow) + " ram=";
+                    line.reserve(line.size() + (PS2_RAM_SIZE / 4096u) * 8u + 64u);
+                    char hex[16];
+                    const uint8_t *ram = m_memory.getRDRAM();
+                    for (uint32_t page = 0; page < PS2_RAM_SIZE / 4096u; ++page)
+                    {
+                        std::snprintf(hex, sizeof(hex), "%08x", hashPage(ram + static_cast<size_t>(page) * 4096u, 4096u));
+                        line += hex;
+                    }
+                    line += " spr=";
+                    if (const uint8_t *spr = m_memory.getScratchpad())
+                        for (uint32_t page = 0; page < 4u; ++page)
+                        {
+                            std::snprintf(hex, sizeof(hex), "%08x", hashPage(spr + page * 4096u, 4096u));
+                            line += hex;
+                        }
+                    // The IOP's 2 MB as well.
+                    line += " iop=";
+                    if (ps2x::iop::IopSubsystem *iop = ps2xIopSubsystem())
+                    {
+                        std::vector<uint8_t> page(4096u);
+                        for (uint32_t index = 0; index < 512u; ++index)
+                        {
+                            const bool ok = iop->readMemory(index * 4096u, page.data(), page.size());
+                            std::snprintf(hex, sizeof(hex), "%08x", ok ? hashPage(page.data(), page.size()) : 0u);
+                            line += hex;
+                        }
+                    }
+                    std::fprintf(stderr, "%s\n", line.c_str());
+                }
+                static const char *s_peekV = std::getenv("PS2X_PEEKV");
+                static bool s_peekVDone = s_peekV == nullptr;
+                if (!s_peekVDone && vsyncNow >= std::strtoull(s_peekV, nullptr, 10))
+                {
+                    s_peekVDone = true;
+                    const char *list = std::strchr(s_peekV, ':');
+                    while (list && *list)
+                    {
+                        ++list;
+                        char *endPtr = nullptr;
+                        const uint32_t base = static_cast<uint32_t>(std::strtoul(list, &endPtr, 16)) & ~3u;
+                        if (endPtr == list)
+                            break;
+                        list = endPtr;
+                        const bool inSpr = (base & 0xFFFFC000u) == 0x70000000u;
+                        const uint8_t *mem = inSpr ? m_memory.getScratchpad() : m_memory.getRDRAM();
+                        const uint32_t offset = inSpr ? (base & 0x3FFFu) : (base & 0x1FFFFFCu);
+                        const uint32_t limit = inSpr ? 0x4000u : PS2_RAM_SIZE;
+                        for (uint32_t row = 0; row < 8u && mem; ++row)
+                        {
+                            std::fprintf(stderr, "[peekv] vsync=%llu %08x:", static_cast<unsigned long long>(vsyncNow), base + row * 32u);
+                            for (uint32_t i = 0; i < 8u; ++i)
+                            {
+                                uint32_t value = 0u;
+                                const uint32_t at = offset + row * 32u + i * 4u;
+                                if (at + 4u <= limit)
+                                    std::memcpy(&value, mem + at, sizeof(value));
+                                std::fprintf(stderr, " %08x", value);
+                            }
+                            std::fprintf(stderr, "\n");
+                        }
+                    }
+                }
+            }
             // PS2X_PEEK="seconds:526c00,548a00": once, at that host time, print
             // 32 words of EE RAM at each address.
             static bool s_peekDone = false;
