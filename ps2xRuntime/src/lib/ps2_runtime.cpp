@@ -632,6 +632,53 @@ extern std::atomic<uint64_t> g_gsAa1Primitives;                   // gs_cpu_back
 extern std::atomic<uint64_t> g_eeVblankWaitNs, g_eeIdleWaitNs;     // EeScheduler.cpp
 extern std::atomic<uint64_t> g_gameFlipsTotal;                     // EeScheduler.cpp
 extern std::atomic<bool> g_freezeReportRequested;                  // EeScheduler.cpp
+extern std::atomic<uint64_t> g_padLastReadVsync;                    // Stubs/Pad.cpp
+std::atomic<bool> g_callProfileRequest{false};
+// Diagnostic: the last 400 guest transfers (calls, jumps, scheduler
+// dispatches) of every thread, kept while PS2X_XFER_TRIGGER=pc is set and
+// printed the first time a transfer arrives at that pc with ra == pc (a
+// function about to return into its own start), or when a watchdog asks
+// (g_transferTraceRequest).
+std::atomic<bool> g_transferTraceRequest{false};
+std::atomic<bool> g_transferTraceActive{false};
+extern const bool g_transferTraceOn = std::getenv("PS2X_XFER_TRIGGER") != nullptr;
+void ps2xTransferTrace(const char *kind, uint32_t source, uint32_t target, const R5900Context *ctx)
+{
+    static const uint32_t s_trigger = []() -> uint32_t
+    {
+        const char *text = std::getenv("PS2X_XFER_TRIGGER");
+        return text ? static_cast<uint32_t>(std::strtoul(text, nullptr, 16)) : 0u;
+    }();
+    if (s_trigger == 0u)
+        return;
+    struct Entry
+    {
+        const char *kind;
+        uint32_t source, target, sp, ra, a0, v0;
+    };
+    static std::array<Entry, 400> s_ring{};
+    static size_t s_next = 0u;
+    static uint32_t s_dumps = 0u;
+    const uint32_t ra = ctx ? getRegU32(ctx, 31) : 0u;
+    s_ring[s_next % s_ring.size()] = {kind, source, target, ctx ? getRegU32(ctx, 29) : 0u, ra,
+                                      ctx ? getRegU32(ctx, 4) : 0u, ctx ? getRegU32(ctx, 2) : 0u};
+    ++s_next;
+    const bool hit = target == s_trigger && ra == s_trigger;
+    const bool asked = g_transferTraceRequest.load(std::memory_order_relaxed) && g_transferTraceRequest.exchange(false);
+    if ((hit || asked) && s_dumps < 2u)
+    {
+        ++s_dumps;
+        std::fprintf(stderr, "[xfer] %s: the last %zu transfers, oldest first\n", hit ? "trigger" : "asked",
+                     std::min(s_next, s_ring.size()));
+        for (size_t i = s_next > s_ring.size() ? s_next - s_ring.size() : 0u; i < s_next; ++i)
+        {
+            const Entry &e = s_ring[i % s_ring.size()];
+            std::fprintf(stderr, "[xfer] %s 0x%x -> 0x%x sp=0x%x ra=0x%x a0=0x%x v0=0x%x\n", e.kind, e.source, e.target,
+                         e.sp, e.ra, e.a0, e.v0);
+        }
+    }
+}
+extern std::atomic<int> g_padLastReadThread;                        // Stubs/Pad.cpp
 extern std::atomic<int> g_saveStateRequest;                        // ps2_savestate.cpp: 1 save, 2 load
 extern std::atomic<uint32_t> g_saveStateLoads;                     // ps2_savestate.cpp: states loaded so far
 bool ps2xSaveStateNotice(std::string &text);                       // ps2_savestate.cpp
@@ -2290,6 +2337,12 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
 
 double ps2xHostSeconds(); // ps2_pad.cpp: seconds since the runner started
 
+// Counts every time generated code starts unwinding to the scheduler: a
+// checkpoint that fires (EeScheduler::checkpointDue), a jump out of the
+// current function, a missing target. dispatchGuestBranch compares it across
+// a call: if it moved, the callee did not return, it is being suspended.
+uint64_t g_eeGuestUnwinds = 0u;
+
 bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                                      R5900Context *ctx,
                                      uint32_t targetPc,
@@ -2323,6 +2376,24 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
             }
             return profile;
         }();
+        if (g_transferTraceOn)
+        {
+            static const char *const s_kinds[] = {"call", "icall", "jump", "ijump", "return"};
+            const int k = kind == GuestBranchKind::DirectCall ? 0 : kind == GuestBranchKind::IndirectCall ? 1
+                                                            : kind == GuestBranchKind::DirectJump  ? 2
+                                                            : kind == GuestBranchKind::IndirectJump ? 3 : 4;
+            ps2xTransferTrace(s_kinds[k], sourcePc, targetPc, ctx);
+        }
+        // A watchdog (PS2X_PAD_TRACE) can ask for a 3 s profile from now.
+        if (g_callProfileRequest.load(std::memory_order_relaxed) && g_callProfileRequest.exchange(false))
+        {
+            s_profile.enabled = true;
+            s_profile.done = false;
+            s_profile.start = ps2xHostSeconds();
+            s_profile.length = 3.0;
+            s_profile.counts.clear();
+            s_profile.pairs.clear();
+        }
         if (s_profile.enabled && !s_profile.done && isCall)
         {
             const double now = ps2xHostSeconds();
@@ -2383,6 +2454,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         }
 
         ctx->pc = targetPc;
+        ++g_eeGuestUnwinds;
         return false;
     }
 
@@ -2401,15 +2473,18 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         if (policy == MissingFunctionPolicy::ContinueToTarget)
         {
             ctx->pc = targetPc;
+            ++g_eeGuestUnwinds;
             // if you need the app to keep open to open debug pannel change this to false
             return false;
         }
 
+        ++g_eeGuestUnwinds;
         return false;
     }
 
     RecompiledFunction targetFn = lookupFunction(targetPc);
     const uint32_t entryPc = ctx->pc;
+    const uint64_t unwindsBefore = g_eeGuestUnwinds;
     targetFn(rdram, ctx, this);
 
     if (isStopRequested() || ctx->pc == 0u)
@@ -2417,6 +2492,19 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
+    // The callee is being suspended (a checkpoint fired or it jumped away
+    // somewhere below): pass the unwind on, whatever pc says. pc can equal
+    // this call's own target or return address by coincidence: Manhunt's
+    // packet builders 0x432ae8 and 0x4324e8 call each other, and a deferred
+    // inner call to 0x432ae8 left pc == 0x432ae8, which the outer call to
+    // 0x432ae8 took for "returned", running on with the inner frame's stack
+    // (the game then kept presenting the same frame, input dead).
+    if (g_eeGuestUnwinds != unwindsBefore)
+    {
+        return false;
+    }
+
+    // A host override that returned without setting pc: continue after the call.
     if (ctx->pc == entryPc)
     {
         ctx->pc = fallthroughPc;
@@ -4040,6 +4128,26 @@ void PS2Runtime::run()
                     s_reported = true;
                     std::cerr << "[freeze] no game frame for " << (now - s_lastFlipChange) << " s (t=" << now << ")" << std::endl;
                     g_freezeReportRequested.store(true, std::memory_order_relaxed);
+                }
+            }
+            // PS2X_PAD_TRACE: report once when the game stops reading the pad
+            // (3 s of game time without a read after reads had started).
+            {
+                static const bool s_padWatch = std::getenv("PS2X_PAD_TRACE") != nullptr;
+                static bool s_padReported = false;
+                if (s_padWatch && !s_padReported)
+                {
+                    const uint64_t last = g_padLastReadVsync.load(std::memory_order_relaxed);
+                    const uint64_t vsyncNow = m_eeScheduler->currentVSyncTick();
+                    if (last != 0u && vsyncNow > last + 180u)
+                    {
+                        s_padReported = true;
+                        std::cerr << "[pad] no pad read since vsync " << last << " (thread " << g_padLastReadThread.load()
+                                  << "), now vsync " << vsyncNow << " t=" << ps2xHostSeconds() << std::endl;
+                        g_freezeReportRequested.store(true, std::memory_order_relaxed);
+                        g_callProfileRequest.store(true, std::memory_order_relaxed);
+                        g_transferTraceRequest.store(true, std::memory_order_relaxed);
+                    }
                 }
             }
             // Every 2 s of host time (the window loop runs at the display's rate).

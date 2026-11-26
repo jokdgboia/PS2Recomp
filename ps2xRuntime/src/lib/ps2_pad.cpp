@@ -1,5 +1,6 @@
 #include "runtime/ps2_pad.h"
 #include "ps2_host_backend.h"
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -46,16 +47,42 @@ namespace
     // 0.2 s or the optional third field in seconds. Buttons: X O S T (cross
     // circle square triangle), ST, SE, U, D, L, R (d-pad), L1, R1, L2, R2.
     // Sticks: LU LD LL LR (left), RU RD RL RR (right), pushed fully.
+    // A leading v counts emulated vsyncs instead (60 a second of game time):
+    // "v900:X,v8400:LU:600" presses X at vsync 900 for 12 vsyncs and pushes
+    // the left stick up from vsync 8400 for 600 vsyncs. Game time is the same
+    // in every run whatever the host speed, so such a route replays the same.
     // For reproducing sequences without a person at the keyboard.
     struct AutoPress
     {
-        double seconds = 0.0;
-        double duration = 0.2;
+        double start = 0.0;     // seconds, or vsyncs when byVsync
+        double duration = 0.2;  // same unit as start
+        bool byVsync = false;
         uint16_t bit = 0;
         int stick = -1; // 0..3 = data[4..7] byte index offset, with value below
         uint8_t stickValue = 0x80;
         bool logged = false;
     };
+
+    // Where a press stands on its own clock.
+    double autoPressNow(const AutoPress &press, uint64_t vsyncTick)
+    {
+        return press.byVsync ? static_cast<double>(vsyncTick) : ps2xHostSeconds();
+    }
+
+    bool autoPressActive(const AutoPress &press, uint64_t vsyncTick)
+    {
+        const double now = autoPressNow(press, vsyncTick);
+        return now >= press.start && now < press.start + press.duration;
+    }
+
+    void logAutoPress(const AutoPress &press, uint64_t vsyncTick, const char *what, unsigned value)
+    {
+        if (press.byVsync)
+            std::fprintf(stderr, "[autopress] vsync=%llu t=%.1f %s 0x%04x for %.0f vsyncs\n",
+                         static_cast<unsigned long long>(vsyncTick), ps2xHostSeconds(), what, value, press.duration);
+        else
+            std::fprintf(stderr, "[autopress] t=%.1f %s 0x%04x for %.1f s\n", ps2xHostSeconds(), what, value, press.duration);
+    }
 
     // Stick pushes: data[4] right X, data[5] right Y, data[6] left X, data[7] left Y.
     bool autoPressStick(const std::string &name, int &index, uint8_t &value)
@@ -110,7 +137,14 @@ namespace
                 if (colon != std::string::npos)
                 {
                     AutoPress press;
-                    press.seconds = std::strtod(item.c_str(), nullptr);
+                    const char *when = item.c_str();
+                    if (*when == 'v' || *when == 'V')
+                    {
+                        press.byVsync = true;
+                        press.duration = 12.0;
+                        ++when;
+                    }
+                    press.start = std::strtod(when, nullptr);
                     std::string name = item.substr(colon + 1);
                     const size_t second = name.find(':');
                     if (second != std::string::npos)
@@ -129,22 +163,21 @@ namespace
         return presses;
     }
 
-    uint16_t autoPressedBits()
+    uint16_t autoPressedBits(uint64_t vsyncTick)
     {
         std::vector<AutoPress> &presses = autoPresses();
         if (presses.empty())
             return 0u;
-        const double now = ps2xHostSeconds();
         uint16_t bits = 0u;
         for (AutoPress &press : presses)
         {
-            if (press.bit != 0u && now >= press.seconds && now < press.seconds + press.duration)
+            if (press.bit != 0u && autoPressActive(press, vsyncTick))
             {
                 bits |= press.bit;
                 if (!press.logged)
                 {
                     press.logged = true;
-                    std::fprintf(stderr, "[autopress] t=%.1f bit=0x%04x\n", now, press.bit);
+                    logAutoPress(press, vsyncTick, "bit", press.bit);
                 }
             }
         }
@@ -152,22 +185,32 @@ namespace
     }
 
     // Applies scripted stick pushes to the four analog bytes.
-    void applyAutoSticks(uint8_t *data)
+    void applyAutoSticks(uint8_t *data, uint64_t vsyncTick)
     {
-        const double now = ps2xHostSeconds();
         for (AutoPress &press : autoPresses())
         {
-            if (press.stick >= 0 && now >= press.seconds && now < press.seconds + press.duration)
+            if (press.stick >= 0 && autoPressActive(press, vsyncTick))
             {
                 data[4 + press.stick] = press.stickValue;
                 if (!press.logged)
                 {
                     press.logged = true;
-                    std::fprintf(stderr, "[autopress] t=%.1f stick byte %d = 0x%02x for %.1f s\n", now, 4 + press.stick, press.stickValue, press.duration);
+                    logAutoPress(press, vsyncTick, press.stick == 3 || press.stick == 2 ? "left stick" : "right stick",
+                                 (static_cast<unsigned>(4 + press.stick) << 8) | press.stickValue);
                 }
             }
         }
     }
+}
+
+// The emulated vsync count, the clock of PS2X_AUTOPRESS presses written with
+// a leading v; the pad stub sets it before each read (kept out of ps2_pad.h,
+// which every translated file includes).
+static std::atomic<uint64_t> g_autoPressVsync{0u};
+
+void ps2xAutoPressSetVsync(uint64_t vsyncTick)
+{
+    g_autoPressVsync.store(vsyncTick, std::memory_order_relaxed);
 }
 
 bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t size)
@@ -282,8 +325,9 @@ bool PSPadBackend::readState(int /*port*/, int /*slot*/, uint8_t *data, size_t s
             clearBit(PAD_SELECT);
     }
 
-    btns &= static_cast<uint16_t>(~autoPressedBits());
-    applyAutoSticks(data);
+    const uint64_t vsyncTick = g_autoPressVsync.load(std::memory_order_relaxed);
+    btns &= static_cast<uint16_t>(~autoPressedBits(vsyncTick));
+    applyAutoSticks(data, vsyncTick);
     data[2] = static_cast<uint8_t>(btns & 0xFF);
     data[3] = static_cast<uint8_t>(btns >> 8);
     return true;
