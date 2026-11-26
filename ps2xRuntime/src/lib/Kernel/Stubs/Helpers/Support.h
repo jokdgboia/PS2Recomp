@@ -1525,7 +1525,9 @@ namespace
         mem.processPendingTransfers();
 
         std::vector<uint32_t> completedCauses = mem.consumeCompletedDmacCauses();
-        if (completedCauses.empty() && (mem.readIORegister(channelBase + 0x00u) & 0x100u) == 0u)
+        // VIF1/GIF on the DMA worker complete later, with their own cause.
+        const bool onDmaWorker = mem.dmaWorkerActive() && (channelBase == 0x10009000u || channelBase == 0x1000A000u);
+        if (completedCauses.empty() && !onDmaWorker && (mem.readIORegister(channelBase + 0x00u) & 0x100u) == 0u)
         {
             if (channelBase == 0x10008000u)
             {

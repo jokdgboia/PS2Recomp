@@ -1,6 +1,12 @@
 #include "Common.h"
 #include "Audio.h"
 
+// ps2_runtime.cpp: PCM blocks played by the IOP's sound processor, with the
+// position moving as the sound plays (false when there is no IOP).
+bool ps2xSoundPcmStart(uint32_t core, uint32_t iopAddress, uint32_t size, uint32_t startOffset, bool loop);
+bool ps2xSoundPcmStatus(uint32_t core, uint32_t &status);
+bool ps2xSoundPcmStop(uint32_t core, uint32_t &status);
+
 namespace ps2_stubs
 {
     namespace
@@ -37,6 +43,7 @@ namespace ps2_stubs
             uint16_t mode = 0u;
             bool active = false;
             bool loop = false;
+            bool played = false; // the sound processor plays it (movie sound)
         };
 
         struct AudioStubState
@@ -128,6 +135,9 @@ namespace ps2_stubs
             if (direction == kLibSdTransStop)
             {
                 returnValue = currentBlockStatus(blockTransfer);
+                uint32_t played = 0u;
+                if (blockTransfer.played && ps2xSoundPcmStop(core, played))
+                    returnValue = played;
                 blockTransfer = {};
             }
             else if (arg4 != 0u && arg5 != 0u)
@@ -144,6 +154,11 @@ namespace ps2_stubs
                 blockTransfer.offset = (pauseOffset < blockTransfer.size) ? pauseOffset : 0u;
                 blockTransfer.statusTraceCount = 0u;
                 blockTransfer.active = true;
+                // Writes (from the start or a given address) feed the sound
+                // processor's PCM input: movie sound streamed from IOP RAM.
+                blockTransfer.played = (direction == 0u || direction == 3u) &&
+                                       ps2xSoundPcmStart(core, blockTransfer.base, blockTransfer.size,
+                                                         blockTransfer.offset, blockTransfer.loop);
                 returnValue = 0u;
             }
             else
@@ -164,6 +179,12 @@ namespace ps2_stubs
         else if (cmd == kLibSdCmdVoiceTransStatus)
         {
             returnValue = voiceTransfer.completed ? 1u : 0u;
+        }
+        else if (cmd == kLibSdCmdBlockTransStatus && blockTransfer.played)
+        {
+            // Where the sound processor has got to.
+            uint32_t played = 0u;
+            returnValue = ps2xSoundPcmStatus(core, played) ? played : currentBlockStatus(blockTransfer);
         }
         else if (cmd == kLibSdCmdBlockTransStatus)
         {

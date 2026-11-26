@@ -583,6 +583,37 @@ static void closeSpu2Stream()
 #endif
 }
 
+// The IOP whose sound processor plays sceSdBlockTrans PCM (movie sound),
+// for the EE's sceSdRemote stand-in (Kernel/Stubs/Audio.cpp).
+static std::atomic<ps2x::iop::IopSubsystem *> s_soundIop{nullptr};
+
+bool ps2xSoundPcmStart(uint32_t core, uint32_t iopAddress, uint32_t size, uint32_t startOffset, bool loop)
+{
+    ps2x::iop::IopSubsystem *iop = s_soundIop.load(std::memory_order_acquire);
+    if (!iop)
+        return false;
+    iop->startPcmInput(static_cast<int>(core), iopAddress, size, startOffset, loop);
+    return true;
+}
+
+bool ps2xSoundPcmStatus(uint32_t core, uint32_t &status)
+{
+    ps2x::iop::IopSubsystem *iop = s_soundIop.load(std::memory_order_acquire);
+    if (!iop)
+        return false;
+    status = iop->pcmInputStatus(static_cast<int>(core));
+    return true;
+}
+
+bool ps2xSoundPcmStop(uint32_t core, uint32_t &status)
+{
+    ps2x::iop::IopSubsystem *iop = s_soundIop.load(std::memory_order_acquire);
+    if (!iop)
+        return false;
+    status = iop->stopPcmInput(static_cast<int>(core));
+    return true;
+}
+
 // Called every window frame; the audio thread does the rest.
 static void pumpSpu2Stream(ps2x::iop::IopSubsystem &iop)
 {
@@ -593,7 +624,14 @@ double ps2xHostSeconds(); // ps2_pad.cpp: seconds since the runner started
 extern std::atomic<uint64_t> g_gsPresentFlushes, g_gsPresentClean; // gs_cpu_backend.cpp
 extern std::atomic<uint64_t> g_gsAa1Primitives;                   // gs_cpu_backend.cpp
 extern std::atomic<uint64_t> g_eeVblankWaitNs, g_eeIdleWaitNs;     // EeScheduler.cpp
+extern std::atomic<uint64_t> g_gameFlipsTotal;                     // EeScheduler.cpp
+extern std::atomic<bool> g_freezeReportRequested;                  // EeScheduler.cpp
 extern std::atomic<uint64_t> g_vif1Ns;                             // ps2_vif1_interpreter.cpp
+extern std::atomic<uint64_t> g_dmaWorkerWaitNs;                    // ps2_memory.cpp
+namespace ps2x::iop::detail
+{
+    extern std::atomic<uint64_t> g_spu2DroppedFrames; // ps2xIOP iop_spu2.cpp: sound made ahead of the host, dropped
+}
 // Game-thread time waiting for the GS worker to take its packets.
 std::atomic<uint64_t> g_gsSyncWaitNs{0};
 
@@ -1248,13 +1286,22 @@ namespace
 
     GsAsyncWorker g_gsAsync;
 
+    // The memory whose DMA worker orders display writes and syncs (set at init).
+    PS2Memory *g_dmaOrderMemory = nullptr;
+
     void gsAsyncDisplayWrite(uint32_t regOffset, uint64_t value, uint64_t vsyncTick)
     {
-        g_gsAsync.submitDisplayWrite(regOffset, value, vsyncTick);
+        // Behind the VIF1/GIF transfers started before it, then behind the drawing.
+        if (g_dmaOrderMemory && g_dmaOrderMemory->dmaWorkerActive())
+            g_dmaOrderMemory->queueOrderedDisplayWrite(regOffset, value, vsyncTick);
+        else
+            g_gsAsync.submitDisplayWrite(regOffset, value, vsyncTick);
     }
 
     void gsAsyncSync()
     {
+        if (g_dmaOrderMemory)
+            g_dmaOrderMemory->waitDmaWorkerIdle(); // its transfers reach the GS first
         const auto start = std::chrono::steady_clock::now();
         g_gsAsync.sync();
         g_gsSyncWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1267,6 +1314,7 @@ PS2Runtime::PS2Runtime()
 {
     m_iopHost = std::make_unique<PS2IopHostAdapter>(*this);
     m_iopSubsystem = std::make_unique<ps2x::iop::IopSubsystem>(*m_iopHost);
+    s_soundIop.store(m_iopSubsystem.get(), std::memory_order_release);
 
     m_eeScheduler = std::make_unique<EeScheduler>(*this);
 
@@ -1315,6 +1363,7 @@ PS2Runtime::~PS2Runtime()
     try
     {
         requestStop();
+        s_soundIop.store(nullptr, std::memory_order_release);
         m_iopSubsystem.reset();
         m_iopHost.reset();
 #if defined(PLATFORM_VITA)
@@ -1470,6 +1519,21 @@ bool PS2Runtime::syncCoreSubsystems()
             g_gsAsync.start(&m_gs);
             g_ps2GsSyncHook = &gsAsyncSync;
             g_ps2GsDisplayWriteHook = &gsAsyncDisplayWrite;
+            // VIF1/GIF DMA on its own thread (PS2Memory's DMA worker), started at the first transfer.
+            g_dmaOrderMemory = &m_memory;
+            m_memory.setDmaWorkerHooks(
+                [this]()
+                {
+                    if (m_eeScheduler)
+                        m_eeScheduler->postEvent(EeEvent{EeEventType::Dmac, 0u, 0u});
+                },
+                [](uint32_t regOffset, uint64_t value, uint64_t vsyncTick)
+                { g_gsAsync.submitDisplayWrite(regOffset, value, vsyncTick); },
+                [this]() -> uint32_t
+                {
+                    R5900Context *context = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+                    return (context ? context : &m_cpuContext)->vu0_fbrst;
+                });
         }
     }
     m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
@@ -1480,42 +1544,46 @@ bool PS2Runtime::syncCoreSubsystems()
                                             m_gs.processGIFPacket(data, size);
                                     });
     m_memory.setGifArbiter(&m_gifArbiter);
+    // On the DMA worker the game's CPU context is not ours to touch: the D/T bit
+    // enables come from the transfer's start, and VPU-STAT is left alone.
     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
                                  {
-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
-                                     if (!cpuContext)
+                                     const bool onWorker = m_memory.onDmaWorkerThread();
+                                     R5900Context *cpuContext = onWorker ? nullptr : (m_eeScheduler ? m_eeScheduler->currentContext() : nullptr);
+                                     if (!cpuContext && !onWorker)
                                      {
                                          cpuContext = &m_cpuContext;
                                      }
-                                     m_vu1.state().dBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
-                                     m_vu1.state().tBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                     const uint32_t fbrst = onWorker ? m_memory.dmaWorkerFbrst() : cpuContext->vu0_fbrst;
+                                     m_vu1.state().dBitEnabled = (fbrst & (1u << 10)) != 0u;
+                                     m_vu1.state().tBitEnabled = (fbrst & (1u << 11)) != 0u;
                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, startPC, top, itop, 65536);
-                                     cpuContext->vu0_vpu_stat =
-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+                                     if (cpuContext)
+                                         cpuContext->vu0_vpu_stat =
+                                             (cpuContext->vu0_vpu_stat & ~0x0600u) |
+                                             (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+                                             (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
     m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
                                  {
-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
-                                     if (!cpuContext)
+                                     const bool onWorker = m_memory.onDmaWorkerThread();
+                                     R5900Context *cpuContext = onWorker ? nullptr : (m_eeScheduler ? m_eeScheduler->currentContext() : nullptr);
+                                     if (!cpuContext && !onWorker)
                                      {
                                          cpuContext = &m_cpuContext;
                                      }
-                                     m_vu1.state().dBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
-                                     m_vu1.state().tBitEnabled =
-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                     const uint32_t fbrst = onWorker ? m_memory.dmaWorkerFbrst() : cpuContext->vu0_fbrst;
+                                     m_vu1.state().dBitEnabled = (fbrst & (1u << 10)) != 0u;
+                                     m_vu1.state().tBitEnabled = (fbrst & (1u << 11)) != 0u;
                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                   m_gs, &m_memory, top, itop, 65536);
-                                     cpuContext->vu0_vpu_stat =
-                                         (cpuContext->vu0_vpu_stat & ~0x0600u) |
-                                         (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
-                                         (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+                                     if (cpuContext)
+                                         cpuContext->vu0_vpu_stat =
+                                             (cpuContext->vu0_vpu_stat & ~0x0600u) |
+                                             (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+                                             (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
     resetIop();
     m_vu0.reset();
     m_vu1.reset();
@@ -1556,6 +1624,9 @@ bool PS2Runtime::initialize(const char *title)
         SetConfigFlags(FLAG_WINDOW_RESIZABLE | (s_hostVsync ? FLAG_VSYNC_HINT : 0u));
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
         InitAudioDevice();
+        // PS2X_MUTE=1: silent (test runs), the sound path still runs and is measured.
+        if (const char *mute = std::getenv("PS2X_MUTE"); mute && mute[0] == '1')
+            SetMasterVolume(0.0f);
         m_audioBackend.setAudioReady(IsAudioDeviceReady());
         openSpu2Stream();
 #endif
@@ -3933,6 +4004,27 @@ void PS2Runtime::run()
                               << " t=" << now << std::endl;
                 }
             }
+            // Freeze watchdog: no game frame for 4 s (vsyncs go on, so the stall
+            // watchdog above does not see it): ask the game thread for a report.
+            {
+                static uint64_t s_lastFlips = 0u;
+                static double s_lastFlipChange = 0.0;
+                static bool s_reported = false;
+                const uint64_t flips = g_gameFlipsTotal.load(std::memory_order_relaxed);
+                const double now = ps2xHostSeconds();
+                if (flips != s_lastFlips || s_lastFlipChange == 0.0)
+                {
+                    s_lastFlips = flips;
+                    s_lastFlipChange = now;
+                    s_reported = false;
+                }
+                else if (!s_reported && now > 30.0 && now - s_lastFlipChange >= 4.0)
+                {
+                    s_reported = true;
+                    std::cerr << "[freeze] no game frame for " << (now - s_lastFlipChange) << " s (t=" << now << ")" << std::endl;
+                    g_freezeReportRequested.store(true, std::memory_order_relaxed);
+                }
+            }
             // Every 2 s of host time (the window loop runs at the display's rate).
             static double s_lastTickLog = 0.0;
             if (const double tickNow = ps2xHostSeconds(); tickNow - s_lastTickLog >= 2.0)
@@ -4006,12 +4098,12 @@ void PS2Runtime::run()
                 const double windowNs = (now - s_perfStart) * 1e9;
                 const uint64_t presentFlushes = g_gsPresentFlushes.exchange(0u);
                 const uint64_t presentClean = g_gsPresentClean.exchange(0u);
-                char line[480];
+                char line[560];
                 std::snprintf(line, sizeof(line),
                               "[perf] t=%.1f speed=%.1f%% gameframes=%llu shown=%llu vsyncs=%llu skipped=%llu maxgap=%.0fms loops=%llu loopmax=%.0fms "
                               "getframe=%.1f/%.0fms drew=%llu/%llu aa1=%llu "
-                              "sound q=%.0fms min=%.0fms gaps=%llu silent=%.0fms pitch=%+.1f..%+.1f%% dropped=%.0fms iopahead=%.1fms "
-                              "ee vif1=%.0f%% gswait=%.0f%% paced=%.0f%% idle=%.0f%%",
+                              "sound q=%.0fms min=%.0fms gaps=%llu silent=%.0fms pitch=%+.1f..%+.1f%% dropped=%.0fms spu2drop=%.0fms iopahead=%.1fms "
+                              "ee vif1=%.0f%% gswait=%.0f%% paced=%.0f%% idle=%.0f%% vu1wait=%.0f%%",
                               now, speed,
                               static_cast<unsigned long long>(gameFlips),
                               static_cast<unsigned long long>(stats.framesShown),
@@ -4028,11 +4120,13 @@ void PS2Runtime::run()
                               static_cast<unsigned long long>(under), silent / 48.0,
                               rMin == INT32_MAX ? 0.0 : rMin / 1e4, rMax == INT32_MIN ? 0.0 : rMax / 1e4,
                               dropped / 48.0,
+                              static_cast<double>(ps2x::iop::detail::g_spu2DroppedFrames.exchange(0u)) / 48.0,
                               static_cast<double>(m_iopSubsystem->iopLeadCycles()) / 36864.0,
                               static_cast<double>(g_vif1Ns.exchange(0u)) / windowNs * 100.0,
                               static_cast<double>(g_gsSyncWaitNs.exchange(0u)) / windowNs * 100.0,
                               static_cast<double>(g_eeVblankWaitNs.exchange(0u)) / windowNs * 100.0,
-                              static_cast<double>(g_eeIdleWaitNs.exchange(0u)) / windowNs * 100.0);
+                              static_cast<double>(g_eeIdleWaitNs.exchange(0u)) / windowNs * 100.0,
+                              static_cast<double>(g_dmaWorkerWaitNs.exchange(0u)) / windowNs * 100.0);
                 std::cerr << line << std::endl;
                 s_perfStart = now;
                 s_perfVsync = vsyncNow;
@@ -4174,8 +4268,10 @@ void PS2Runtime::run()
     {
         gameThread.join();
     }
+    m_memory.stopDmaWorker(); // it feeds the GS worker: stop it first
     g_ps2GsSyncHook = nullptr;
     g_ps2GsDisplayWriteHook = nullptr;
+    g_dmaOrderMemory = nullptr;
     g_gsAsync.stop();
 
     if (m_debugUiInitialized && m_debugUiShutdownCallback)

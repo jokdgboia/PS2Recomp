@@ -1,7 +1,10 @@
 #include "iop_spu2.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace ps2x::iop::detail
@@ -12,6 +15,10 @@ namespace ps2x::iop::detail
         constexpr size_t kOutputFrames = 48000u;      // ring capacity: 1 s
         constexpr size_t kMaxQueuedFrames = 9600u;    // keep at most 0.2 s queued for the host
         constexpr uint64_t kMaxCatchUpSamples = 48000u;
+        // Auto-DMA PCM blocks: 512 bytes (256 samples) of the left channel,
+        // then 512 of the right.
+        constexpr uint32_t kPcmBlockBytes = 1024u;
+        constexpr uint32_t kPcmBlockFrames = 256u;
 
         // ADPCM prediction filters (coefficients / 64).
         constexpr int32_t kFilterA[5] = {0, 60, 115, 98, 122};
@@ -75,6 +82,10 @@ namespace ps2x::iop::detail
         }
     }
 
+    // Sound frames the SPU2 made faster than the host plays them, and dropped
+    // (reported by the runtime's [perf] line).
+    std::atomic<uint64_t> g_spu2DroppedFrames{0};
+
     IopSpu2::IopSpu2()
         : m_ram(kRamWords, 0u),
           m_output(kOutputFrames * 2u, 0)
@@ -91,6 +102,10 @@ namespace ps2x::iop::detail
         m_irqPending = false;
         m_cycle = 0u;
         m_started = false;
+        {
+            std::lock_guard<std::mutex> pcmLock(m_pcmMutex);
+            m_pcm = {};
+        }
         std::lock_guard<std::mutex> lock(m_outputMutex);
         m_outputRead = 0u;
         m_outputCount = 0u;
@@ -511,6 +526,8 @@ namespace ps2x::iop::detail
                 if ((core.vmixr & bit) != 0u)
                     coreRight += (sample * volumeOf(voice.volR)) >> 15;
             }
+            if (m_pcm[c].active)
+                mixPcmInput(m_pcm[c], coreLeft, coreRight);
             left += (coreLeft * volumeOf(core.mvolL)) >> 15;
             right += (coreRight * volumeOf(core.mvolR)) >> 15;
         }
@@ -536,6 +553,7 @@ namespace ps2x::iop::detail
             samples = kMaxCatchUpSamples;
 
         m_batch.resize(static_cast<size_t>(samples) * 2u);
+        std::unique_lock<std::mutex> pcmLock(m_pcmMutex); // the PCM inputs, for this batch
         for (uint64_t i = 0; i < samples; ++i)
         {
             int32_t left = 0;
@@ -544,6 +562,7 @@ namespace ps2x::iop::detail
             m_batch[static_cast<size_t>(i) * 2u] = static_cast<int16_t>(left);
             m_batch[static_cast<size_t>(i) * 2u + 1u] = static_cast<int16_t>(right);
         }
+        pcmLock.unlock();
         {
             std::lock_guard<std::mutex> lock(m_outputMutex);
             const size_t frames = m_batch.size() / 2u;
@@ -561,10 +580,19 @@ namespace ps2x::iop::detail
             }
             // The host plays in real time; drop the oldest sound rather than
             // let latency build up when the game runs ahead of it.
+            size_t trimmed = 0u;
             while (m_outputCount > kMaxQueuedFrames)
             {
                 m_outputRead = (m_outputRead + 1u) % kOutputFrames;
                 --m_outputCount;
+                ++trimmed;
+            }
+            if (trimmed != 0u)
+            {
+                g_spu2DroppedFrames.fetch_add(trimmed, std::memory_order_relaxed);
+                static uint32_t s_reported = 0u;
+                if (trimmed >= 2400u && s_reported++ < 20u) // 50 ms or more at once
+                    std::fprintf(stderr, "[spu2] dropped %zu ms of sound made ahead of the host\n", trimmed / 48u);
             }
         }
         {
@@ -606,6 +634,127 @@ namespace ps2x::iop::detail
         m_outputRead = (m_outputRead + frames) % kOutputFrames;
         m_outputCount -= frames;
         return frames;
+    }
+
+    void IopSpu2::attachIopRam(const uint8_t *ram, uint32_t size) noexcept
+    {
+        std::lock_guard<std::mutex> lock(m_pcmMutex);
+        m_iopRam = ram;
+        m_iopRamSize = size;
+    }
+
+    void IopSpu2::startPcmInput(int core, uint32_t address, uint32_t size, uint32_t startOffset, bool loop)
+    {
+        std::lock_guard<std::mutex> lock(m_pcmMutex);
+        PcmInput &input = m_pcm[core & 1];
+        input = {};
+        input.address = address;
+        input.size = size & ~3u;
+        input.loop = loop;
+        // A start offset counts in bytes of the block layout.
+        const uint32_t start = (startOffset < input.size) ? startOffset : 0u;
+        input.frame = (start / kPcmBlockBytes) * kPcmBlockFrames + (start % kPcmBlockBytes) / 2u % kPcmBlockFrames;
+        input.active = m_iopRam != nullptr && input.size >= 4u;
+        static uint32_t s_logged = 0u;
+        if (s_logged++ < 16u)
+            std::fprintf(stderr, "[spu2:pcm] start core=%d iop=0x%06x size=0x%x from=0x%x loop=%d\n", core & 1,
+                         address, size, start, loop ? 1 : 0);
+    }
+
+    uint32_t IopSpu2::pcmStatusOf(const PcmInput &input)
+    {
+        // The DMA has fetched the block being played: report its start.
+        const uint32_t offset = (input.frame / kPcmBlockFrames) * kPcmBlockBytes;
+        const uint32_t bank = (input.loop && input.size >= 1024u && offset >= input.size / 2u) ? 1u : 0u;
+        return (bank << 24u) | ((input.address + offset) & 0x00FFFFFFu);
+    }
+
+    uint32_t IopSpu2::pcmInputStatus(int core)
+    {
+        std::lock_guard<std::mutex> lock(m_pcmMutex);
+        return pcmStatusOf(m_pcm[core & 1]);
+    }
+
+    uint32_t IopSpu2::stopPcmInput(int core)
+    {
+        std::lock_guard<std::mutex> lock(m_pcmMutex);
+        PcmInput &input = m_pcm[core & 1];
+        const uint32_t status = pcmStatusOf(input);
+        if (input.active)
+        {
+            static uint32_t s_logged = 0u;
+            if (s_logged++ < 16u)
+                std::fprintf(stderr, "[spu2:pcm] stop core=%d at=0x%06x\n", core & 1, status & 0x00FFFFFFu);
+        }
+        input = {};
+        return status;
+    }
+
+    void IopSpu2::mixPcmInput(PcmInput &input, int32_t &left, int32_t &right)
+    {
+        const uint32_t frames = input.size / 4u; // two bytes left, two right
+        const uint32_t block = input.frame / kPcmBlockFrames;
+        const uint32_t at = input.address + block * kPcmBlockBytes + (input.frame % kPcmBlockFrames) * 2u;
+        if (frames == 0u || !m_iopRam || static_cast<uint64_t>(at) + kPcmBlockBytes / 2u + 2u > m_iopRamSize)
+        {
+            input.active = false;
+            return;
+        }
+        int16_t sampleLeft = 0;
+        int16_t sampleRight = 0;
+        std::memcpy(&sampleLeft, m_iopRam + at, sizeof(sampleLeft));
+        std::memcpy(&sampleRight, m_iopRam + at + kPcmBlockBytes / 2u, sizeof(sampleRight));
+        left += sampleLeft;
+        right += sampleRight;
+        // Diagnostic: the stream's level every 2 s of sound (peak, RMS and
+        // full-scale samples: noise from wrong data has an RMS near 18000).
+        static uint32_t s_peak = 0u;
+        static uint32_t s_count = 0u;
+        static uint32_t s_clipped = 0u;
+        static uint32_t s_reports = 0u;
+        static double s_squares = 0.0;
+        static double s_leftSquares = 0.0;
+        static double s_leftLag = 0.0;
+        static int32_t s_previousLeft = 0;
+        s_leftSquares += static_cast<double>(sampleLeft) * sampleLeft;
+        s_leftLag += static_cast<double>(sampleLeft) * s_previousLeft; // ~1 for sound, ~0 for noise
+        s_previousLeft = sampleLeft;
+        const uint32_t level = static_cast<uint32_t>(std::max(std::abs(int32_t{sampleLeft}), std::abs(int32_t{sampleRight})));
+        s_peak = std::max(s_peak, level);
+        s_clipped += level >= 32767u ? 1u : 0u;
+        s_squares += static_cast<double>(sampleLeft) * sampleLeft + static_cast<double>(sampleRight) * sampleRight;
+        if (++s_count >= 96000u)
+        {
+            if (s_reports == 10u)
+            {
+                // Diagnostic (PS2X_PCM_DUMP=file): the whole buffer and the frame being played,
+                // to compare with the movie file's sound.
+                if (const char *path = std::getenv("PS2X_PCM_DUMP"))
+                {
+                    if (FILE *file = std::fopen(path, "wb"))
+                    {
+                        std::fwrite(m_iopRam + input.address, 1, input.size, file);
+                        std::fclose(file);
+                        std::fprintf(stderr, "[spu2:pcm] dumped 0x%x bytes, playing frame %u\n", input.size, input.frame);
+                    }
+                }
+            }
+            if (s_reports++ < 60u)
+                std::fprintf(stderr, "[spu2:pcm] 2 s played, peak=%u rms=%.0f clipped=%u smooth=%.2f at=0x%06x\n", s_peak,
+                             std::sqrt(s_squares / (2.0 * s_count)), s_clipped,
+                             s_leftSquares > 0.0 ? s_leftLag / s_leftSquares : 0.0, at);
+            s_peak = 0u;
+            s_count = 0u;
+            s_clipped = 0u;
+            s_squares = 0.0;
+            s_leftSquares = 0.0;
+            s_leftLag = 0.0;
+        }
+        if (++input.frame >= frames)
+        {
+            input.frame = 0u;
+            input.active = input.loop;
+        }
     }
 
     void IopSpu2::dmaWrite(int core, const uint8_t *data, uint32_t bytes)

@@ -50,6 +50,10 @@ namespace ps2x::iop::detail
         [[nodiscard]] std::string describeThreads() const;
         // Interleaved 48 kHz stereo frames mixed by the emulated SPU2.
         size_t takeAudioSamples(int16_t *out, size_t maxFrames);
+        // The SPU2's auto-DMA PCM input (sceSdBlockTrans; see IopSpu2).
+        void startPcmInput(int core, uint32_t address, uint32_t size, uint32_t startOffset, bool loop);
+        [[nodiscard]] uint32_t pcmInputStatus(int core);
+        uint32_t stopPcmInput(int core);
         [[nodiscard]] uint32_t rpcServerCount() const noexcept;
 
     private:

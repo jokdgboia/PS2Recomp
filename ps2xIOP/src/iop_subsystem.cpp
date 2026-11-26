@@ -186,6 +186,21 @@ namespace ps2x::iop
         return m_impl->emulator.takeAudioSamples(out, maxFrames);
     }
 
+    void IopSubsystem::startPcmInput(int core, uint32_t address, uint32_t size, uint32_t startOffset, bool loop)
+    {
+        m_impl->emulator.startPcmInput(core, address, size, startOffset, loop);
+    }
+
+    uint32_t IopSubsystem::pcmInputStatus(int core)
+    {
+        return m_impl->emulator.pcmInputStatus(core);
+    }
+
+    uint32_t IopSubsystem::stopPcmInput(int core)
+    {
+        return m_impl->emulator.stopPcmInput(core);
+    }
+
     RpcAbi IopSubsystem::selectRpcAbi(const RpcAbiRequest &request) const
     {
         for (const auto &service : m_impl->coreServices)

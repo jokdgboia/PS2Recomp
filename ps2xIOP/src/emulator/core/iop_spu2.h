@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -8,13 +9,17 @@
 
 namespace ps2x::iop::detail
 {
+    // Sound frames the SPU2 made ahead of the host and dropped (iop_spu2.cpp).
+    extern std::atomic<uint64_t> g_spu2DroppedFrames;
+
     // The PS2 sound processor (SPU2), at register level, so interpreted IOP
     // sound drivers (libsd, Manhunt's MultiStream and sample manager) run as
     // they do on hardware: two cores of 24 ADPCM voices sharing 2 MB of sound
     // RAM, key on/off, ADSR envelopes, loop and end flags, the IRQ address
     // interrupt and DMA transfers into sound RAM. Mixes 48 kHz stereo for the
     // host. Not emulated yet: reverb, noise, pitch modulation, volume sweeps
-    // (treated as full volume) and auto-DMA PCM input.
+    // (treated as full volume). Auto-DMA PCM input (movie sound) is started
+    // from the EE's sceSdRemote stand-in, not from ADMAS writes.
     class IopSpu2
     {
     public:
@@ -47,7 +52,30 @@ namespace ps2x::iop::detail
         // Interleaved stereo frames for the host's audio output.
         size_t takeSamples(int16_t *out, size_t maxFrames);
 
+        // Auto-DMA PCM input, as libsd's sceSdBlockTrans sets it up (movie
+        // sound): 48 kHz 16-bit stereo read from IOP RAM in 1 KB blocks
+        // (512 bytes of left samples, then 512 of right), looping over a
+        // buffer the game refills one half at a time. Its position moves with
+        // the sound produced, so the game refills on the PS2's schedule.
+        void attachIopRam(const uint8_t *ram, uint32_t size) noexcept;
+        void startPcmInput(int core, uint32_t address, uint32_t size, uint32_t startOffset, bool loop);
+        // The IOP address reached (bits 0..23) and, looping, the half being
+        // played (bit 24), as sceSdBlockTransStatus reports them.
+        [[nodiscard]] uint32_t pcmInputStatus(int core);
+        uint32_t stopPcmInput(int core);
+
     private:
+        struct PcmInput
+        {
+            bool active = false;
+            bool loop = false;
+            uint32_t address = 0; // IOP address of the buffer
+            uint32_t size = 0;    // bytes
+            uint32_t frame = 0;   // stereo frames played from the buffer's start
+        };
+        void mixPcmInput(PcmInput &input, int32_t &left, int32_t &right);
+        [[nodiscard]] static uint32_t pcmStatusOf(const PcmInput &input);
+
         enum class Phase : uint8_t
         {
             Off,
@@ -113,6 +141,12 @@ namespace ps2x::iop::detail
         bool m_irqPending = false;
         uint64_t m_cycle = 0;
         bool m_started = false;
+
+        // PCM input: started and polled from the EE's sound calls, mixed here.
+        std::mutex m_pcmMutex;
+        std::array<PcmInput, 2> m_pcm{};
+        const uint8_t *m_iopRam = nullptr;
+        uint32_t m_iopRamSize = 0;
 
         std::mutex m_outputMutex;
         std::vector<int16_t> m_output; // ring of interleaved stereo frames
