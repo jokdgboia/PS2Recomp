@@ -725,8 +725,17 @@ void EeScheduler::postEvent(EeEvent event)
     m_eventCv.notify_one();
 }
 
+// Diagnostic counts for the [perf] line: checkpoints from generated loops
+// (32 cycles each) and from guest calls (8 each). Written only here.
+std::atomic<uint64_t> g_eeLoopCheckpoints{0u};
+std::atomic<uint64_t> g_eeCallCheckpoints{0u};
+
 bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 {
+    if (cycles == kGeneratedCheckpointCycles)
+        g_eeLoopCheckpoints.store(g_eeLoopCheckpoints.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+    else if (cycles == kGuestDispatchCycles)
+        g_eeCallCheckpoints.store(g_eeCallCheckpoints.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
     accountCycles(cycles);
 
     // An idle loop that spins inside its generated function checks in here
