@@ -471,8 +471,7 @@ public:
     uint64_t m_dmaJobsQueued = 0u;
     uint64_t m_dmaJobsDone = 0u;
     uint64_t m_dmaQueuedBytes = 0u;
-    uint32_t m_dmaPendingDisplay = 0u;
-    uint64_t m_dmaForwardedDisplayTick = 0u;
+    std::deque<uint64_t> m_dmaPendingDisplayTicks; // vsync of each display write the worker has not forwarded
     std::array<uint32_t, 3> m_dmaOutstanding{};
     std::vector<uint32_t> m_dmaFinishedCauses;
     bool m_dmaWorkerStop = false;

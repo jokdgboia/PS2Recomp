@@ -1,3 +1,4 @@
+#include "runtime/ps2_framelog.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_address.h"
 #include "runtime/gs/gs_frontend.h"
@@ -2844,6 +2845,10 @@ void PS2Memory::dmaWorkerLoop()
             m_dmaJobs.pop_front();
         }
 
+        const auto jobStart = g_frameLogOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (g_frameLogOn)
+            ps2xFrameLog('S', static_cast<int64_t>(job.data.size()),
+                         job.kind == DmaJob::Kind::Gif ? 0 : (job.kind == DmaJob::Kind::Vif1 ? 1 : 2));
         switch (job.kind)
         {
         case DmaJob::Kind::Gif:
@@ -2866,6 +2871,9 @@ void PS2Memory::dmaWorkerLoop()
         }
         if (job.completesCause >= 0 && m_gifArbiter)
             m_gifArbiter->drain();
+        if (g_frameLogOn)
+            ps2xFrameLog('E', std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - jobStart).count(),
+                         job.completesCause);
 
         bool finished = false;
         {
@@ -2874,8 +2882,8 @@ void PS2Memory::dmaWorkerLoop()
             m_dmaQueuedBytes -= job.data.size();
             if (job.kind == DmaJob::Kind::Display)
             {
-                --m_dmaPendingDisplay;
-                m_dmaForwardedDisplayTick = job.vsyncTick;
+                if (!m_dmaPendingDisplayTicks.empty())
+                    m_dmaPendingDisplayTicks.pop_front(); // forwarded in queue order
             }
             if (job.completesCause >= 0)
             {
@@ -2931,6 +2939,14 @@ void PS2Memory::enqueueDmaJobs(std::vector<DmaJob> &jobs)
     uint64_t bytes = 0u;
     for (const DmaJob &job : jobs)
         bytes += job.data.size();
+    if (g_frameLogOn)
+    {
+        int64_t cause = -1;
+        for (const DmaJob &job : jobs)
+            if (job.completesCause >= 0)
+                cause = job.completesCause;
+        ps2xFrameLog('K', static_cast<int64_t>(bytes), cause, static_cast<int64_t>(gs_regs.vsyncTick.load(std::memory_order_relaxed)));
+    }
     {
         std::unique_lock<std::mutex> lock(m_dmaWorkerMutex);
         // Back-pressure: at most ~64 MB of transfers waiting.
@@ -2967,6 +2983,8 @@ void PS2Memory::applyDmaWorkerCompletions()
         if (m_dmaFinishedCauses.empty())
             return;
         finished.swap(m_dmaFinishedCauses);
+        if (g_frameLogOn)
+            ps2xFrameLog('A', static_cast<int64_t>(finished.size()));
         for (uint32_t cause : finished)
             if (cause < 3u && m_dmaOutstanding[cause] > 0u)
                 --m_dmaOutstanding[cause];
@@ -3004,9 +3022,11 @@ void PS2Memory::waitDmaWorkerIdle() const
         return;
     const auto start = std::chrono::steady_clock::now();
     m_dmaWorkerProgress.wait(lock, [&]() { return m_dmaWorkerStop || m_dmaJobsDone >= target; });
-    g_dmaWorkerWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                    std::chrono::steady_clock::now() - start).count()),
+    const auto waited = std::chrono::steady_clock::now() - start;
+    g_dmaWorkerWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count()),
                                 std::memory_order_relaxed);
+    if (g_frameLogOn)
+        ps2xFrameLog('W', std::chrono::duration_cast<std::chrono::microseconds>(waited).count());
 }
 
 void PS2Memory::queueOrderedDisplayWrite(uint32_t regOffset, uint64_t value, uint64_t vsyncTick)
@@ -3020,13 +3040,17 @@ void PS2Memory::queueOrderedDisplayWrite(uint32_t regOffset, uint64_t value, uin
     {
         std::unique_lock<std::mutex> lock(m_dmaWorkerMutex);
         // Bounded lag: the game may run at most two vblanks ahead of the
-        // transfers (and drawing) that come before its display changes.
-        if (m_dmaPendingDisplay != 0u && vsyncTick > m_dmaForwardedDisplayTick + 2u)
+        // transfers (and drawing) that come before its display changes: wait
+        // while a display write from more than two vblanks ago is still queued.
+        // (Not "two vblanks after the last one forwarded": then the second
+        // register write of every flip after a 3-vblank frame waited for the
+        // whole frame's VU1 work.)
+        const auto lagging = [&]()
+        { return !m_dmaPendingDisplayTicks.empty() && vsyncTick > m_dmaPendingDisplayTicks.front() + 2u; };
+        if (lagging())
         {
             const auto start = std::chrono::steady_clock::now();
-            m_dmaWorkerProgress.wait(lock, [&]()
-                                     { return m_dmaWorkerStop || m_dmaPendingDisplay == 0u ||
-                                              vsyncTick <= m_dmaForwardedDisplayTick + 2u; });
+            m_dmaWorkerProgress.wait(lock, [&]() { return m_dmaWorkerStop || !lagging(); });
             g_dmaWorkerWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                             std::chrono::steady_clock::now() - start).count()),
                                         std::memory_order_relaxed);
@@ -3036,7 +3060,7 @@ void PS2Memory::queueOrderedDisplayWrite(uint32_t regOffset, uint64_t value, uin
         job.regOffset = regOffset;
         job.value = value;
         job.vsyncTick = vsyncTick;
-        ++m_dmaPendingDisplay;
+        m_dmaPendingDisplayTicks.push_back(vsyncTick);
         m_dmaJobs.push_back(std::move(job));
         ++m_dmaJobsQueued;
     }
