@@ -768,7 +768,7 @@ void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
             return false;
         // These diagnostics look at each draw as it happens.
         return !(std::getenv("PS2X_GSLOAD") || std::getenv("PS2X_TBPTRACE") || std::getenv("PS2X_TEXDUMP") ||
-                 std::getenv("PS2X_PROBE"));
+                 std::getenv("PS2X_PROBE") || std::getenv("PS2X_FRAMEDUMP"));
     }();
     if (s_batching && TryDeferUnlocked(batch))
         return;
@@ -1410,6 +1410,80 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
     const auto drawStart = s_gsLoad ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     DrawPrimitiveCore(batch);
+
+    // PS2X_FRAMEDUMP=seconds: from that host time, for 0.1 s (about three game
+    // frames), every draw in order; consecutive draws with the same state on
+    // one line (how many, their bounding box). Shows how a frame is composed:
+    // which buffers are drawn into and read as textures, with which blending.
+    {
+        static const double s_dumpAt = []()
+        {
+            const char *text = std::getenv("PS2X_FRAMEDUMP");
+            return text ? std::strtod(text, nullptr) : -1.0;
+        }();
+        struct DumpRun
+        {
+            std::string key;
+            uint32_t count = 0;
+            float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+        };
+        static DumpRun s_run;
+        static bool s_dumpDone = false;
+        if (s_dumpAt >= 0.0 && !s_dumpDone)
+        {
+            const double now = ps2xHostSeconds();
+            const auto flushRun = []()
+            {
+                if (s_run.count != 0u)
+                    std::fprintf(stderr, "[framedump] %s n=%u box=%.0f,%.0f-%.0f,%.0f\n", s_run.key.c_str(), s_run.count,
+                                 s_run.x0, s_run.y0, s_run.x1, s_run.y1);
+                s_run = DumpRun{};
+            };
+            if (now >= s_dumpAt + 0.1)
+            {
+                flushRun();
+                s_dumpDone = true;
+            }
+            else if (now >= s_dumpAt)
+            {
+                const GSContext &c = state.context;
+                const uint64_t a = c.alpha;
+                const uint64_t t = c.test;
+                char key[400];
+                std::snprintf(key, sizeof(key),
+                              "type=%u fb=%u/%u/%02x msk=%08x z=%u/%02x/%s ztst=%u ate=%u atst=%u aref=%u afail=%u date=%u "
+                              "tme=%u tex=%u/%u/%02x %ux%u tfx=%u tcc=%u clut=%u/%02x lin=%u fst=%u "
+                              "abe=%u blend=%u%u%u%u/fix%u fge=%u iip=%u sc=%u,%u-%u,%u",
+                              static_cast<unsigned>(state.prim.type), c.frame.fbp, c.frame.fbw, c.frame.psm, c.frame.fbmsk,
+                              c.zbuf.zbp, c.zbuf.psm, c.zbuf.zmask ? "ro" : "rw", static_cast<unsigned>((t >> 17) & 3u),
+                              static_cast<unsigned>(t & 1u), static_cast<unsigned>((t >> 1) & 7u),
+                              static_cast<unsigned>((t >> 4) & 0xFFu), static_cast<unsigned>((t >> 12) & 3u),
+                              static_cast<unsigned>((t >> 14) & 1u),
+                              state.prim.tme ? 1u : 0u, c.tex0.tbp0, c.tex0.tbw, c.tex0.psm, 1u << c.tex0.tw, 1u << c.tex0.th,
+                              c.tex0.tfx, c.tex0.tcc, c.tex0.cbp, c.tex0.cpsm, state.linearFilter ? 1u : 0u,
+                              state.prim.fst ? 1u : 0u, state.prim.abe ? 1u : 0u,
+                              static_cast<unsigned>(a & 3u), static_cast<unsigned>((a >> 2) & 3u),
+                              static_cast<unsigned>((a >> 4) & 3u), static_cast<unsigned>((a >> 6) & 3u),
+                              static_cast<unsigned>((a >> 32) & 0xFFu), state.prim.fge ? 1u : 0u, state.prim.iip ? 1u : 0u,
+                              c.scissor.x0, c.scissor.y0, c.scissor.x1, c.scissor.y1);
+                if (s_run.key != key)
+                {
+                    flushRun();
+                    s_run.key = key;
+                    s_run.x0 = s_run.y0 = 1e9f;
+                    s_run.x1 = s_run.y1 = -1e9f;
+                }
+                ++s_run.count;
+                for (uint32_t i = 0; i < batch.vertexCount; ++i)
+                {
+                    s_run.x0 = std::min(s_run.x0, batch.vertices[i].x);
+                    s_run.y0 = std::min(s_run.y0, batch.vertices[i].y);
+                    s_run.x1 = std::max(s_run.x1, batch.vertices[i].x);
+                    s_run.y1 = std::max(s_run.y1, batch.vertices[i].y);
+                }
+            }
+        }
+    }
 
     // PS2X_TBPTRACE=tbp,seconds: after that time, log the first 200 draws
     // that sample from that texture base and (with PS2X_UPLOADPROBE covering
