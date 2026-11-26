@@ -634,6 +634,10 @@ extern std::atomic<uint64_t> g_gameFlipsTotal;                     // EeSchedule
 extern std::atomic<bool> g_freezeReportRequested;                  // EeScheduler.cpp
 bool ps2xMpegPlaying();                                             // Kernel/Stubs/MPEG.cpp
 bool ps2xHotkeyPressed(const char *name);                           // ps2_pad.cpp (controls.txt)
+extern "C" int glfwJoystickPresent(int jid);                         // GLFW, inside raylib
+extern "C" int glfwJoystickIsGamepad(int jid);
+extern "C" const char *glfwGetJoystickName(int jid);
+extern "C" const char *glfwGetJoystickGUID(int jid);
 bool ps2xFullscreenAtStart();                                       // ps2_pad.cpp
 extern std::atomic<uint64_t> g_padLastReadVsync;                    // Stubs/Pad.cpp
 std::atomic<bool> g_callProfileRequest{false};
@@ -1695,6 +1699,25 @@ bool PS2Runtime::initialize(const char *title)
 #else
         SetConfigFlags(FLAG_WINDOW_RESIZABLE | (s_hostVsync ? FLAG_VSYNC_HINT : 0u));
         InitWindow(HOST_WINDOW_WIDTH, HOST_WINDOW_HEIGHT, title);
+        // Controllers: GLFW's id for a controller carries its firmware version,
+        // and the built-in database knows the Xbox Series controller (045e:0b13)
+        // only as firmware 5.01/5.05; with newer firmware (5.23 here) it was seen
+        // but every button read as up. Give all 5.x versions the same layout.
+        {
+            static const char *const kXboxSeriesMac =
+                "a:b0,b:b1,back:b10,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b12,leftshoulder:b6,"
+                "leftstick:b13,lefttrigger:a5,leftx:a0,lefty:a1,rightshoulder:b7,rightstick:b14,righttrigger:a4,"
+                "rightx:a2,righty:a3,start:b11,x:b3,y:b4,platform:Mac OS X,";
+            std::string mappings;
+            char line[512];
+            for (unsigned version = 0x0500u; version <= 0x05FFu; ++version)
+            {
+                std::snprintf(line, sizeof(line), "030000005e040000130b0000%02x%02x0000,Xbox Series Controller,%s\n",
+                              version & 0xFFu, version >> 8, kXboxSeriesMac);
+                mappings += line;
+            }
+            SetGamepadMappings(mappings.c_str());
+        }
         // controls.txt "fullscreen_at_start = yes" or PS2X_FULLSCREEN=1.
         if (const char *full = std::getenv("PS2X_FULLSCREEN"); ps2xFullscreenAtStart() || (full && full[0] == '1'))
         {
@@ -4445,6 +4468,30 @@ void PS2Runtime::run()
         static double s_smoothNoticeUntil = 0.0;
         // Save states: F5 saves, F9 loads (the game thread does it at a quiet
         // moment). PS2X_SAVESTATE_AT="save:SECONDS,load:SECONDS,..." for tests.
+        // Controllers: report each one once, with whether its layout is known.
+        {
+            static bool s_reported[4] = {false, false, false, false};
+            for (int pad = 0; pad < 4; ++pad)
+            {
+                const bool present = glfwJoystickPresent(pad) != 0;
+                if (present && !s_reported[pad])
+                {
+                    s_reported[pad] = true;
+                    const char *name = glfwGetJoystickName(pad);
+                    const char *guid = glfwGetJoystickGUID(pad);
+                    const bool mapped = glfwJoystickIsGamepad(pad) != 0;
+                    std::cerr << "[pad] controller " << pad << ": " << (name ? name : "?") << " (id " << (guid ? guid : "?")
+                              << ")" << (mapped ? (pad == 0 ? ", in use" : ", ready (only the first is used)")
+                                                : ", buttons unknown: not used (tell Claude its id)")
+                              << std::endl;
+                }
+                else if (!present && s_reported[pad])
+                {
+                    s_reported[pad] = false;
+                    std::cerr << "[pad] controller " << pad << " disconnected" << std::endl;
+                }
+            }
+        }
         if (ps2xHotkeyPressed("save_state"))
             g_saveStateRequest.store(1, std::memory_order_release);
         if (ps2xHotkeyPressed("load_state"))
