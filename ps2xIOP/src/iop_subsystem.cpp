@@ -186,6 +186,21 @@ namespace ps2x::iop
         return m_impl->emulator.takeAudioSamples(out, maxFrames);
     }
 
+    bool IopSubsystem::canSaveState(std::string &why) const
+    {
+        return m_impl->emulator.canSaveState(why);
+    }
+
+    void IopSubsystem::saveState(ps2x::savestate::Writer &w) const
+    {
+        m_impl->emulator.saveState(w);
+    }
+
+    void IopSubsystem::loadState(ps2x::savestate::Reader &r)
+    {
+        m_impl->emulator.loadState(r);
+    }
+
     void IopSubsystem::startPcmInput(int core, uint32_t address, uint32_t size, uint32_t startOffset, bool loop)
     {
         m_impl->emulator.startPcmInput(core, address, size, startOffset, loop);

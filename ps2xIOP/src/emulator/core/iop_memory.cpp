@@ -527,3 +527,69 @@ namespace ps2x::iop::detail
         return result;
     }
 }
+
+namespace ps2x::iop::detail
+{
+    // Save states: RAM, which bytes are owned, scratch, hardware registers,
+    // the heap's blocks and cursors, interrupt registers, a pending DMA start.
+    void IopMemory::saveState(ps2x::savestate::Writer &w) const
+    {
+        w.begin("IMEM");
+        w.podVector(m_ram);
+        w.podVector(m_owned);
+        w.podVector(m_scratch);
+        ps2x::savestate::writePodMap<uint32_t, uint32_t>(w, m_hardware);
+        w.u64(m_allocations.size());
+        for (const Allocation &block : m_allocations)
+        {
+            w.u32(block.address);
+            w.u32(block.size);
+        }
+        w.u32(m_heapCursor);
+        w.u32(m_moduleArenaEnd);
+        w.u32(m_interruptStatus);
+        w.u32(m_interruptMask);
+        w.u32(m_interruptControl);
+        w.boolean(m_dmaStart.has_value());
+        if (m_dmaStart)
+        {
+            w.i32(m_dmaStart->irq);
+            w.u64(m_dmaStart->delayCycles);
+        }
+        w.end();
+    }
+
+    void IopMemory::loadState(ps2x::savestate::Reader &r)
+    {
+        r.begin("IMEM");
+        // Same sizes as at boot, so pointers into RAM (the SPU2's) stay valid.
+        std::vector<uint8_t> ram;
+        r.podVector(ram);
+        if (ram.size() != m_ram.size())
+            throw ps2x::savestate::Error("savestate: IOP RAM size differs");
+        std::memcpy(m_ram.data(), ram.data(), ram.size());
+        r.podVector(m_owned);
+        r.podVector(m_scratch);
+        ps2x::savestate::readPodMap<uint32_t, uint32_t>(r, m_hardware);
+        m_allocations.resize(static_cast<size_t>(r.u64()));
+        for (Allocation &block : m_allocations)
+        {
+            block.address = r.u32();
+            block.size = r.u32();
+        }
+        m_heapCursor = r.u32();
+        m_moduleArenaEnd = r.u32();
+        m_interruptStatus = r.u32();
+        m_interruptMask = r.u32();
+        m_interruptControl = r.u32();
+        m_dmaStart.reset();
+        if (r.boolean())
+        {
+            DmaStart start{};
+            start.irq = r.i32();
+            start.delayCycles = r.u64();
+            m_dmaStart = start;
+        }
+        r.end();
+    }
+}

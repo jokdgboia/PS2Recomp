@@ -1,5 +1,8 @@
 #pragma once
 
+#include "ps2x/iop/savestate.h"
+#include <string>
+
 #include "iop_cpu.h"
 
 #include <cstddef>
@@ -69,6 +72,10 @@ namespace ps2x::iop::detail
 
         [[nodiscard]] size_t threadCount() const noexcept { return m_threads.size(); }
         [[nodiscard]] IopThread *currentThread() const noexcept { return m_currentThread; }
+
+        // Save states (ps2x/iop/savestate.h).
+        void saveState(ps2x::savestate::Writer &w) const;
+        void loadState(ps2x::savestate::Reader &r);
         // One line per thread (id, state, pc, ra, wait object, priority) for diagnostics.
         [[nodiscard]] std::string describeThreads() const;
         [[nodiscard]] IopThread *thread(int id) noexcept

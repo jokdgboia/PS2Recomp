@@ -1,5 +1,8 @@
 #pragma once
 
+#include "ps2x/iop/savestate.h"
+#include <string>
+
 #include <cstdint>
 #include <map>
 
@@ -18,6 +21,9 @@ namespace ps2x::iop::detail
         [[nodiscard]] bool dispatchImport(uint16_t ordinal, IopCpuState &cpu, IopGuestExecutor &executor);
         [[nodiscard]] bool dispatchInterrupt(int irq, IopGuestExecutor &executor) const;
 
+        // Save states (ps2x/iop/savestate.h).
+        void saveState(ps2x::savestate::Writer &w) const;
+        void loadState(ps2x::savestate::Reader &r);
     private:
         struct Handler
         {

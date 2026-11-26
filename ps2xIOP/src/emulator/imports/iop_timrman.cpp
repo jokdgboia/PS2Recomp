@@ -474,3 +474,24 @@ namespace ps2x::iop::detail
         return next;
     }
 }
+
+namespace ps2x::iop::detail
+{
+    void IopTimrman::saveState(ps2x::savestate::Writer &w) const
+    {
+        w.begin("ITMR");
+        w.pod(m_timers);
+        w.u32(m_holdMode);
+        w.end();
+    }
+
+    void IopTimrman::loadState(ps2x::savestate::Reader &r)
+    {
+        r.begin("ITMR");
+        r.pod(m_timers);
+        m_holdMode = r.u32();
+        m_servicing = false;
+        r.end();
+    }
+
+}

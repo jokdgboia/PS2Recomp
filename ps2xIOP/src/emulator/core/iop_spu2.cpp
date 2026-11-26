@@ -801,3 +801,46 @@ namespace ps2x::iop::detail
         source.tsa = (start + words) & kRamMask;
     }
 }
+
+namespace ps2x::iop::detail
+{
+    // Save states: sound RAM, both cores with their voices, the raw register
+    // file, the interrupt state, the clock and the PCM inputs. The output ring
+    // is emptied on load (the host starts again from silence).
+    void IopSpu2::saveState(ps2x::savestate::Writer &w)
+    {
+        std::lock_guard<std::mutex> pcmLock(m_pcmMutex);
+        w.begin("SPU2");
+        w.podVector(m_ram);
+        w.pod(m_cores);
+        w.pod(m_raw);
+        w.u32(m_irqInfo);
+        w.boolean(m_irqPending);
+        w.u64(m_cycle);
+        w.boolean(m_started);
+        w.pod(m_pcm);
+        w.end();
+    }
+
+    void IopSpu2::loadState(ps2x::savestate::Reader &r)
+    {
+        std::lock_guard<std::mutex> pcmLock(m_pcmMutex);
+        r.begin("SPU2");
+        std::vector<uint16_t> ram;
+        r.podVector(ram);
+        if (ram.size() != m_ram.size())
+            throw ps2x::savestate::Error("savestate: sound RAM size differs");
+        m_ram = std::move(ram);
+        r.pod(m_cores);
+        r.pod(m_raw);
+        m_irqInfo = static_cast<uint16_t>(r.u32());
+        m_irqPending = r.boolean();
+        m_cycle = r.u64();
+        m_started = r.boolean();
+        r.pod(m_pcm);
+        r.end();
+        std::lock_guard<std::mutex> lock(m_outputMutex);
+        m_outputRead = 0u;
+        m_outputCount = 0u;
+    }
+}

@@ -940,6 +940,96 @@ namespace ps2x::iop::detail
         return m_impl->spu2.takeSamples(out, maxFrames);
     }
 
+    bool IopEmulator::canSaveState(std::string &why) const
+    {
+        const Impl &i = *m_impl;
+        if (i.inScheduler || i.servicingSpu2 || i.servicingDmaInterrupts || i.servicingGuestCallbacks ||
+            i.callDepth != 0u || i.activeCpu != nullptr)
+        {
+            why = "the I/O processor is in the middle of running code";
+            return false;
+        }
+        return i.rpc.canSaveState(why);
+    }
+
+    void IopEmulator::saveState(ps2x::savestate::Writer &w) const
+    {
+        Impl &i = *m_impl;
+        w.begin("IOPE");
+        i.memory.saveState(w);
+        i.kernel.saveState(w);
+        i.rpc.saveState(w);
+        i.intrman.saveState(w);
+        i.timrman.saveState(w);
+        i.spu2.saveState(w);
+        w.u64(i.pendingDmaInterrupts.size());
+        for (const auto &[line, cycle] : i.pendingDmaInterrupts)
+        {
+            w.i32(line);
+            w.u64(cycle);
+        }
+        w.u64(i.pendingGuestCallbacks.size());
+        for (const auto &[cycle, callback] : i.pendingGuestCallbacks)
+        {
+            w.u64(cycle);
+            w.u32(callback.function);
+            w.u32(callback.gp);
+            w.u32(callback.argument);
+        }
+        for (const uint64_t value : {i.totalCycles, i.totalInstructions, i.eeCycleCarry, i.eeTime, i.soundTime})
+            w.u64(value);
+        w.u32(i.nextModuleId);
+        w.u32(i.moduleCursor);
+        for (const Impl::GuestCallback *callback : {&i.secrMcCommandHandler, &i.secrMcDevIdHandler, &i.checkKelfPathCallback})
+        {
+            w.u32(callback->function);
+            w.u32(callback->gp);
+        }
+        w.end();
+    }
+
+    void IopEmulator::loadState(ps2x::savestate::Reader &r)
+    {
+        Impl &i = *m_impl;
+        r.begin("IOPE");
+        i.memory.loadState(r);
+        i.kernel.loadState(r);
+        i.rpc.loadState(r);
+        i.intrman.loadState(r);
+        i.timrman.loadState(r);
+        i.spu2.loadState(r);
+        i.pendingDmaInterrupts.clear();
+        const uint64_t dmaCount = r.u64();
+        for (uint64_t n = 0; n < dmaCount; ++n)
+        {
+            const int line = r.i32();
+            i.pendingDmaInterrupts[line] = r.u64();
+        }
+        i.pendingGuestCallbacks.clear();
+        const uint64_t callbackCount = r.u64();
+        for (uint64_t n = 0; n < callbackCount; ++n)
+        {
+            const uint64_t cycle = r.u64();
+            Impl::ScheduledGuestCallback callback{};
+            callback.function = r.u32();
+            callback.gp = r.u32();
+            callback.argument = r.u32();
+            i.pendingGuestCallbacks.emplace(cycle, callback);
+        }
+        for (uint64_t *value : {&i.totalCycles, &i.totalInstructions, &i.eeCycleCarry, &i.eeTime, &i.soundTime})
+            *value = r.u64();
+        i.nextModuleId = r.u32();
+        i.moduleCursor = r.u32();
+        for (Impl::GuestCallback *callback : {&i.secrMcCommandHandler, &i.secrMcDevIdHandler, &i.checkKelfPathCallback})
+        {
+            callback->function = r.u32();
+            callback->gp = r.u32();
+        }
+        i.activeCpu = nullptr;
+        i.callDepth = 0u;
+        r.end();
+    }
+
     void IopEmulator::startPcmInput(int core, uint32_t address, uint32_t size, uint32_t startOffset, bool loop)
     {
         m_impl->spu2.startPcmInput(core, address, size, startOffset, loop);
