@@ -19,6 +19,8 @@
 #include <utility>
 #include <vector>
 
+double ps2xHostSeconds(); // ps2xRuntime: seconds since start (log timestamps)
+
 namespace ps2x::iop::detail
 {
     namespace
@@ -774,6 +776,15 @@ namespace ps2x::iop::detail
             const bool movieSectors = lsn >= 0xfa0u && lsn < 0xfa0u + 0x8299u;   // TITLES_N.PSS streaming
             if (!movieSectors && s_traceCount++ < 60u)
                 std::fprintf(stderr, "[cdread:iop] lsn=0x%x sectors=%u dest=0x%x\n", lsn, sectors, destination);
+            // PS2X_CDREAD_TRACE_FROM=25: every IOP disc read from that many seconds on.
+            static const double s_traceFrom = []()
+            {
+                const char *text = std::getenv("PS2X_CDREAD_TRACE_FROM");
+                return text ? std::strtod(text, nullptr) : -1.0;
+            }();
+            if (s_traceFrom >= 0.0 && ps2xHostSeconds() >= s_traceFrom)
+                std::fprintf(stderr, "[cdread:trace] t=%.3f lsn=0x%x sectors=%u dest=0x%x\n", ps2xHostSeconds(), lsn, sectors,
+                             destination);
             if (sectors == 0u)
             {
                 lastError = kCdvdErrorNone;

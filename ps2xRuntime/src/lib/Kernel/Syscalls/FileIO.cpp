@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "FileIO.h"
+#include "runtime/ee_scheduler.h"
 
 namespace ps2_syscalls
 {
@@ -17,6 +18,18 @@ namespace ps2_syscalls
     static std::unordered_map<int, VagAccumEntry> g_vagAccum;
     static std::mutex g_vagAccumMutex;
     static constexpr size_t kVagAccumMaxBytes = 16 * 1024 * 1024;
+
+    // PS2X_FIO_TRACE_FROM=1590: from that emulated vsync on, log every file
+    // open, seek, read (with a checksum of the data) and close.
+    static bool fioTraceOn(PS2Runtime *runtime)
+    {
+        static const uint64_t s_from = []() -> uint64_t
+        {
+            const char *text = std::getenv("PS2X_FIO_TRACE_FROM");
+            return text ? std::strtoull(text, nullptr, 10) : UINT64_MAX;
+        }();
+        return s_from != UINT64_MAX && runtime && runtime->eeScheduler().currentVSyncTick() >= s_from;
+    }
 
     void fioOpen(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -38,6 +51,10 @@ namespace ps2_syscalls
         }
 
         const int32_t descriptor = runtime->vfs().open(ps2Path, static_cast<uint32_t>(flags), currentVfsMounts(), runtime->romDevice());
+        if (fioTraceOn(runtime))
+            std::fprintf(stderr, "[fio] vsync=%llu open \"%s\" -> fd %d ra=0x%x\n",
+                         static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()), ps2Path, descriptor,
+                         getRegU32(ctx, 31));
         static std::atomic<uint32_t> s_openTraceCount{0u};
         if (s_openTraceCount.fetch_add(1u, std::memory_order_relaxed) < 64u)
         {
@@ -98,6 +115,10 @@ namespace ps2_syscalls
         }
 
         const int32_t ret = runtime->vfs().close(ps2Fd);
+        if (fioTraceOn(runtime))
+            std::fprintf(stderr, "[fio] vsync=%llu close fd %d -> %d ra=0x%x\n",
+                         static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()), ps2Fd, ret,
+                         getRegU32(ctx, 31));
         if (ret < 0)
         {
             setReturnS32(ctx, -1);
@@ -161,6 +182,15 @@ namespace ps2_syscalls
         }
 
         const int64_t readResult = runtime->vfs().read(ps2Fd, hostBuf, size);
+        if (fioTraceOn(runtime))
+        {
+            uint32_t sum = 2166136261u;
+            for (int64_t i = 0; i < readResult; ++i)
+                sum = (sum ^ hostBuf[i]) * 16777619u;
+            std::fprintf(stderr, "[fio] vsync=%llu read fd %d size 0x%zx -> 0x%llx buf=0x%x sum=%08x ra=0x%x\n",
+                         static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()), ps2Fd, size,
+                         static_cast<long long>(readResult), bufAddr, sum, getRegU32(ctx, 31));
+        }
         if (readResult < 0)
         {
             setReturnS32(ctx, -1);
@@ -272,6 +302,10 @@ namespace ps2_syscalls
         }
 
         const int64_t newPos = runtime->vfs().seek(ps2Fd, offset, hostWhence);
+        if (fioTraceOn(runtime))
+            std::fprintf(stderr, "[fio] vsync=%llu lseek fd %d offset %d whence %d -> %lld ra=0x%x\n",
+                         static_cast<unsigned long long>(runtime->eeScheduler().currentVSyncTick()), ps2Fd, offset, whence,
+                         static_cast<long long>(newPos), getRegU32(ctx, 31));
         if (newPos < 0)
         {
             setReturnS32(ctx, -1);
