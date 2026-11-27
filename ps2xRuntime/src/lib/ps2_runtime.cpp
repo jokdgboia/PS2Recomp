@@ -12,6 +12,7 @@
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_framelog.h"
 #include "runtime/gs/gs_hires.h"
+#include "runtime/gs/gs_texture_pack.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
@@ -4464,8 +4465,34 @@ void PS2Runtime::run()
         Rectangle hiresSrc{};
         static bool s_hiresView = true;       // H switches to the PS2's own picture and back
         static double s_hiresNoticeUntil = 0.0;
+        // T: smooth textures on/off; Y: the texture pack on/off (read again).
+        static double s_textureNoticeUntil = 0.0;
+        static std::string s_textureNotice;
+        if (gs_hires::scale() != 0 && ps2xHotkeyPressed("switch_texture_filter"))
+        {
+            gs_hires::setSmoothTextures(!gs_hires::smoothTextures());
+            s_textureNotice = gs_hires::smoothTextures() ? "Textures: smooth  (T to change)" : "Textures: as on the PS2  (T to change)";
+            s_textureNoticeUntil = GetTime() + 2.0;
+            s_hiresNoticeUntil = 0.0;
+            std::cerr << "[video] textures: " << (gs_hires::smoothTextures() ? "smooth" : "as on the PS2") << std::endl;
+        }
+        if (gs_hires::scale() != 0 && ps2xHotkeyPressed("switch_texture_pack"))
+        {
+            const bool on = !gs_texture_pack::shown();
+            gs_texture_pack::setShown(on);
+            if (gs_texture_pack::shown())
+                s_textureNotice = "Texture pack: on, " + std::to_string(gs_texture_pack::pictureCount()) + " pictures  (Y to change)";
+            else if (on)
+                s_textureNotice = "Texture pack: no pictures in recomp/textures/replace";
+            else
+                s_textureNotice = "Texture pack: off  (Y to change)";
+            s_textureNoticeUntil = GetTime() + 2.0;
+            s_hiresNoticeUntil = 0.0;
+            std::cerr << "[video] " << s_textureNotice << std::endl;
+        }
         if (gs_hires::scale() != 0 && ps2xHotkeyPressed("switch_resolution"))
         {
+            s_textureNoticeUntil = 0.0;
             s_hiresView = !s_hiresView;
             s_hiresNoticeUntil = GetTime() + 2.0;
             std::cerr << "[video] picture: " << (s_hiresView ? "sharp" : "PS2 resolution") << std::endl;
@@ -4796,7 +4823,13 @@ void PS2Runtime::run()
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
-        if (GetTime() < s_hiresNoticeUntil)
+        if (GetTime() < s_textureNoticeUntil)
+        {
+            const int fontSize = std::max(20, GetScreenHeight() / 30);
+            DrawRectangle(16, 16, MeasureText(s_textureNotice.c_str(), fontSize) + 24, fontSize + 16, Fade(BLACK, 0.6f));
+            DrawText(s_textureNotice.c_str(), 28, 24, fontSize, RAYWHITE);
+        }
+        else if (GetTime() < s_hiresNoticeUntil)
         {
             const std::string notice = s_hiresView ? "Picture: sharp (drawn at " + std::to_string(gs_hires::scale()) + "x)  (H to change)"
                                                    : std::string("Picture: PS2 resolution  (H to change)");
@@ -4849,6 +4882,7 @@ void PS2Runtime::run()
     g_ps2GsDisplayWriteHook = nullptr;
     g_dmaOrderMemory = nullptr;
     g_gsAsync.stop();
+    gs_texture_pack::shutdown(); // textures still queued for saving are written
 
     if (m_debugUiInitialized && m_debugUiShutdownCallback)
     {

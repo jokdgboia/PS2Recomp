@@ -1,0 +1,48 @@
+#pragma once
+
+#include "runtime/gs/gs_hires.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+// Texture dumps and replacement packs for the GPU redraw (runtime/gs/gs_hires.h).
+//
+// Folder: PS2X_TEXTURE_DIR, else ../textures from the game folder.
+//   dump/<hash>.png      each texture the game draws with, once per content
+//                        (controls.txt "dump_textures = yes", PS2X_TEXTURE_DUMP=1),
+//                        plus dump/index.csv (hash, size, highest alpha)
+//   replace/<hash>*.png  drawn instead of the texture with that hash: any size
+//                        (usually 2-8x), anything after the 16 hex digits of the
+//                        name is ignored (controls.txt "texture_pack"; Y switches)
+// The hash is a fixed function of the decoded pixels (gs_hires::contentHash),
+// the same in every run. PNG alpha is the usual 0-255, 255 = opaque (the GS's
+// 0x80); dump/index.csv lists textures that use alpha above that.
+namespace gs_texture_pack
+{
+    std::string folder();
+
+    // GS worker: the game drew with this decoded texture in display frame
+    // `frame` (gs_hires::Recorder::displayCount). It is written out in the
+    // background once it has been used in three frames, so movie frames and
+    // other one-frame pictures are left out.
+    bool dumping();
+    void noteUse(const std::shared_ptr<const gs_hires::Texture> &texture, uint64_t frame);
+
+    // Window thread (the one drawing with OpenGL).
+    // The pack: replace/ has pictures and texture_pack is not "no".
+    bool available();
+    size_t pictureCount();
+    bool shown();
+    // Turning it on reads replace/ again (pictures added while playing) and
+    // counts up generation(): drop pictures already on the GPU.
+    void setShown(bool on);
+    uint64_t generation();
+    // A replacement for this content hash? False: none. True and !ready: it is
+    // being loaded in the background (ask again later). True and ready: the
+    // pixels (RGBA8 with the GS's alpha, 0x80 = opaque), handed over once.
+    bool lookup(uint64_t hash, bool &ready, std::vector<uint32_t> &rgba, uint32_t &width, uint32_t &height);
+
+    void shutdown();
+}

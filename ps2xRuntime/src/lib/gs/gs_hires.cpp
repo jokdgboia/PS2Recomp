@@ -7,6 +7,7 @@
 #include <cstring>
 
 int ps2xResolutionSetting(); // ps2_pad.cpp: controls.txt "resolution"
+bool ps2xSmoothTexturesSetting(); // ps2_pad.cpp: controls.txt "texture_filter"
 
 namespace gs_hires
 {
@@ -113,6 +114,7 @@ namespace gs_hires
         for (uint32_t texel : texture->rgba)
             minAlpha = std::min(minAlpha, texel >> 24);
         texture->minAlpha = static_cast<uint8_t>(minAlpha);
+        texture->hash = contentHash(width, height, texture->rgba.data(), texture->rgba.size());
         m_textures[key] = texture;
         return texture;
     }
@@ -143,6 +145,32 @@ namespace gs_hires
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_stream->displays.push_back(Display{m_stream->prims.size(), fbp, x, y});
+        m_displays.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    uint64_t contentHash(uint32_t width, uint32_t height, const uint32_t *rgba, size_t count)
+    {
+        // Never change this: dumped textures and replacement packs are named
+        // by it. Two texels (RGBA8, the GS's alpha) at a time, multiply and
+        // xor-shift, then a final mix.
+        uint64_t h = 0x4D414E48554E5458ull ^ ((static_cast<uint64_t>(width) << 32) | height);
+        size_t i = 0;
+        for (; i + 1u < count; i += 2u)
+        {
+            uint64_t pair;
+            std::memcpy(&pair, rgba + i, sizeof(pair));
+            h = (h ^ pair) * 0x9E3779B97F4A7C15ull;
+            h ^= h >> 29;
+        }
+        if (i < count)
+        {
+            h = (h ^ rgba[i]) * 0x9E3779B97F4A7C15ull;
+            h ^= h >> 29;
+        }
+        h ^= h >> 33;
+        h *= 0xFF51AFD7ED558CCDull;
+        h ^= h >> 33;
+        return h;
     }
 
     std::unique_ptr<Stream> Recorder::take()
@@ -166,6 +194,28 @@ namespace gs_hires
     {
         std::atomic<bool> g_gpuOnly{false};
         std::atomic<bool> g_gpuOnlyTripped{false};
+    }
+
+    namespace
+    {
+        std::atomic<int> g_smoothTextures{-1};
+    }
+
+    bool smoothTextures()
+    {
+        int value = g_smoothTextures.load(std::memory_order_relaxed);
+        if (value < 0)
+        {
+            const char *text = std::getenv("PS2X_TEXTURE_FILTER");
+            value = text ? (text[0] != '0' ? 1 : 0) : (ps2xSmoothTexturesSetting() ? 1 : 0);
+            g_smoothTextures.store(value, std::memory_order_relaxed);
+        }
+        return value != 0;
+    }
+
+    void setSmoothTextures(bool on)
+    {
+        g_smoothTextures.store(on ? 1 : 0, std::memory_order_relaxed);
     }
 
     bool gpuOnlyAllowed()

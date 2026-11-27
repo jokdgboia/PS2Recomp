@@ -52,6 +52,7 @@ namespace
         ActMoveUp, ActMoveDown, ActMoveLeft, ActMoveRight,
         ActLookUp, ActLookDown, ActLookLeft, ActLookRight,
         ActSaveState, ActLoadState, ActPicture, ActFullscreen, ActSwitchResolution,
+        ActSwitchTextureFilter, ActSwitchTexturePack,
         ActCount
     };
 
@@ -74,6 +75,7 @@ namespace
             {"look_up", {KEY_I}}, {"look_down", {KEY_K}}, {"look_left", {KEY_J}}, {"look_right", {KEY_L}},
             {"save_state", {KEY_F5}}, {"load_state", {KEY_F9}}, {"picture", {KEY_G}}, {"fullscreen", {KEY_F11}},
             {"switch_resolution", {KEY_H}},
+            {"switch_texture_filter", {KEY_T}}, {"switch_texture_pack", {KEY_Y}},
         };
         return s_info;
     }
@@ -137,6 +139,9 @@ namespace
         std::vector<std::vector<int>> keys; // per Action
         bool fullscreenAtStart = false;
         int resolution = 4; // GPU redraw scale; 1 = the PS2's own picture
+        bool smoothTextures = true; // texture_filter = smooth (or ps2)
+        bool texturePack = true;    // texture_pack = yes: use recomp/textures/replace if it has pictures
+        bool dumpTextures = false;  // dump_textures = yes: save the game's textures to recomp/textures/dump
     };
 
     std::string trimmed(const std::string &text)
@@ -186,6 +191,28 @@ namespace
                 if (action == "fullscreen_at_start")
                 {
                     map.fullscreenAtStart = !value.empty() && (value[0] == 'y' || value[0] == 'Y' || value[0] == '1');
+                    continue;
+                }
+                const auto yes = [&]() { return !value.empty() && (value[0] == 'y' || value[0] == 'Y' || value[0] == '1'); };
+                if (action == "texture_filter")
+                {
+                    std::string v = value;
+                    for (char &c : v)
+                        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    if (v == "smooth" || v == "ps2")
+                        map.smoothTextures = v == "smooth";
+                    else
+                        std::fprintf(stderr, "[keys] line %d: texture_filter is smooth or ps2 (ignored)\n", lineNumber);
+                    continue;
+                }
+                if (action == "texture_pack")
+                {
+                    map.texturePack = yes();
+                    continue;
+                }
+                if (action == "dump_textures")
+                {
+                    map.dumpTextures = yes();
                     continue;
                 }
                 if (action == "resolution")
@@ -280,6 +307,23 @@ bool ps2xFullscreenAtStart()
 int ps2xResolutionSetting()
 {
     return keyMap().resolution;
+}
+
+// controls.txt "texture_filter", "texture_pack", "dump_textures" (gs_hires,
+// gs_texture_pack).
+bool ps2xSmoothTexturesSetting()
+{
+    return keyMap().smoothTextures;
+}
+
+bool ps2xTexturePackSetting()
+{
+    return keyMap().texturePack;
+}
+
+bool ps2xDumpTexturesSetting()
+{
+    return keyMap().dumpTextures;
 }
 
 // Seconds since the runner started; shared by the scripted presses and the

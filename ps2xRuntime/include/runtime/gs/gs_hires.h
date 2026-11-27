@@ -3,6 +3,7 @@
 #include "runtime/gs/gs_types.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -27,6 +28,7 @@ namespace gs_hires
     struct Texture
     {
         uint64_t id = 0;
+        uint64_t hash = 0;  // of the pixels and size (contentHash): names dumped and replacement pictures
         uint32_t width = 0;
         uint32_t height = 0;
         uint8_t minAlpha = 0; // lowest texel alpha (lets the GPU side skip alpha-test passes)
@@ -107,6 +109,8 @@ namespace gs_hires
         void pushPrim(const State &state, Prim prim);
         void pushUpload(Upload upload);
         void pushDisplay(uint32_t fbp, uint32_t x, uint32_t y);
+        // Display changes recorded so far (about one per game frame).
+        uint64_t displayCount() const { return m_displays.load(std::memory_order_relaxed); }
 
         // Window side: everything recorded since the last call.
         std::unique_ptr<Stream> take();
@@ -121,7 +125,11 @@ namespace gs_hires
         std::array<uint32_t, 512> m_pageGen{};
         std::unordered_map<uint64_t, std::shared_ptr<const Texture>> m_textures;
         uint64_t m_nextTextureId = 1;
+        std::atomic<uint64_t> m_displays{0};
     };
+
+    // The content hash of decoded pixels. Fixed: texture packs are named by it.
+    uint64_t contentHash(uint32_t width, uint32_t height, const uint32_t *rgba, size_t count);
 
     Recorder &recorder();
 
@@ -131,6 +139,10 @@ namespace gs_hires
     // It stops for good (tripped) when the game reads back pixels that only
     // the GPU drew. PS2X_GPU_ONLY=0 keeps the CPU drawing everything.
     bool gpuOnlyAllowed();
+    // Smoother textures on 3D surfaces: mip levels and anisotropic filtering
+    // (controls.txt "texture_filter", PS2X_TEXTURE_FILTER=0/1); T switches it.
+    bool smoothTextures();
+    void setSmoothTextures(bool on);
     void setGpuOnly(bool on);
     bool gpuOnly();
     void tripGpuOnly(const char *why);
