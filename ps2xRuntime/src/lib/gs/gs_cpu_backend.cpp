@@ -721,6 +721,16 @@ GSCpuBackend::GSCpuBackend()
     Reset();
 }
 
+GSCpuBackend::~GSCpuBackend()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    WaitInFlightUnlocked();
+#if defined(__APPLE__)
+    if (m_inFlight.group)
+        dispatch_release(static_cast<dispatch_group_t>(m_inFlight.group));
+#endif
+}
+
 void GSCpuBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 {
     if (vram && vramSize < GSMem::MEMORY_SIZE)
@@ -857,7 +867,7 @@ bool GSCpuBackend::TryDeferUnlocked(const GSPrimitiveBatch &batch)
          (usesDepth && layoutConflict(ctx.zbuf.zbp * 8192u, ctx.zbuf.psm, depthPages)) ||
          m_pendingLayouts.size() > 8u))
     {
-        FlushPendingUnlocked();
+        FlushPendingUnlocked(false); // drawn before the batch this primitive starts
     }
 
     const auto addLayout = [&](uint32_t base, uint32_t psm, const VramPageMask &pages)
@@ -909,7 +919,7 @@ bool GSCpuBackend::TryDeferUnlocked(const GSPrimitiveBatch &batch)
     m_pendingArea += static_cast<uint64_t>(x1 - x0 + 1) * static_cast<uint64_t>(y1 - y0 + 1);
     m_pending.push_back(pending);
     if (m_pending.size() >= 4096u)
-        FlushPendingUnlocked();
+        FlushPendingUnlocked(false);
     return true;
 }
 
@@ -931,14 +941,81 @@ void GSCpuBackend::DrawPendingSerialUnlocked()
     t_clut = nullptr;
 }
 
-void GSCpuBackend::FlushPendingUnlocked()
+void GSCpuBackend::WaitInFlightUnlocked()
+{
+    if (!m_inFlight.active)
+        return;
+#if defined(__APPLE__)
+    dispatch_group_wait(static_cast<dispatch_group_t>(m_inFlight.group), DISPATCH_TIME_FOREVER);
+#endif
+    m_inFlight.active = false;
+    m_inFlight.prims.clear();
+    m_inFlight.cluts.clear();
+    m_inFlight.readPages.fill(0u);
+    m_inFlight.writePages.fill(0u);
+}
+
+void GSCpuBackend::WaitInFlightForPagesUnlocked(const std::array<uint64_t, 8> &pages, bool writesOnly)
+{
+    if (m_inFlight.active &&
+        (pagesIntersect(pages, m_inFlight.writePages) || (!writesOnly && pagesIntersect(pages, m_inFlight.readPages))))
+        WaitInFlightUnlocked();
+}
+
+namespace
+{
+    // One band of rows of a batch: every primitive that reaches it, in order.
+    struct BandJob
+    {
+        GSCpuBackend *self;
+        const void *prims;  // const std::vector<PendingPrimitive> *
+        const void *cluts;  // const std::vector<std::array<uint16_t, 512>> *
+        int firstBand;
+    };
+}
+
+void GSCpuBackend::DrawBandJob(void *context, size_t index)
+{
+    const BandJob &j = *static_cast<const BandJob *>(context);
+    const auto &prims = *static_cast<const std::vector<PendingPrimitive> *>(j.prims);
+    const auto &cluts = *static_cast<const std::vector<std::array<uint16_t, 512>> *>(j.cluts);
+    const int by0 = (j.firstBand + static_cast<int>(index)) * kBandRows;
+    const int by1 = by0 + kBandRows - 1;
+    t_inBand = true;
+    t_bandY0 = by0;
+    t_bandY1 = by1;
+    for (const PendingPrimitive &pending : prims)
+    {
+        if (pending.y1 < by0 || pending.y0 > by1)
+            continue;
+        t_clut = pending.clut >= 0 ? cluts[static_cast<size_t>(pending.clut)].data() : nullptr;
+        j.self->DrawPrimitiveCore(pending.batch);
+    }
+    t_inBand = false;
+    t_bandY0 = 0;
+    t_bandY1 = -1;
+    t_clut = nullptr;
+}
+
+void GSCpuBackend::FlushPendingUnlocked(bool wait)
 {
     if (m_pending.empty())
+    {
+        if (wait)
+            WaitInFlightUnlocked();
         return;
+    }
+    WaitInFlightUnlocked(); // one batch at a time: this one draws after it
 
     // PS2X_GS_BATCHCHECK=1: draw each batch band-parallel, then again serially
     // from the same VRAM, and report any byte that differs. Diagnostic (slow).
     static const bool s_check = std::getenv("PS2X_GS_BATCHCHECK") != nullptr;
+    // PS2X_GS_ASYNC_DRAW=0: the renderer's thread always waits for its batches.
+    static const bool s_async = []()
+    {
+        const char *text = std::getenv("PS2X_GS_ASYNC_DRAW");
+        return !(text && text[0] == '0');
+    }();
     thread_local std::vector<uint8_t> s_before, s_banded;
     if (s_check && m_vram)
         s_before.assign(m_vram, m_vram + m_vramSize);
@@ -947,34 +1024,43 @@ void GSCpuBackend::FlushPendingUnlocked()
     const int lastBand = std::max(m_pendingY1, 0) / kBandRows;
     const size_t bands = static_cast<size_t>(lastBand - firstBand + 1);
 #if defined(__APPLE__)
+    if (!wait && s_async && !s_check && bands >= 2u && m_pendingArea >= 16384u)
+    {
+        // Hand the batch to the band threads and return: this thread reads
+        // the next GIF data meanwhile.
+        m_inFlight.prims.swap(m_pending);
+        m_inFlight.cluts.swap(m_pendingCluts);
+        m_inFlight.readPages = m_pendingReadPages;
+        m_inFlight.writePages = m_pendingWritePages;
+        m_inFlight.firstBand = firstBand;
+        m_inFlight.bands = bands;
+        m_inFlight.active = true;
+        if (!m_inFlight.group)
+            m_inFlight.group = dispatch_group_create();
+        dispatch_group_async_f(static_cast<dispatch_group_t>(m_inFlight.group),
+                               dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), this,
+                               [](void *context)
+                               {
+                                   GSCpuBackend *self = static_cast<GSCpuBackend *>(context);
+                                   BandJob job{self, &self->m_inFlight.prims, &self->m_inFlight.cluts, self->m_inFlight.firstBand};
+                                   dispatch_apply_f(self->m_inFlight.bands, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                                                    &job, &GSCpuBackend::DrawBandJob);
+                               });
+        m_pending.clear();
+        m_pendingCluts.clear();
+        m_pendingClutCurrent = false;
+        m_pendingReadPages.fill(0u);
+        m_pendingWritePages.fill(0u);
+        m_pendingLayouts.clear();
+        m_pendingY0 = 0;
+        m_pendingY1 = -1;
+        m_pendingArea = 0u;
+        return;
+    }
     if (bands >= 2u && m_pendingArea >= 16384u)
     {
-        struct Job
-        {
-            GSCpuBackend *self;
-            int firstBand;
-        } job{this, firstBand};
-        dispatch_apply_f(bands, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &job,
-                         [](void *context, size_t index)
-                         {
-                             const Job &j = *static_cast<const Job *>(context);
-                             const int by0 = (j.firstBand + static_cast<int>(index)) * kBandRows;
-                             const int by1 = by0 + kBandRows - 1;
-                             t_inBand = true;
-                             t_bandY0 = by0;
-                             t_bandY1 = by1;
-                             for (const PendingPrimitive &pending : j.self->m_pending)
-                             {
-                                 if (pending.y1 < by0 || pending.y0 > by1)
-                                     continue;
-                                 t_clut = pending.clut >= 0 ? j.self->m_pendingCluts[static_cast<size_t>(pending.clut)].data() : nullptr;
-                                 j.self->DrawPrimitiveCore(pending.batch);
-                             }
-                             t_inBand = false;
-                             t_bandY0 = 0;
-                             t_bandY1 = -1;
-                             t_clut = nullptr;
-                         });
+        BandJob job{this, &m_pending, &m_pendingCluts, firstBand};
+        dispatch_apply_f(bands, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &job, &GSCpuBackend::DrawBandJob);
     }
     else
 #endif
@@ -1107,7 +1193,7 @@ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
         return;
     }
 
-    if (!m_pending.empty())
+    if (!m_pending.empty() || m_inFlight.active)
     {
         const bool csm2 = tex0.csm != 0u;
         const uint32_t width = csm2 ? std::max<uint32_t>(texclut.cbw, 1u) * 64u : 64u;
@@ -1117,6 +1203,7 @@ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
                                                      tex0.cpsm, row, csm2 ? row : 15);
         if (pagesIntersect(pages, m_pendingWritePages))
             FlushPendingUnlocked();
+        WaitInFlightForPagesUnlocked(pages, true); // a batch still drawing writes the table's source
     }
     LoadClutUnlocked(tex0, texclut);
     m_pendingClutCurrent = false; // primitives queued from now on use the new table
@@ -2549,14 +2636,16 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     const uint32_t dsax = m_transfer.trxpos.dsax;
     uint32_t offset = 0u;
 
-    // Queued primitives that read or write the destination draw first.
-    if (!m_pending.empty())
+    // Queued primitives that read or write the destination draw first, and a
+    // batch still drawing on the band threads finishes with those pages.
+    if (!m_pending.empty() || m_inFlight.active)
     {
         const int rowLo = static_cast<int>(m_transfer.trxpos.dsay);
         const int rowHi = rowLo + static_cast<int>(m_transfer.trxreg.rrh) - 1;
         const VramPageMask pages = vramPagesUncached(dbp * 256u, dbw * 64u, std::max<uint32_t>(dbw * 64u, dsax + rrw) - 1u, dpsm, rowLo, rowHi);
         if (pagesIntersect(pages, m_pendingReadPages) || pagesIntersect(pages, m_pendingWritePages))
             FlushPendingUnlocked();
+        WaitInFlightForPagesUnlocked(pages, false);
     }
 
     auto advancePixel = [&](uint32_t count)
@@ -2932,8 +3021,10 @@ void GSCpuBackend::NoteHiresWriteUnlocked(uint32_t blockBase, uint32_t bufferWid
         return;
     gs_hires::Recorder &rec = gs_hires::recorder();
     const uint32_t widthPixels = bufferWidth; // in pixels
-    rec.touchPages(vramPagesUncached(blockBase * 256u, widthPixels, std::max(widthPixels, x + w) - 1u, psm,
-                                     static_cast<int>(y), static_cast<int>(y + h - 1u)));
+    const VramPageMask rectPages = vramPagesUncached(blockBase * 256u, widthPixels, std::max(widthPixels, x + w) - 1u, psm,
+                                                     static_cast<int>(y), static_cast<int>(y + h - 1u));
+    rec.touchPages(rectPages);
+    WaitInFlightForPagesUnlocked(rectPages, true); // read back below
     ++m_hiresWriteGen;
     uint32_t fbWidth = 0;
     if ((blockBase % 32u) != 0u || !hiresColorPsm(psm) || !rec.isFrameBuffer(blockBase / 32u, fbWidth) || fbWidth != widthPixels)
@@ -3040,6 +3131,7 @@ void GSCpuBackend::RecordHiresUnlocked(const GSPrimitiveBatch &batch)
                 const VramPageMask &pages = texturePages(state);
                 if (pagesIntersect(pages, m_pendingWritePages))
                     FlushPendingUnlocked(); // queued draws write these texels first
+                WaitInFlightForPagesUnlocked(pages, true);
                 const bool indexed = ctx.tex0.psm == GS_PSM_T8 || ctx.tex0.psm == GS_PSM_T8H || ctx.tex0.psm == GS_PSM_T4 ||
                                      ctx.tex0.psm == GS_PSM_T4HL || ctx.tex0.psm == GS_PSM_T4HH;
                 if (indexed && m_hiresClutHashGen != m_hiresClutGen)
@@ -3290,7 +3382,8 @@ PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
         std::lock_guard<std::mutex> lock(m_mutex);
         // PS2X_PRESENT_NOFLUSH=1: experiment only, never draw queued primitives here.
         static const bool s_noFlush = std::getenv("PS2X_PRESENT_NOFLUSH") != nullptr;
-        if (!s_noFlush && pagesIntersect(presentationPages(request), m_pendingWritePages))
+        const VramPageMask shownPages = presentationPages(request);
+        if (!s_noFlush && pagesIntersect(shownPages, m_pendingWritePages))
         {
             FlushPendingUnlocked();
             g_gsPresentFlushes.fetch_add(1u, std::memory_order_relaxed);
@@ -3299,6 +3392,7 @@ PresentationFrame GSCpuBackend::Present(const GSPresentationRequest &request)
         {
             g_gsPresentClean.fetch_add(1u, std::memory_order_relaxed);
         }
+        WaitInFlightForPagesUnlocked(shownPages, true); // a batch still drawing into the shown buffer
         if (!m_vram || m_vramSize == 0u)
             return {};
         snapshot.resize(m_vramSize);

@@ -19,6 +19,7 @@ class GSCpuBackend final : public GSRasterBackend
 {
 public:
     GSCpuBackend();
+    ~GSCpuBackend() override;
 
     void Initialize(uint8_t *vram, uint32_t vramSize) override;
     void Reset() override;
@@ -76,7 +77,27 @@ private:
         int32_t clut = -1; // index into m_pendingCluts, or -1
     };
     bool TryDeferUnlocked(const GSPrimitiveBatch &batch);
-    void FlushPendingUnlocked();
+    // Draws the queued primitives. wait = false (the renderer's own batch
+    // flushes) may leave them drawing on the band threads while this thread
+    // goes on reading GIF data: at most one batch in flight, drawn before
+    // the next one. Anything that reads or writes VRAM waits for it first
+    // (WaitInFlightUnlocked, or ...ForPages when it touches only some pages).
+    void FlushPendingUnlocked(bool wait = true);
+    void WaitInFlightUnlocked();
+    static void DrawBandJob(void *context, size_t index); // one band of a batch (dispatch_apply)
+    void WaitInFlightForPagesUnlocked(const std::array<uint64_t, 8> &pages, bool writesOnly);
+    struct InFlight
+    {
+        std::vector<PendingPrimitive> prims;
+        std::vector<std::array<uint16_t, 512>> cluts;
+        std::array<uint64_t, 8> readPages{};
+        std::array<uint64_t, 8> writePages{};
+        int firstBand = 0;
+        size_t bands = 0;
+        bool active = false;
+        void *group = nullptr; // dispatch_group_t
+    };
+    InFlight m_inFlight;
     void DrawPendingSerialUnlocked();
     bool PendingTouchesUnlocked(uint32_t baseBytes, uint32_t widthPixels, uint32_t psm, int rowLo, int rowHi) const;
     std::vector<PendingPrimitive> m_pending;
