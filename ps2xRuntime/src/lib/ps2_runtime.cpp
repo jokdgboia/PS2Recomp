@@ -647,6 +647,8 @@ extern "C" const char *glfwGetJoystickGUID(int jid);
 bool ps2xFullscreenAtStart();                                       // ps2_pad.cpp
 extern std::atomic<uint64_t> g_padLastReadVsync;                    // Stubs/Pad.cpp
 std::atomic<bool> g_callProfileRequest{false};
+extern std::atomic<bool> g_loopProfileOn; // EeScheduler.cpp: sample loop heads while the call profile runs
+void ps2xPrintLoopProfile();
 
 // Frame timeline (runtime/ps2_framelog.h).
 extern const bool g_frameLogOn = std::getenv("PS2X_FRAMELOG") != nullptr;
@@ -2495,6 +2497,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         // A watchdog (PS2X_PAD_TRACE) can ask for a 3 s profile from now.
         if (g_callProfileRequest.load(std::memory_order_relaxed) && g_callProfileRequest.exchange(false))
         {
+            g_loopProfileOn.store(true, std::memory_order_relaxed);
             s_profile.enabled = true;
             s_profile.done = false;
             s_profile.start = ps2xHostSeconds();
@@ -2507,6 +2510,8 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
             const double now = ps2xHostSeconds();
             if (now >= s_profile.start && now < s_profile.start + s_profile.length)
             {
+                if (!g_loopProfileOn.load(std::memory_order_relaxed))
+                    g_loopProfileOn.store(true, std::memory_order_relaxed); // PS2X_CALLPROFILE windows
                 ++s_profile.counts[targetPc];
                 ++s_profile.pairs[(static_cast<uint64_t>(targetPc) << 32) | sourcePc];
             }
@@ -2524,6 +2529,8 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                     if (count > best.second)
                         best = {static_cast<uint32_t>(key), count};
                 }
+                g_loopProfileOn.store(false, std::memory_order_relaxed);
+                ps2xPrintLoopProfile();
                 std::cerr << "[callprofile] " << ranked.size() << " functions called in "
                           << s_profile.length << " s:" << std::endl;
                 for (size_t i = 0; i < ranked.size() && i < 120u; ++i)
