@@ -385,6 +385,7 @@ add_library(ps2_runtime STATIC
     src/lib/gs/gs_cpu_backend.cpp
     src/lib/gs/gs_hires.cpp
     src/lib/gs/gs_hires_gl.cpp
+    src/lib/gs/gs_texture_pack.cpp
     src/lib/ps2_iop_host.cpp
     src/lib/ps2_memory.cpp
     src/lib/ps2_savestate.cpp

@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_hires.h"
+#include "runtime/gs/gs_texture_pack.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
@@ -3683,6 +3684,9 @@ void GSCpuBackend::TrackTextureUnlocked(const GSDrawState &state, gs_hires::Stat
                                                                          ctx.zbuf.psm, ctx.scissor.y0, ctx.scissor.y1)));
             m_trackLastSoftwareOk = !feedback;
         }
+        // controls.txt "dump_textures": save the textures drawn with.
+        if (st.texture && gs_texture_pack::dumping())
+            gs_texture_pack::noteUse(st.texture, rec.displayCount());
         m_hiresHaveLast = true;
         m_hiresLastDraw = state;
         m_hiresLastWriteGen = m_hiresWriteGen;

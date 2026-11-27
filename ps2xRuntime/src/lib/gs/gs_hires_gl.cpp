@@ -9,9 +9,16 @@
 // half a texel back for both filters, (Ct*Cf)>>7 texture functions, fog >>8.
 
 #include "runtime/gs/gs_hires.h"
+#include "runtime/gs/gs_texture_pack.h"
 
 #define GL_SILENCE_DEPRECATION
 #include <OpenGL/gl3.h>
+#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+#endif
+#ifndef GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -57,7 +64,7 @@ uniform int uTexMode;        // 0 none, 1 decoded texture, 2 frame buffer copy
 uniform sampler2D uTexture;
 uniform vec2 uTexSize;       // texture size in PS2 texels
 uniform vec2 uTexDims;       // TW, TH (STQ scale)
-uniform float uSrcScale;     // scale of a frame buffer copy (1 for decoded textures)
+uniform vec2 uSrcScale;      // scale of a frame buffer copy or point-sampled replacement (else 1)
 uniform int uFst;
 uniform int uLinear;
 uniform int uWrapU, uWrapV;  // 0 repeat, 1 clamp
@@ -68,13 +75,15 @@ uniform vec3 uFogColor;
 uniform int uAtst;
 uniform float uAref;
 uniform int uAlphaPass;      // 0 all, 1 passing the alpha test, 2 failing it
+uniform int uMip;            // mip levels + anisotropic filtering (smooth textures)
+uniform int uAlphaBase;      // alpha from the full-size texture (alpha-tested cut-outs)
 out vec4 outColor;
 
 vec2 wrapCoord(vec2 c)
 {
-    if (uWrapU == 1) c.x = clamp(c.x, 0.5 / (uTexSize.x * uSrcScale), 1.0 - 0.5 / (uTexSize.x * uSrcScale));
+    if (uWrapU == 1) c.x = clamp(c.x, 0.5 / (uTexSize.x * uSrcScale.x), 1.0 - 0.5 / (uTexSize.x * uSrcScale.x));
     else c.x = fract(c.x);
-    if (uWrapV == 1) c.y = clamp(c.y, 0.5 / (uTexSize.y * uSrcScale), 1.0 - 0.5 / (uTexSize.y * uSrcScale));
+    if (uWrapV == 1) c.y = clamp(c.y, 0.5 / (uTexSize.y * uSrcScale.y), 1.0 - 0.5 / (uTexSize.y * uSrcScale.y));
     else c.y = fract(c.y);
     return c;
 }
@@ -86,7 +95,17 @@ vec4 fetchTexel(vec2 uv)     // uv in PS2 texels
     {
         // Bilinear from (u - 0.5): GL blends around coordinate * size - 0.5.
         vec2 c = (uv - 0.5 + 0.5 / uSrcScale) / uTexSize;
-        if (uWrapU == 0 && uWrapV == 0)
+        if (uMip != 0)
+        {
+            // Mip level and anisotropy from the derivatives of the unwrapped
+            // coordinate (fract() would make a seam of the smallest level).
+            vec2 dx = dFdx(c), dy = dFdy(c);
+            vec2 w = (uWrapU == 0 && uWrapV == 0) ? c : wrapCoord(c);
+            t = textureGrad(uTexture, w, dx, dy);
+            if (uAlphaBase != 0)
+                t.a = textureLod(uTexture, w, 0.0).a; // cut-outs keep their full-size outline
+        }
+        else if (uWrapU == 0 && uWrapV == 0)
             t = texture(uTexture, c);
         else
             t = texture(uTexture, wrapCoord(c));
@@ -174,14 +193,28 @@ void main()
         GLuint program = 0, vao = 0, vbo = 0;
         GLint uTarget = -1, uScale = -1, uTexMode = -1, uTexture = -1, uTexSize = -1, uTexDims = -1, uSrcScale = -1,
               uFst = -1, uLinear = -1, uWrapU = -1, uWrapV = -1, uTfx = -1, uTcc = -1, uIip = -1, uFog = -1,
-              uFogColor = -1, uAtst = -1, uAref = -1, uAlphaPass = -1;
+              uFogColor = -1, uAtst = -1, uAref = -1, uAlphaPass = -1, uMip = -1, uAlphaBase = -1;
+        float maxAniso = 1.0f; // 1: anisotropic filtering unavailable
         std::unordered_map<uint32_t, Surface> surfaces;
         struct CachedTexture
         {
             GLuint id = 0;
             uint64_t lastUse = 0;
+            bool mips = false; // mip levels made (first smooth use)
         };
         std::unordered_map<uint64_t, CachedTexture> textures;
+        // Replacement pictures (gs_texture_pack), by content hash; id 0: none.
+        struct HdTexture
+        {
+            GLuint id = 0;
+            float scaleX = 1.0f, scaleY = 1.0f; // picture size / texture size
+            uint8_t minAlpha = 0;
+            uint64_t lastUse = 0;
+        };
+        std::unordered_map<uint64_t, HdTexture> hd;
+        uint64_t hdGeneration = 0;
+        uint64_t hdUploaded = 0;
+        int hdBudget = 0; // pictures still to upload this window frame (a new place brings hundreds)
         uint64_t updates = 0;
         std::vector<GlVertex> vertices;
         GLuint uploadTexture = 0, uploadFbo = 0;
@@ -298,6 +331,16 @@ void main()
         r.uAtst = loc("uAtst");
         r.uAref = loc("uAref");
         r.uAlphaPass = loc("uAlphaPass");
+        r.uMip = loc("uMip");
+        r.uAlphaBase = loc("uAlphaBase");
+        {
+            while (glGetError() != GL_NO_ERROR)
+            {
+            }
+            GLfloat maxAniso = 0.0f;
+            glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maxAniso);
+            r.maxAniso = (glGetError() == GL_NO_ERROR && maxAniso >= 1.0f) ? std::min(maxAniso, 16.0f) : 1.0f;
+        }
 
         glGenVertexArrays(1, &r.vao);
         glGenBuffers(1, &r.vbo);
@@ -315,7 +358,8 @@ void main()
 
         glGenTextures(1, &r.uploadTexture);
         glGenFramebuffers(1, &r.uploadFbo);
-        std::fprintf(stderr, "[hires] GPU redraw at %dx\n", gs_hires::scale());
+        std::fprintf(stderr, "[hires] GPU redraw at %dx; smooth textures %s (anisotropic up to %.0fx)\n", gs_hires::scale(),
+                     gs_hires::smoothTextures() ? "on" : "off", r.maxAniso);
         return true;
     }
 
@@ -360,13 +404,13 @@ void main()
         return s;
     }
 
-    GLuint textureFor(Renderer &r, const gs_hires::Texture &texture)
+    Renderer::CachedTexture &textureFor(Renderer &r, const gs_hires::Texture &texture)
     {
         auto it = r.textures.find(texture.id);
         if (it != r.textures.end())
         {
             it->second.lastUse = r.updates;
-            return it->second.id;
+            return it->second;
         }
         if (r.textures.size() > 2000u)
         {
@@ -387,8 +431,80 @@ void main()
         glBindTexture(GL_TEXTURE_2D, id);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(texture.width), static_cast<GLsizei>(texture.height), 0,
                      GL_RGBA, GL_UNSIGNED_BYTE, texture.rgba.data());
-        r.textures[texture.id] = Renderer::CachedTexture{id, r.updates};
-        return id;
+        Renderer::CachedTexture &entry = r.textures[texture.id];
+        entry = Renderer::CachedTexture{id, r.updates, false};
+        return entry;
+    }
+
+    // The texture pack's picture for this texture, once loaded (null: none,
+    // or still loading in the background).
+    const Renderer::HdTexture *hdTextureFor(Renderer &r, const gs_hires::Texture &texture)
+    {
+        if (!gs_texture_pack::shown())
+            return nullptr;
+        if (r.hdGeneration != gs_texture_pack::generation())
+        {
+            // The pack was read again (Y): pictures may have changed.
+            for (auto &entry : r.hd)
+                if (entry.second.id)
+                    glDeleteTextures(1, &entry.second.id);
+            r.hd.clear();
+            r.hdGeneration = gs_texture_pack::generation();
+        }
+        auto it = r.hd.find(texture.hash);
+        if (it != r.hd.end())
+        {
+            it->second.lastUse = r.updates;
+            return it->second.id ? &it->second : nullptr;
+        }
+        if (r.hdBudget <= 0)
+            return nullptr; // the original this frame; the picture comes in a later one
+        bool ready = false;
+        std::vector<uint32_t> rgba;
+        uint32_t width = 0, height = 0;
+        if (!gs_texture_pack::lookup(texture.hash, ready, rgba, width, height))
+        {
+            r.hd[texture.hash] = Renderer::HdTexture{0, 1.0f, 1.0f, 0, r.updates}; // none: don't ask again
+            return nullptr;
+        }
+        if (!ready)
+            return nullptr; // loading
+        if (r.hd.size() > 4000u)
+            for (auto e = r.hd.begin(); e != r.hd.end();)
+            {
+                if (e->second.lastUse + 600u < r.updates)
+                {
+                    if (e->second.id)
+                        glDeleteTextures(1, &e->second.id);
+                    e = r.hd.erase(e);
+                }
+                else
+                    ++e;
+            }
+        --r.hdBudget;
+        GLuint id = 0;
+        glGenTextures(1, &id);
+        glBindTexture(GL_TEXTURE_2D, id);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(width), static_cast<GLsizei>(height), 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, rgba.data());
+        glGenerateMipmap(GL_TEXTURE_2D);
+        uint32_t minAlpha = 255u;
+        for (const uint32_t texel : rgba)
+            minAlpha = std::min(minAlpha, texel >> 24);
+        Renderer::HdTexture &entry = r.hd[texture.hash];
+        entry.id = id;
+        entry.scaleX = static_cast<float>(width) / static_cast<float>(std::max<uint32_t>(texture.width, 1u));
+        entry.scaleY = static_cast<float>(height) / static_cast<float>(std::max<uint32_t>(texture.height, 1u));
+        entry.minAlpha = static_cast<uint8_t>(minAlpha);
+        entry.lastUse = r.updates;
+        if (std::fabs(entry.scaleX - entry.scaleY) > 0.02f * std::max(entry.scaleX, entry.scaleY))
+            std::fprintf(stderr, "[textures] %016llx: the picture is %ux%u, the texture %ux%u (other proportions)\n",
+                         static_cast<unsigned long long>(texture.hash), width, height, texture.width, texture.height);
+        if (++r.hdUploaded <= 3u || r.hdUploaded % 100u == 0u)
+            std::fprintf(stderr, "[textures] %llu pack pictures in use (last %016llx, %ux%u for %ux%u)\n",
+                         static_cast<unsigned long long>(r.hdUploaded), static_cast<unsigned long long>(texture.hash), width,
+                         height, texture.width, texture.height);
+        return &entry;
     }
 
     // (A - B) * C + D with A, B, D in {Cs, Cd, 0} and C in {As, Ad, FIX}, as
@@ -577,7 +693,9 @@ void main()
         int texMode = 0;
         bool feedback = false;
         GLuint textureId = 0;
-        float srcScale = 1.0f, sizeU = d.textureWidth, sizeV = d.textureHeight;
+        float srcScaleX = 1.0f, srcScaleY = 1.0f, sizeU = d.textureWidth, sizeV = d.textureHeight;
+        Renderer::CachedTexture *cached = nullptr;
+        const Renderer::HdTexture *hd = nullptr;
         if (d.prim.tme)
         {
             if (st.sourceFbp >= 0)
@@ -587,7 +705,7 @@ void main()
                 {
                     feedback = it->second.fbo == target.fbo;
                     textureId = feedback ? feedbackTexture(r, target) : it->second.color;
-                    srcScale = static_cast<float>(it->second.scale);
+                    srcScaleX = srcScaleY = static_cast<float>(it->second.scale);
                     sizeU = static_cast<float>(it->second.width);
                     sizeV = static_cast<float>(it->second.height);
                     texMode = 2;
@@ -595,8 +713,51 @@ void main()
             }
             else if (st.texture)
             {
-                textureId = textureFor(r, *st.texture);
+                cached = &textureFor(r, *st.texture);
+                textureId = cached->id;
                 texMode = 1;
+                hd = hdTextureFor(r, *st.texture);
+                if (hd)
+                {
+                    // Bilinear: the same coordinates at any size. Point
+                    // sampling picks the picture's own texels, like a scaled copy.
+                    textureId = hd->id;
+                    if (!d.linearFilter)
+                    {
+                        srcScaleX = hd->scaleX;
+                        srcScaleY = hd->scaleY;
+                    }
+                }
+            }
+        }
+        // Smooth textures: mip levels and anisotropic filtering for bilinear
+        // 3D surfaces (not sprites: text, HUD, movies, screen effects), and
+        // for pack pictures (which are bigger than the screen needs).
+        const bool triangles = d.prim.type == GS_PRIM_TRIANGLE || d.prim.type == GS_PRIM_TRISTRIP ||
+                               d.prim.type == GS_PRIM_TRIFAN;
+        const bool mip = texMode == 1 && d.linearFilter && (hd != nullptr || (triangles && gs_hires::smoothTextures()));
+        {
+            // PS2X_TEXTURE_STATS=1: every 2 s, how the textured draw runs were filtered.
+            static const bool s_stats = std::getenv("PS2X_TEXTURE_STATS") != nullptr;
+            static uint64_t s_runs[6] = {};
+            static double s_last = 0.0;
+            if (s_stats && texMode != 0)
+            {
+                ++s_runs[0];
+                s_runs[1] += texMode == 1;
+                s_runs[2] += texMode == 1 && triangles;
+                s_runs[3] += texMode == 1 && triangles && d.linearFilter;
+                s_runs[4] += mip;
+                s_runs[5] += hd != nullptr;
+                if (const double now = ps2xHostSeconds(); now - s_last >= 2.0)
+                {
+                    s_last = now;
+                    std::fprintf(stderr, "[textures] runs %llu: decoded %llu, 3D %llu, 3D bilinear %llu, smooth %llu, pack %llu\n",
+                                 static_cast<unsigned long long>(s_runs[0]), static_cast<unsigned long long>(s_runs[1]),
+                                 static_cast<unsigned long long>(s_runs[2]), static_cast<unsigned long long>(s_runs[3]),
+                                 static_cast<unsigned long long>(s_runs[4]), static_cast<unsigned long long>(s_runs[5]));
+                    std::fill(std::begin(s_runs), std::end(s_runs), 0u);
+                }
             }
         }
 
@@ -644,16 +805,23 @@ void main()
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, textureId);
             {
+                if (mip && !hd && !cached->mips)
+                {
+                    glGenerateMipmap(GL_TEXTURE_2D);
+                    cached->mips = true;
+                }
                 const GLint filter = d.linearFilter ? GL_LINEAR : GL_NEAREST;
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mip ? GL_LINEAR_MIPMAP_LINEAR : filter);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+                if (r.maxAniso > 1.0f)
+                    glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, mip ? r.maxAniso : 1.0f);
                 const uint32_t wrapU = ctx.clamp & 3u, wrapV = (ctx.clamp >> 2) & 3u;
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapU == 0u ? GL_REPEAT : GL_CLAMP_TO_EDGE);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapV == 0u ? GL_REPEAT : GL_CLAMP_TO_EDGE);
                 glUniform1i(r.uTexture, 0);
                 glUniform2f(r.uTexSize, sizeU, sizeV);
                 glUniform2f(r.uTexDims, static_cast<float>(d.textureWidth), static_cast<float>(d.textureHeight));
-                glUniform1f(r.uSrcScale, srcScale);
+                glUniform2f(r.uSrcScale, srcScaleX, srcScaleY);
                 glUniform1i(r.uFst, d.prim.fst ? 1 : 0);
                 glUniform1i(r.uLinear, d.linearFilter ? 1 : 0);
                 glUniform1i(r.uWrapU, wrapU == 0u ? 0 : 1);
@@ -663,6 +831,7 @@ void main()
             }
         }
         glUniform1i(r.uTexMode, texMode);
+        glUniform1i(r.uMip, mip ? 1 : 0);
 
         // Tests and masks.
         const uint64_t test = ctx.test;
@@ -700,7 +869,9 @@ void main()
             uint32_t minA = minAv; // untextured, or the texture's alpha unused
             if (texMode != 0 && ctx.tex0.tcc != 0u)
             {
-                const uint32_t minAt = (texMode == 1 && st.texture) ? st.texture->minAlpha : 0u;
+                uint32_t minAt = (texMode == 1 && st.texture) ? st.texture->minAlpha : 0u;
+                if (hd)
+                    minAt = std::min<uint32_t>(minAt, hd->minAlpha);
                 if (ctx.tex0.tfx == 0u)
                     minA = (minAt * minAv) >> 7;
                 else if (ctx.tex0.tfx == 2u)
@@ -712,6 +883,11 @@ void main()
             if ((atst == 5u && minA >= aref) || (atst == 6u && minA > aref))
                 testNeeded = false;
         }
+
+        // A test that drops failing pixels (AFAIL KEEP): averaged alpha would
+        // thin cut-outs (fences, foliage) out with distance; keep the
+        // full-size alpha there and smooth only the colour.
+        glUniform1i(r.uAlphaBase, (mip && testNeeded && afail == 0u) ? 1 : 0);
 
         const auto drawPasses = [&]()
         {
@@ -891,6 +1067,7 @@ namespace gs_hires_gl
         if (gs_hires::scale() == 0)
             return false;
         Renderer &r = renderer();
+        r.hdBudget = 8;
         if (!r.tried)
         {
             r.tried = true;
@@ -1024,6 +1201,10 @@ namespace gs_hires_gl
         for (auto &entry : r.textures)
             glDeleteTextures(1, &entry.second.id);
         r.textures.clear();
+        for (auto &entry : r.hd)
+            if (entry.second.id)
+                glDeleteTextures(1, &entry.second.id);
+        r.hd.clear();
         r.ready = false;
     }
 }
