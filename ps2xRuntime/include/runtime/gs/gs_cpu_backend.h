@@ -10,10 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace gs_hires
-{
-    struct Texture;
-}
+#include "runtime/gs/gs_hires.h"
 
 class GSCpuBackend final : public GSRasterBackend
 {
@@ -75,8 +72,9 @@ private:
         int y0 = 0;
         int y1 = -1;
         int32_t clut = -1; // index into m_pendingCluts, or -1
+        std::shared_ptr<const gs_hires::Texture> texture; // decoded texels to sample, or null (read VRAM)
     };
-    bool TryDeferUnlocked(const GSPrimitiveBatch &batch);
+    bool TryDeferUnlocked(const GSPrimitiveBatch &batch, const std::shared_ptr<const gs_hires::Texture> &texture);
     // Draws the queued primitives. wait = false (the renderer's own batch
     // flushes) may leave them drawing on the band threads while this thread
     // goes on reading GIF data: at most one batch in flight, drawn before
@@ -109,8 +107,14 @@ private:
     int m_pendingY0 = 0;
     int m_pendingY1 = -1;
     uint64_t m_pendingArea = 0;
+    // Texture tracking (VRAM page versions, frame buffers, decoded textures),
+    // shared by the software sampler and the higher-resolution recording.
+    // Fills the texture fields of st; m_trackLastSoftwareOk says whether the
+    // software sampler may read the decoded texels for this draw.
+    void TrackTextureUnlocked(const GSDrawState &state, gs_hires::State &st);
+    bool m_trackLastSoftwareOk = false;
     // Higher-resolution recording (runtime/gs/gs_hires.h, PS2X_HIRES).
-    void RecordHiresUnlocked(const GSPrimitiveBatch &batch);
+    void RecordHiresUnlocked(const GSPrimitiveBatch &batch, const gs_hires::State &st);
     void NoteHiresWriteUnlocked(uint32_t blockBase, uint32_t bufferWidth, uint8_t psm,
                                 uint32_t x, uint32_t y, uint32_t w, uint32_t h);
     void DecodeHiresTextureUnlocked(const GSDrawState &state, std::vector<uint32_t> &out);

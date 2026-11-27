@@ -35,6 +35,27 @@ namespace
     thread_local int t_bandY0 = 0;
     thread_local int t_bandY1 = -1;
     thread_local const uint16_t *t_clut = nullptr;
+    // Decoded texels of the texture the primitive being drawn samples (or
+    // null: read VRAM). Exactly what the per-texel VRAM read + CLUT give.
+    thread_local const gs_hires::Texture *t_texture = nullptr;
+
+    // PS2X_GS_DECODED=0: always sample textures from VRAM.
+    bool gsDecodedSampling()
+    {
+        static const bool s_on = []()
+        {
+            const char *text = std::getenv("PS2X_GS_DECODED");
+            return !(text && text[0] == '0');
+        }();
+        return s_on;
+    }
+
+    // Texture tracking (page versions, frame buffers, decoded textures) runs
+    // for the decoded sampler and for the higher-resolution recording.
+    bool gsTracking()
+    {
+        return gsDecodedSampling() || gs_hires::scale() != 0;
+    }
     constexpr int kBandRows = 16;
 
     // Runs fn(bandY0, bandY1) over [y0, y1] in parallel row bands when a
@@ -772,8 +793,17 @@ void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
         return;
     if (batch.state.prim.aa1)
         g_gsAa1Primitives.fetch_add(1u, std::memory_order_relaxed);
-    if (gs_hires::scale() != 0)
-        RecordHiresUnlocked(batch);
+    std::shared_ptr<const gs_hires::Texture> decoded;
+    if (gsTracking())
+    {
+        gs_hires::State st;
+        st.draw = batch.state;
+        TrackTextureUnlocked(batch.state, st);
+        if (gs_hires::scale() != 0)
+            RecordHiresUnlocked(batch, st);
+        if (gsDecodedSampling() && m_trackLastSoftwareOk)
+            decoded = st.texture;
+    }
     static const bool s_batching = []()
     {
         const char *text = std::getenv("PS2X_GS_BATCH");
@@ -783,13 +813,15 @@ void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
         return !(std::getenv("PS2X_GSLOAD") || std::getenv("PS2X_TBPTRACE") || std::getenv("PS2X_TEXDUMP") ||
                  std::getenv("PS2X_PROBE") || std::getenv("PS2X_FRAMEDUMP"));
     }();
-    if (s_batching && TryDeferUnlocked(batch))
+    if (s_batching && TryDeferUnlocked(batch, decoded))
         return;
     FlushPendingUnlocked();
+    t_texture = decoded.get();
     DrawPrimitive(batch);
+    t_texture = nullptr;
 }
 
-bool GSCpuBackend::TryDeferUnlocked(const GSPrimitiveBatch &batch)
+bool GSCpuBackend::TryDeferUnlocked(const GSPrimitiveBatch &batch, const std::shared_ptr<const gs_hires::Texture> &texture)
 {
     const GSDrawState &state = batch.state;
     const auto &ctx = state.context;
@@ -897,6 +929,7 @@ bool GSCpuBackend::TryDeferUnlocked(const GSPrimitiveBatch &batch)
     pending.batch = batch;
     pending.y0 = y0;
     pending.y1 = y1;
+    pending.texture = texture;
     if (state.prim.tme && (isFourBitIndexedPsm(ctx.tex0.psm) || isEightBitIndexedPsm(ctx.tex0.psm)))
     {
         if (!m_pendingClutCurrent)
@@ -936,9 +969,11 @@ void GSCpuBackend::DrawPendingSerialUnlocked()
     for (const PendingPrimitive &pending : m_pending)
     {
         t_clut = pending.clut >= 0 ? m_pendingCluts[static_cast<size_t>(pending.clut)].data() : nullptr;
+        t_texture = pending.texture.get();
         DrawPrimitiveCore(pending.batch);
     }
     t_clut = nullptr;
+    t_texture = nullptr;
 }
 
 void GSCpuBackend::WaitInFlightUnlocked()
@@ -989,12 +1024,14 @@ void GSCpuBackend::DrawBandJob(void *context, size_t index)
         if (pending.y1 < by0 || pending.y0 > by1)
             continue;
         t_clut = pending.clut >= 0 ? cluts[static_cast<size_t>(pending.clut)].data() : nullptr;
+        t_texture = pending.texture.get();
         j.self->DrawPrimitiveCore(pending.batch);
     }
     t_inBand = false;
     t_bandY0 = 0;
     t_bandY1 = -1;
     t_clut = nullptr;
+    t_texture = nullptr;
 }
 
 void GSCpuBackend::FlushPendingUnlocked(bool wait)
@@ -2077,34 +2114,95 @@ uint32_t GSCpuBackend::SampleTexture(const GSDrawState &state, float s, float t,
         texVf = t * invQ * static_cast<float>(texH);
     }
 
+    // PS2X_GS_TEXCHECK=1: compare every decoded texel with the VRAM read.
+    static const bool s_texCheck = std::getenv("PS2X_GS_TEXCHECK") != nullptr;
+
+    // Decoded texels (repeat/clamp only): the same coordinates, wrapping and
+    // blending arithmetic as below, without a VRAM read and CLUT lookup (or
+    // a thread-local access) per texel.
+    const gs_hires::Texture *const decodedTex = t_texture;
+    const auto fastSample = [&]() -> uint32_t
+    {
+        const uint32_t *texels = decodedTex->rgba.data();
+        const size_t stride = decodedTex->width;
+        const auto at = [&](int u, int v) -> uint32_t
+        {
+            u = wrapTextureCoordinate(u, texW, wrapU, minU, maxU);
+            v = wrapTextureCoordinate(v, texH, wrapV, minV, maxV);
+            return texels[static_cast<size_t>(v) * stride + static_cast<size_t>(u)];
+        };
+        if (!state.linearFilter)
+        {
+            if (gsPixelRules())
+                return at(static_cast<int>(std::floor(texUf - 0.5f)), static_cast<int>(std::floor(texVf - 0.5f)));
+            return at(static_cast<int>(texUf), static_cast<int>(texVf));
+        }
+        const float sampleU = texUf - 0.5f;
+        const float sampleV = texVf - 0.5f;
+        const int u0 = static_cast<int>(std::floor(sampleU));
+        const int v0 = static_cast<int>(std::floor(sampleV));
+        const float fx = sampleU - static_cast<float>(u0);
+        const float fy = sampleV - static_cast<float>(v0);
+        const uint32_t c00 = at(u0, v0), c10 = at(u0 + 1, v0), c01 = at(u0, v0 + 1), c11 = at(u0 + 1, v0 + 1);
+        uint32_t out = 0u;
+        for (uint32_t shift = 0; shift < 32u; shift += 8u)
+            out |= static_cast<uint32_t>(lerpChannel(static_cast<uint8_t>(c00 >> shift), static_cast<uint8_t>(c10 >> shift),
+                                                     static_cast<uint8_t>(c01 >> shift), static_cast<uint8_t>(c11 >> shift), fx, fy))
+                   << shift;
+        return out;
+    };
+    if (decodedTex)
+    {
+        if (!s_texCheck)
+            return fastSample();
+        // Check: the full VRAM path must give the same texel.
+        const uint32_t fast = fastSample();
+        t_texture = nullptr;
+        const uint32_t slow = SampleTexture(state, s, t, q, u, v);
+        t_texture = decodedTex;
+        static std::atomic<uint64_t> s_checked{0u}, s_bad{0u};
+        const uint64_t n = s_checked.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (fast != slow && s_bad.fetch_add(1u, std::memory_order_relaxed) < 20u)
+            std::fprintf(stderr, "[gstex] decoded sample differs: tbp=%u psm=0x%x linear=%d fast=%08x vram=%08x\n", tex.tbp0,
+                         tex.psm, state.linearFilter ? 1 : 0, fast, slow);
+        if ((n & ((1u << 24) - 1u)) == 0u)
+            std::fprintf(stderr, "[gstex] checked %llu decoded samples, %llu differ\n", static_cast<unsigned long long>(n),
+                         static_cast<unsigned long long>(s_bad.load()));
+        return slow;
+    }
+
     auto samplePoint = [&](int sampleU, int sampleV) -> uint32_t
     {
         sampleU = wrapTextureCoordinate(sampleU, texW, wrapU, minU, maxU);
         sampleV = wrapTextureCoordinate(sampleV, texH, wrapV, minV, maxV);
 
         u32 out = ReadTextureVramUnlocked(tex.psm, tex.tbp0, tex.tbw, sampleU, sampleV);
-
+        uint32_t viaVram = 0xFFFF00FFu;
         switch (tex.psm)
         {
         case GS_PSM_CT32:
         case GS_PSM_Z32:
         case GS_PSM_CT24:
         case GS_PSM_Z24:
-            return applyTexa(state.texa, tex.psm, out);
+            viaVram = applyTexa(state.texa, tex.psm, out);
+            break;
         case GS_PSM_CT16:
         case GS_PSM_CT16S:
         case GS_PSM_Z16:
         case GS_PSM_Z16S:
-            return applyTexa(state.texa, tex.psm, Rgba5551ToRgba8888(out));
+            viaVram = applyTexa(state.texa, tex.psm, Rgba5551ToRgba8888(static_cast<u16>(out)));
+            break;
         case GS_PSM_T8:
         case GS_PSM_T8H:
         case GS_PSM_T4:
         case GS_PSM_T4HL:
         case GS_PSM_T4HH:
-            return LookupCLUT(state, static_cast<u8>(out), tex.cpsm, tex.csm, tex.csa, tex.psm);
+            viaVram = LookupCLUT(state, static_cast<u8>(out), tex.cpsm, tex.csm, tex.csa, tex.psm);
+            break;
+        default:
+            break;
         }
-
-        return 0xFFFF00FFu;
+        return viaVram;
     };
 
     if (!state.linearFilter)
@@ -2656,7 +2754,7 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 
         if (m_transferState.copiedPixels >= totalPixels)
         {
-            if (gs_hires::scale() != 0)
+            if (gsTracking())
                 NoteHiresWriteUnlocked(dbp, dbw * 64u, dpsm, dsax, m_transfer.trxpos.dsay, rrw, m_transfer.trxreg.rrh);
             m_transferState.direction = 3u;
             m_transferState.totalPixels = 0u;
@@ -2780,7 +2878,7 @@ void GSCpuBackend::PerformLocalToLocalTransfer()
 
     m_transferState.copiedPixels = total;
     m_transferState.direction = 3u;
-    if (gs_hires::scale() != 0)
+    if (gsTracking())
         NoteHiresWriteUnlocked(m_transfer.bitbltbuf.dbp, std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u) * 64u,
                                m_transfer.bitbltbuf.dpsm, m_transfer.trxpos.dsax, m_transfer.trxpos.dsay, rrw, rrh);
 }
@@ -2904,7 +3002,7 @@ bool GSCpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
                 }
                 WriteVramUnlocked(context.frame.psm, fbp, fbw, x, y, pixel);
             }
-        if (gs_hires::scale() != 0)
+        if (gsTracking())
             RecordHiresClearUnlocked(context, (rgba & 0x00FFFFFFu) | (static_cast<uint32_t>(a) << 24u), x0, y0, x1, y1);
         return true;
     }
@@ -2924,7 +3022,7 @@ bool GSCpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
                 }
                 WriteVramUnlocked(context.frame.psm, fbp, fbw, x, y, pixel);
             }
-        if (gs_hires::scale() != 0)
+        if (gsTracking())
             RecordHiresClearUnlocked(context, (rgba & 0x00FFFFFFu) | (static_cast<uint32_t>(a) << 24u), x0, y0, x1, y1);
         return true;
     }
@@ -3024,8 +3122,10 @@ void GSCpuBackend::NoteHiresWriteUnlocked(uint32_t blockBase, uint32_t bufferWid
     const VramPageMask rectPages = vramPagesUncached(blockBase * 256u, widthPixels, std::max(widthPixels, x + w) - 1u, psm,
                                                      static_cast<int>(y), static_cast<int>(y + h - 1u));
     rec.touchPages(rectPages);
-    WaitInFlightForPagesUnlocked(rectPages, true); // read back below
     ++m_hiresWriteGen;
+    if (gs_hires::scale() == 0)
+        return; // only the page versions matter without the GPU copies
+    WaitInFlightForPagesUnlocked(rectPages, true); // read back below
     uint32_t fbWidth = 0;
     if ((blockBase % 32u) != 0u || !hiresColorPsm(psm) || !rec.isFrameBuffer(blockBase / 32u, fbWidth) || fbWidth != widthPixels)
         return;
@@ -3082,18 +3182,19 @@ void GSCpuBackend::RecordHiresClearUnlocked(const GSContext &context, uint32_t r
         v.b = static_cast<uint8_t>(rgba >> 16u);
         v.a = static_cast<uint8_t>(rgba >> 24u);
     }
-    RecordHiresUnlocked(batch);
+    gs_hires::State st;
+    st.draw = batch.state;
+    TrackTextureUnlocked(batch.state, st);
+    if (gs_hires::scale() != 0)
+        RecordHiresUnlocked(batch, st);
 }
 
-void GSCpuBackend::RecordHiresUnlocked(const GSPrimitiveBatch &batch)
+void GSCpuBackend::TrackTextureUnlocked(const GSDrawState &state, gs_hires::State &st)
 {
     gs_hires::Recorder &rec = gs_hires::recorder();
-    const GSDrawState &state = batch.state;
     const GSContext &ctx = state.context;
     const uint32_t frameWidth = std::max<uint32_t>(ctx.frame.fbw, 1u) * 64u;
 
-    gs_hires::State st;
-    st.draw = state;
     const bool unchanged = m_hiresHaveLast && m_hiresLastWriteGen == m_hiresWriteGen &&
                            m_hiresLastClutGen == m_hiresClutGen && hiresSameDraw(state, m_hiresLastDraw);
     if (unchanged)
@@ -3205,6 +3306,21 @@ void GSCpuBackend::RecordHiresUnlocked(const GSPrimitiveBatch &batch)
                 }
             }
         }
+        // The software sampler may read the decoded texels unless they can
+        // change under this run of draws: a draw reading pages it writes
+        // (the light-visibility averaging), or region wrap modes that read
+        // outside the texture.
+        m_trackLastSoftwareOk = false;
+        if (st.texture && (ctx.clamp & 3u) < 2u && ((ctx.clamp >> 2) & 3u) < 2u)
+        {
+            const VramPageMask &texPages = texturePages(state);
+            const bool feedback =
+                pagesIntersect(texPages, vramPages(ctx.frame.fbp * 8192u, frameWidth, frameWidth - 1u, ctx.frame.psm,
+                                                   ctx.scissor.y0, ctx.scissor.y1)) ||
+                (!ctx.zbuf.zmask && pagesIntersect(texPages, vramPages(ctx.zbuf.zbp * 8192u, frameWidth, frameWidth - 1u,
+                                                                         ctx.zbuf.psm, ctx.scissor.y0, ctx.scissor.y1)));
+            m_trackLastSoftwareOk = !feedback;
+        }
         m_hiresHaveLast = true;
         m_hiresLastDraw = state;
         m_hiresLastWriteGen = m_hiresWriteGen;
@@ -3213,6 +3329,13 @@ void GSCpuBackend::RecordHiresUnlocked(const GSPrimitiveBatch &batch)
         m_hiresLastSource = st.sourceFbp;
         m_hiresLastSourceWidth = st.sourceWidth;
     }
+}
+
+void GSCpuBackend::RecordHiresUnlocked(const GSPrimitiveBatch &batch, const gs_hires::State &st)
+{
+    gs_hires::Recorder &rec = gs_hires::recorder();
+    const GSDrawState &state = batch.state;
+    const GSContext &ctx = state.context;
 
     gs_hires::Prim prim;
     prim.type = static_cast<uint8_t>(state.prim.type);
