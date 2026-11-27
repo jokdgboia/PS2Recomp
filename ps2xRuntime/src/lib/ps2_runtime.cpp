@@ -4745,6 +4745,9 @@ void PS2Runtime::run()
             (screenHeight - dstHeight) * 0.5f,
             dstWidth,
             dstHeight};
+        // While the scaled picture is shown, the software GS only records
+        // (no pixels drawn on the CPU); the PS2 picture (H) needs them again.
+        gs_hires::setGpuOnly(hiresShown && s_hiresView);
         if (hiresShown)
         {
             // The scaled copy: opaque (its alpha is the GS's, not coverage),

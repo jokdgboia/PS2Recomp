@@ -1,6 +1,8 @@
 #include "runtime/gs/gs_hires.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -158,5 +160,43 @@ namespace gs_hires
     {
         static Recorder s_recorder;
         return s_recorder;
+    }
+
+    namespace
+    {
+        std::atomic<bool> g_gpuOnly{false};
+        std::atomic<bool> g_gpuOnlyTripped{false};
+    }
+
+    bool gpuOnlyAllowed()
+    {
+        static const bool s_allowed = []()
+        {
+            const char *text = std::getenv("PS2X_GPU_ONLY");
+            return !(text && text[0] == '0');
+        }();
+        return s_allowed && scale() != 0;
+    }
+
+    void setGpuOnly(bool on)
+    {
+        g_gpuOnly.store(on && gpuOnlyAllowed() && !g_gpuOnlyTripped.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    }
+
+    bool gpuOnly()
+    {
+        return g_gpuOnly.load(std::memory_order_relaxed);
+    }
+
+    void tripGpuOnly(const char *why)
+    {
+        if (!g_gpuOnlyTripped.exchange(true))
+            std::fprintf(stderr, "[gs] drawing on the CPU again for this session: %s\n", why);
+        g_gpuOnly.store(false, std::memory_order_relaxed);
+    }
+
+    bool gpuOnlyTripped()
+    {
+        return g_gpuOnlyTripped.load(std::memory_order_relaxed);
     }
 }

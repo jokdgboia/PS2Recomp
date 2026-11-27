@@ -124,6 +124,17 @@ namespace gs_hires
     };
 
     Recorder &recorder();
+
+    // GPU-only drawing: while the scaled picture is shown, the software GS
+    // skips drawing pixels into frame buffers (the GPU redraw makes the
+    // picture). The window thread sets it each frame; the GS reads it.
+    // It stops for good (tripped) when the game reads back pixels that only
+    // the GPU drew. PS2X_GPU_ONLY=0 keeps the CPU drawing everything.
+    bool gpuOnlyAllowed();
+    void setGpuOnly(bool on);
+    bool gpuOnly();
+    void tripGpuOnly(const char *why);
+    bool gpuOnlyTripped();
 }
 
 // Window side (gs_hires_gl.cpp): replays the recorded stream into the scaled

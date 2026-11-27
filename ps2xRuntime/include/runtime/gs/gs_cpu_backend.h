@@ -113,6 +113,15 @@ private:
     // software sampler may read the decoded texels for this draw.
     void TrackTextureUnlocked(const GSDrawState &state, gs_hires::State &st);
     bool m_trackLastSoftwareOk = false;
+    // GPU-only drawing (gs_hires::gpuOnly): pages whose pixels only the GPU
+    // drew. The game reading them back (texture, CLUT, transfer source)
+    // switches CPU drawing back on.
+    std::array<uint64_t, 8> m_gpuOnlyWritten{};
+    bool m_gpuOnlyWasOn = false;
+    bool m_trackTexSuspect = false; // the current texture's extent reaches such pages: check per primitive
+    void CheckGpuOnlyReadUnlocked(const std::array<uint64_t, 8> &pages, const char *what);
+    void CheckGpuOnlyTexelsUnlocked(const GSPrimitiveBatch &batch);
+    std::array<uint32_t, 512> m_gpuOnlyDbgWriter{}; // PS2X_GPUONLY_DEBUG: last GPU-only writer of each page
     // Higher-resolution recording (runtime/gs/gs_hires.h, PS2X_HIRES).
     void RecordHiresUnlocked(const GSPrimitiveBatch &batch, const gs_hires::State &st);
     void NoteHiresWriteUnlocked(uint32_t blockBase, uint32_t bufferWidth, uint8_t psm,

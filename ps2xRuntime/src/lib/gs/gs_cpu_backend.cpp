@@ -503,6 +503,212 @@ namespace
         return vramPages(tex.tbp0 * 256u, bufferWidth, width - 1u, tex.psm, 0, static_cast<int>(height) - 1);
     }
 
+    // Frame pages (and depth pages, when written) one primitive can draw
+    // into: its bounds with a pixel of margin, inside the scissor. Into
+    // frameOnly the frame pages alone.
+    VramPageMask primitiveWritePages(const GSPrimitiveBatch &batch, VramPageMask *frameOnly = nullptr)
+    {
+        const GSContext &ctx = batch.state.context;
+        const float ofx = static_cast<float>(ctx.xyoffset.ofx >> 4);
+        const float ofy = static_cast<float>(ctx.xyoffset.ofy >> 4);
+        float minX = 1.0e9f, maxX = -1.0e9f, minY = 1.0e9f, maxY = -1.0e9f;
+        bool ok = batch.vertexCount != 0u;
+        for (uint32_t i = 0; i < batch.vertexCount && i < 3u; ++i)
+        {
+            const float vx = batch.vertices[i].x - ofx, vy = batch.vertices[i].y - ofy;
+            if (!(vx == vx) || !(vy == vy))
+                ok = false;
+            minX = std::min(minX, vx);
+            maxX = std::max(maxX, vx);
+            minY = std::min(minY, vy);
+            maxY = std::max(maxY, vy);
+        }
+        const int sx0 = static_cast<int>(ctx.scissor.x0), sx1 = static_cast<int>(ctx.scissor.x1);
+        const int sy0 = static_cast<int>(ctx.scissor.y0), sy1 = static_cast<int>(ctx.scissor.y1);
+        const auto clampTo = [](float value, int lo, int hi)
+        {
+            const float c = std::min(std::max(value, -65536.0f), 65536.0f);
+            return std::clamp(static_cast<int>(c), lo, std::max(lo, hi));
+        };
+        int y0 = sy0, y1 = sy1, x1 = sx1;
+        if (ok)
+        {
+            y0 = clampTo(std::floor(minY) - 1.0f, sy0, sy1);
+            y1 = clampTo(std::ceil(maxY) + 1.0f, sy0, sy1);
+            x1 = clampTo(std::ceil(maxX) + 1.0f, sx0, sx1);
+        }
+        const uint32_t frameWidth = std::max<uint32_t>(ctx.frame.fbw, 1u) * 64u;
+        const uint32_t maxX1 = static_cast<uint32_t>(std::max(x1, 0));
+        VramPageMask mask = vramPagesUncached(ctx.frame.fbp * 8192u, frameWidth, maxX1, ctx.frame.psm, y0, y1);
+        if (frameOnly)
+            *frameOnly = mask;
+        if (!ctx.zbuf.zmask)
+            pagesAdd(mask, vramPagesUncached(ctx.zbuf.zbp * 8192u, frameWidth, maxX1, ctx.zbuf.psm, y0, y1));
+        return mask;
+    }
+
+    // An opaque fill: an untextured sprite that writes every pixel whatever
+    // was there (no blending, alpha or destination-alpha test, frame mask;
+    // depth test off or always). Cheap on the CPU.
+    bool plainFill(const GSDrawState &state)
+    {
+        if (state.prim.type != GS_PRIM_SPRITE || state.prim.tme || state.prim.abe)
+            return false;
+        const GSContext &ctx = state.context;
+        if (ctx.frame.fbmsk != 0u)
+            return false;
+        const uint64_t test = ctx.test;
+        if ((test & 1u) && ((test >> 1) & 7u) != 1u)
+            return false; // alpha test that can fail
+        if ((test >> 14) & 1u)
+            return false; // destination alpha test
+        if (((test >> 16) & 1u) && ((test >> 17) & 3u) != 1u)
+            return false; // depth test that can fail
+        return true;
+    }
+
+    // Pages of a buffer that a fill sprite covers completely.
+    void addCoveredPages(VramPageMask &mask, uint32_t basePage, uint32_t bufferWidth, uint32_t psm, int x0, int y0, int x1, int y1)
+    {
+        if (psm == GS_PSM_T8 || psm == GS_PSM_T4 || psm == GS_PSM_T8H || psm == GS_PSM_T4HL || psm == GS_PSM_T4HH)
+            return;
+        uint32_t pw = 64u, ph = 32u;
+        vramPageDims(psm, pw, ph);
+        const int perRow = static_cast<int>(std::max<uint32_t>(1u, (bufferWidth + pw - 1u) / pw));
+        const int pxFirst = (x0 + static_cast<int>(pw) - 1) / static_cast<int>(pw);
+        const int pxLast = std::min((x1 + 1) / static_cast<int>(pw) - 1, perRow - 1);
+        const int pyFirst = (y0 + static_cast<int>(ph) - 1) / static_cast<int>(ph);
+        const int pyLast = (y1 + 1) / static_cast<int>(ph) - 1;
+        if (pxLast < pxFirst || pyLast < pyFirst || pyLast - pyFirst > 512)
+            return;
+        for (int py = pyFirst; py <= pyLast; ++py)
+            for (int px = pxFirst; px <= pxLast; ++px)
+            {
+                const uint32_t page = (basePage + static_cast<uint32_t>(py * perRow + px)) % 512u;
+                mask[page / 64u] |= 1ull << (page % 64u);
+            }
+    }
+
+    // The frame (and depth, when written) pages a fill sprite covers
+    // completely: its pixels are x0 <= x < x1 (and y), inside the scissor.
+    VramPageMask fillCoveredPages(const GSPrimitiveBatch &batch)
+    {
+        VramPageMask mask{};
+        if (batch.vertexCount < 2u)
+            return mask;
+        const GSContext &ctx = batch.state.context;
+        const float ofx = static_cast<float>(ctx.xyoffset.ofx >> 4);
+        const float ofy = static_cast<float>(ctx.xyoffset.ofy >> 4);
+        const GSVertex &a = batch.vertices[0], &b = batch.vertices[1];
+        const float fx0 = std::min(a.x, b.x) - ofx, fx1 = std::max(a.x, b.x) - ofx;
+        const float fy0 = std::min(a.y, b.y) - ofy, fy1 = std::max(a.y, b.y) - ofy;
+        if (!(fx0 == fx0) || !(fx1 == fx1) || !(fy0 == fy0) || !(fy1 == fy1) || fx0 < -4096.0f || fy0 < -4096.0f ||
+            fx1 > 4096.0f || fy1 > 4096.0f)
+            return mask;
+        const int x0 = std::max(static_cast<int>(std::ceil(fx0)), static_cast<int>(ctx.scissor.x0));
+        const int x1 = std::min(static_cast<int>(std::ceil(fx1)) - 1, static_cast<int>(ctx.scissor.x1));
+        const int y0 = std::max(static_cast<int>(std::ceil(fy0)), static_cast<int>(ctx.scissor.y0));
+        const int y1 = std::min(static_cast<int>(std::ceil(fy1)) - 1, static_cast<int>(ctx.scissor.y1));
+        if (x1 < x0 || y1 < y0)
+            return mask;
+        const uint32_t width = std::max<uint32_t>(ctx.frame.fbw, 1u) * 64u;
+        addCoveredPages(mask, ctx.frame.fbp, width, ctx.frame.psm, x0, y0, x1, y1);
+        if (!ctx.zbuf.zmask)
+        {
+            addCoveredPages(mask, ctx.zbuf.zbp, width, ctx.zbuf.psm, x0, y0, x1, y1);
+        }
+        return mask;
+    }
+
+    // Pages holding the texels one primitive samples: its UV/STQ bounds,
+    // through the wrap modes. False when they
+    // can't be bounded (then use texturePages). A texture's declared size is
+    // often far bigger than what is drawn from it (the movie frames are a
+    // 1024x1024 texture whose extent wraps around VRAM).
+    bool primitiveTexturePages(const GSPrimitiveBatch &batch, VramPageMask &out)
+    {
+        const GSDrawState &state = batch.state;
+        const auto &tex = state.context.tex0;
+        const uint64_t clamp = state.context.clamp;
+        const float tw = static_cast<float>(std::max<uint32_t>(state.textureWidth, 1u));
+        const float th = static_cast<float>(std::max<uint32_t>(state.textureHeight, 1u));
+        float u0 = 1e30f, u1 = -1e30f, v0 = 1e30f, v1 = -1e30f;
+        int sign = 0;
+        for (uint32_t i = 0; i < batch.vertexCount && i < 3u; ++i)
+        {
+            const GSVertex &vx = batch.vertices[i];
+            float u, v;
+            if (state.prim.fst)
+            {
+                u = static_cast<float>(vx.u) / 16.0f;
+                v = static_cast<float>(vx.v) / 16.0f;
+            }
+            else
+            {
+                // s/q stays between the vertices' values when q keeps its sign.
+                const int qs = vx.q > 0.0f ? 1 : (vx.q < 0.0f ? -1 : 0);
+                if (qs == 0 || (sign != 0 && qs != sign))
+                    return false;
+                sign = qs;
+                u = vx.s / vx.q * tw;
+                v = vx.t / vx.q * th;
+            }
+            if (!(u == u) || !(v == v))
+                return false;
+            u0 = std::min(u0, u);
+            u1 = std::max(u1, u);
+            v0 = std::min(v0, v);
+            v1 = std::max(v1, v);
+        }
+        if (u0 > u1 || u1 - u0 > 4096.0f || v1 - v0 > 4096.0f)
+            return false;
+        const auto axis = [](uint32_t mode, uint32_t lo, uint32_t hi, float size, float a, float b, int &first, int &last)
+        {
+            // The texels the pixels land on, with half a texel of tolerance
+            // at the far edge (pixels sample short of it; a bilinear tap
+            // past them weighs at most half at the outermost pixels). The
+            // movie frames (v 0.5..480.5) would trip on row 480, after the
+            // uploaded picture, which no pixel really uses.
+            const float fa = std::floor(a), fb = std::max(fa, std::ceil(b - 0.5f) - 1.0f);
+            const int n = static_cast<int>(size);
+            switch (mode)
+            {
+            case 0: // repeat
+                if (fa >= 0.0f && fb <= size - 1.0f)
+                {
+                    first = static_cast<int>(fa);
+                    last = static_cast<int>(fb);
+                }
+                else
+                {
+                    first = 0;
+                    last = n - 1;
+                }
+                return true;
+            case 1: // clamp
+                first = std::clamp(static_cast<int>(std::max(fa, -1.0f)), 0, n - 1);
+                last = std::clamp(static_cast<int>(std::min(fb, size)), 0, n - 1);
+                return true;
+            case 2: // region clamp
+                first = std::clamp(static_cast<int>(std::max(fa, -1.0f)), static_cast<int>(lo), static_cast<int>(hi));
+                last = std::clamp(static_cast<int>(std::min(fb, 2048.0f)), static_cast<int>(lo), static_cast<int>(hi));
+                return true;
+            default: // region repeat: any texel the masks allow
+                return false;
+            }
+        };
+        int x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+        if (!axis(static_cast<uint32_t>(clamp & 0x3u), static_cast<uint32_t>((clamp >> 4) & 0x3FFu),
+                  static_cast<uint32_t>((clamp >> 14) & 0x3FFu), tw, u0, u1, x0, x1) ||
+            !axis(static_cast<uint32_t>((clamp >> 2) & 0x3u), static_cast<uint32_t>((clamp >> 24) & 0x3FFu),
+                  static_cast<uint32_t>((clamp >> 34) & 0x3FFu), th, v0, v1, y0, y1))
+            return false;
+        (void)x0;
+        const uint32_t bufferWidth = std::max<uint32_t>(tex.tbw, 1u) * 64u;
+        out = vramPagesUncached(tex.tbp0 * 256u, bufferWidth, static_cast<uint32_t>(std::max(x1, 0)), tex.psm, y0, y1);
+        return true;
+    }
+
     uint8_t lerpChannel(uint8_t c00, uint8_t c10, uint8_t c01, uint8_t c11, float fx, float fy)
     {
         const float top = static_cast<float>(c00) + (static_cast<float>(c10) - static_cast<float>(c00)) * fx;
@@ -804,6 +1010,43 @@ void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
         if (gsDecodedSampling() && m_trackLastSoftwareOk)
             decoded = st.texture;
     }
+    if (m_trackTexSuspect && gs_hires::gpuOnly())
+        CheckGpuOnlyTexelsUnlocked(batch);
+    const bool gpuOnlyFill = gs_hires::gpuOnly() && plainFill(batch.state);
+    if (gpuOnlyFill)
+    {
+        // Drawn on the CPU as well (below): what it covers holds real pixels again.
+        const VramPageMask covered = fillCoveredPages(batch);
+        for (size_t i = 0; i < m_gpuOnlyWritten.size(); ++i)
+            m_gpuOnlyWritten[i] &= ~covered[i];
+        m_gpuOnlyWasOn = true;
+    }
+    else if (gs_hires::gpuOnly())
+    {
+        // The GPU redraw makes the picture: record only (above).
+        VramPageMask frameOnly{};
+        const VramPageMask drawn = primitiveWritePages(batch, &frameOnly);
+        pagesAdd(m_gpuOnlyWritten, drawn);
+        m_gpuOnlyWasOn = true;
+        static const bool s_dbg = std::getenv("PS2X_GPUONLY_DEBUG") != nullptr;
+        if (s_dbg)
+        {
+            const GSContext &ctx = batch.state.context;
+            for (uint32_t page = 0; page < 512u; ++page)
+                if (drawn[page / 64u] >> (page % 64u) & 1u)
+                    m_gpuOnlyDbgWriter[page] = (frameOnly[page / 64u] >> (page % 64u) & 1u)
+                                                   ? (ctx.frame.fbp | (ctx.frame.fbw << 9) | (uint32_t(ctx.frame.psm) << 16))
+                                                   : (ctx.zbuf.zbp | (ctx.frame.fbw << 9) | (uint32_t(ctx.zbuf.psm) << 16) | 0x80000000u);
+        }
+        return;
+    }
+    if (m_gpuOnlyWasOn && !gpuOnlyFill)
+    {
+        // CPU drawing resumed (the PS2 picture is shown, or the game read
+        // back pixels): frame buffers are redrawn from the next frame on.
+        m_gpuOnlyWritten.fill(0u);
+        m_gpuOnlyWasOn = false;
+    }
     static const bool s_batching = []()
     {
         const char *text = std::getenv("PS2X_GS_BATCH");
@@ -974,6 +1217,77 @@ void GSCpuBackend::DrawPendingSerialUnlocked()
     }
     t_clut = nullptr;
     t_texture = nullptr;
+}
+
+void GSCpuBackend::CheckGpuOnlyReadUnlocked(const std::array<uint64_t, 8> &pages, const char *what)
+{
+    if (!m_gpuOnlyWasOn || !pagesIntersect(pages, m_gpuOnlyWritten))
+        return;
+    static int s_detail = 0;
+    if (std::getenv("PS2X_GPUONLY_DEBUG") && s_detail++ < 40)
+    {
+        std::fprintf(stderr, "[gpuonly] read pages:");
+        for (uint32_t page = 0; page < 512u; ++page)
+            if (pages[page / 64u] >> (page % 64u) & 1u)
+                std::fprintf(stderr, " %u", page);
+        std::fprintf(stderr, "\n[gpuonly] GPU-only among them:");
+        uint32_t lastWriter = UINT32_MAX;
+        for (uint32_t page = 0; page < 512u; ++page)
+            if ((pages[page / 64u] & m_gpuOnlyWritten[page / 64u]) >> (page % 64u) & 1u)
+            {
+                std::fprintf(stderr, " %u", page);
+                if (m_gpuOnlyDbgWriter[page] != lastWriter)
+                {
+                    lastWriter = m_gpuOnlyDbgWriter[page];
+                    std::fprintf(stderr, "=%s(bp %u fbw %u psm 0x%x)", (lastWriter & 0x80000000u) ? "Z" : "F",
+                                 lastWriter & 0x1FFu, (lastWriter >> 9) & 0x3Fu, (lastWriter >> 16) & 0x3Fu);
+                }
+            }
+        std::fprintf(stderr, "\n");
+    }
+    char why[160];
+    std::snprintf(why, sizeof(why), "the game reads %s, which only the GPU drew", what);
+    static const bool s_logOnly = []()
+    {
+        const char *text = std::getenv("PS2X_GPUONLY_DEBUG");
+        return text && text[0] == '2';
+    }();
+    if (s_logOnly)
+    {
+        static int s_logged = 0;
+        if (s_logged++ < 40)
+            std::fprintf(stderr, "[gpuonly] would trip: %s\n", why);
+        return;
+    }
+    gs_hires::tripGpuOnly(why);
+}
+
+void GSCpuBackend::CheckGpuOnlyTexelsUnlocked(const GSPrimitiveBatch &batch)
+{
+    VramPageMask pages{};
+    if (!primitiveTexturePages(batch, pages))
+        pages = texturePages(batch.state);
+    if (!m_gpuOnlyWasOn || !pagesIntersect(pages, m_gpuOnlyWritten))
+        return;
+    const GSContext &ctx = batch.state.context;
+    static int s_detail = 0;
+    if (std::getenv("PS2X_GPUONLY_DEBUG") && s_detail++ < 40)
+    {
+        std::fprintf(stderr, "[gpuonly] fst=%u verts=%u", batch.state.prim.fst, batch.vertexCount);
+        for (uint32_t i = 0; i < batch.vertexCount && i < 3u; ++i)
+            std::fprintf(stderr, " (u=%u v=%u s=%g t=%g q=%g)", batch.vertices[i].u, batch.vertices[i].v,
+                         batch.vertices[i].s, batch.vertices[i].t, batch.vertices[i].q);
+        std::fprintf(stderr, " clamp=0x%llx zbp=%u zmsk=%u test=0x%llx tfx=%u tcc=%u abe=%u alpha=0x%llx rgba=(%u,%u,%u,%u)\n",
+                     static_cast<unsigned long long>(ctx.clamp), ctx.zbuf.zbp, ctx.zbuf.zmask,
+                     static_cast<unsigned long long>(ctx.test), ctx.tex0.tfx, ctx.tex0.tcc, batch.state.prim.abe,
+                     static_cast<unsigned long long>(ctx.alpha), batch.vertices[0].r, batch.vertices[0].g,
+                     batch.vertices[0].b, batch.vertices[0].a);
+    }
+    char what[120];
+    std::snprintf(what, sizeof(what), "a texture drawn by the game itself (tbp %u tbw %u psm 0x%x %ux%u, frame fbp %u)",
+                  ctx.tex0.tbp0, ctx.tex0.tbw, ctx.tex0.psm, batch.state.textureWidth, batch.state.textureHeight,
+                  ctx.frame.fbp);
+    CheckGpuOnlyReadUnlocked(pages, what);
 }
 
 void GSCpuBackend::WaitInFlightUnlocked()
@@ -1241,6 +1555,25 @@ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
         if (pagesIntersect(pages, m_pendingWritePages))
             FlushPendingUnlocked();
         WaitInFlightForPagesUnlocked(pages, true); // a batch still drawing writes the table's source
+    }
+    if (m_gpuOnlyWasOn)
+    {
+        const bool csm2 = tex0.csm != 0u;
+        const int row = csm2 ? static_cast<int>(texclut.cov) : 0;
+        VramPageMask pages{};
+        if (!csm2)
+        {
+            // A CSM1 table (16x16, or 8x2 for 4-bit) is blocks cbp..cbp+3.
+            for (uint32_t block = tex0.cbp; block <= tex0.cbp + 3u; block += 3u)
+            {
+                const uint32_t page = (block / 32u) % 512u;
+                pages[page / 64u] |= 1ull << (page % 64u);
+            }
+        }
+        else
+            pages = vramPagesUncached(tex0.cbp * 256u, std::max<uint32_t>(texclut.cbw, 1u) * 64u,
+                                      static_cast<uint32_t>(texclut.cou) * 16u + 255u, tex0.cpsm, row, row);
+        CheckGpuOnlyReadUnlocked(pages, "a palette drawn by the game itself");
     }
     LoadClutUnlocked(tex0, texclut);
     m_pendingClutCurrent = false; // primitives queued from now on use the new table
@@ -2711,6 +3044,15 @@ void GSCpuBackend::BeginTransfer(const GSTransferCommand &command)
         }
     }
 
+    if ((command.direction == 2u || command.direction == 1u) && m_gpuOnlyWasOn)
+    {
+        const uint32_t sbw = std::max<uint32_t>(command.bitbltbuf.sbw, 1u) * 64u;
+        CheckGpuOnlyReadUnlocked(vramPagesUncached(command.bitbltbuf.sbp * 256u, sbw,
+                                                   std::max<uint32_t>(sbw, command.trxpos.ssax + command.trxreg.rrw) - 1u,
+                                                   command.bitbltbuf.spsm, static_cast<int>(command.trxpos.ssay),
+                                                   static_cast<int>(command.trxpos.ssay + command.trxreg.rrh) - 1),
+                                 command.direction == 1u ? "a read-back of GS memory" : "a copy inside GS memory");
+    }
     if (command.direction == 2u || command.direction == 1u)
         FlushPendingUnlocked();
     if (command.direction == 2u)
@@ -3123,6 +3465,10 @@ void GSCpuBackend::NoteHiresWriteUnlocked(uint32_t blockBase, uint32_t bufferWid
                                                      static_cast<int>(y), static_cast<int>(y + h - 1u));
     rec.touchPages(rectPages);
     ++m_hiresWriteGen;
+    // Real pixels in VRAM again (an upload, copy or clear): reading them back
+    // is fine even in GPU-only drawing.
+    for (size_t i = 0; i < m_gpuOnlyWritten.size(); ++i)
+        m_gpuOnlyWritten[i] &= ~rectPages[i];
     if (gs_hires::scale() == 0)
         return; // only the page versions matter without the GPU copies
     WaitInFlightForPagesUnlocked(rectPages, true); // read back below
@@ -3187,6 +3533,12 @@ void GSCpuBackend::RecordHiresClearUnlocked(const GSContext &context, uint32_t r
     TrackTextureUnlocked(batch.state, st);
     if (gs_hires::scale() != 0)
         RecordHiresUnlocked(batch, st);
+    // The CPU wrote these pixels: not GPU-only any more.
+    const uint32_t width = std::max<uint32_t>(context.frame.fbw, 1u) * 64u;
+    const VramPageMask cleared = vramPagesUncached(context.frame.fbp * 8192u, width, width - 1u, context.frame.psm,
+                                                   static_cast<int>(y0), static_cast<int>(y1));
+    for (size_t i = 0; i < m_gpuOnlyWritten.size(); ++i)
+        m_gpuOnlyWritten[i] &= ~cleared[i];
 }
 
 void GSCpuBackend::TrackTextureUnlocked(const GSDrawState &state, gs_hires::State &st)
@@ -3215,6 +3567,7 @@ void GSCpuBackend::TrackTextureUnlocked(const GSDrawState &state, gs_hires::Stat
                                         ctx.scissor.y0, ctx.scissor.y1));
         rec.touchPages(written);
         ++m_hiresWriteGen;
+        m_trackTexSuspect = false;
 
         if (state.prim.tme)
         {
@@ -3230,6 +3583,15 @@ void GSCpuBackend::TrackTextureUnlocked(const GSDrawState &state, gs_hires::Stat
             else
             {
                 const VramPageMask &pages = texturePages(state);
+                // GPU-only drawing: when the texture's extent reaches pages
+                // only the GPU drew (or that these draws will write), check
+                // each primitive's sampled texels (Submit).
+                // A 1x1 texture is a placeholder (models without one use
+                // TEX0 = 0: the frame buffer's first pixel), not a picture
+                // read back; its texel hardly shows.
+                VramPageMask risky = m_gpuOnlyWritten;
+                pagesAdd(risky, written);
+                m_trackTexSuspect = pagesIntersect(pages, risky) && (state.textureWidth > 1u || state.textureHeight > 1u);
                 if (pagesIntersect(pages, m_pendingWritePages))
                     FlushPendingUnlocked(); // queued draws write these texels first
                 WaitInFlightForPagesUnlocked(pages, true);
