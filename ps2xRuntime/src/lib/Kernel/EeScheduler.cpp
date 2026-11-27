@@ -22,6 +22,9 @@ void ps2xServiceSaveStateRequest(PS2Runtime &runtime);
 std::atomic<uint64_t> g_eeVblankWaitNs{0}, g_eeIdleWaitNs{0};
 #include <cstdio>
 #include <chrono>
+#include <thread>
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <unordered_map>
 #include "Syscalls/IopRpcLink.h"
 #include <fstream>
@@ -207,8 +210,13 @@ namespace
     }
 
     // While the call profile runs ([hitch], PS2X_CALLPROFILE): the loops
-    // passed most, sampled every 16th pass.
+    // passed most, sampled every 16th pass. Passes with no running EE
+    // context are keyed by the host code address (resolve with atos), and
+    // passes made on another host thread are counted.
     std::unordered_map<uint32_t, uint64_t> s_loopProfile;
+    std::unordered_map<uintptr_t, uint64_t> s_loopProfileHost;
+    uint64_t s_loopProfileOtherThread = 0;
+    std::thread::id s_eeThread;
 
     // Interrupts and the DI instruction. On the PS2 a thread that ran DI
     // (Status.EIE clear) takes no interrupt until its EI. Games rely on it:
@@ -285,6 +293,26 @@ std::atomic<bool> g_loopProfileOn{false};
 
 void ps2xPrintLoopProfile()
 {
+    if (!s_loopProfileHost.empty() || s_loopProfileOtherThread != 0u)
+    {
+        std::vector<std::pair<uintptr_t, uint64_t>> host(s_loopProfileHost.begin(), s_loopProfileHost.end());
+        std::sort(host.begin(), host.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        uint64_t total = 0;
+        for (const auto &entry : host)
+            total += entry.second;
+        std::fprintf(stderr, "[loopprofile] about %llu passes with no EE context, %llu on another host thread; image slide 0x%llx\n",
+                     static_cast<unsigned long long>(total * 16u), static_cast<unsigned long long>(s_loopProfileOtherThread * 16u),
+                     static_cast<unsigned long long>(_dyld_get_image_vmaddr_slide(0)));
+        for (size_t i = 0; i < host.size() && i < 12u; ++i)
+        {
+            Dl_info info{};
+            const char *name = dladdr(reinterpret_cast<void *>(host[i].first), &info) && info.dli_sname ? info.dli_sname : "?";
+            std::fprintf(stderr, "[loopprofile] host 0x%llx passes~%llu %s\n", static_cast<unsigned long long>(host[i].first),
+                         static_cast<unsigned long long>(host[i].second * 16u), name);
+        }
+        s_loopProfileHost.clear();
+        s_loopProfileOtherThread = 0;
+    }
     std::vector<std::pair<uint32_t, uint64_t>> ranked(s_loopProfile.begin(), s_loopProfile.end());
     s_loopProfile.clear();
     std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
@@ -425,6 +453,7 @@ void EeScheduler::run()
 {
     assertExecutor();
     m_running.store(true, std::memory_order_release);
+    s_eeThread = std::this_thread::get_id();
 
     // The running thread's own context while it has interrupts off (DI):
     // events wait (asyncHeldBy).
@@ -845,6 +874,16 @@ bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
             if (g_loopProfileOn.load(std::memory_order_relaxed) && (passes & 15u) == 0u)
                 ++s_loopProfile[s_perfContext->pc];
         }
+        else if (g_loopProfileOn.load(std::memory_order_relaxed) && (passes & 15u) == 0u)
+        {
+            // Through PS2Runtime::eeCheckpointDue (or a tail call from it): one
+            // of these two return addresses is in the generated function.
+            ++s_loopProfileHost[reinterpret_cast<uintptr_t>(__builtin_return_address(0))];
+            ++s_loopProfileHost[reinterpret_cast<uintptr_t>(__builtin_return_address(1))];
+        }
+        if (g_loopProfileOn.load(std::memory_order_relaxed) && (passes & 15u) == 0u &&
+            std::this_thread::get_id() != s_eeThread)
+            ++s_loopProfileOtherThread;
     }
     else if (cycles == kGuestDispatchCycles)
         g_eeCallCheckpoints.store(g_eeCallCheckpoints.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);

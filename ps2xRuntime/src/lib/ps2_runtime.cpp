@@ -4609,7 +4609,9 @@ void PS2Runtime::run()
                 // Profile the guest calls for 3 s, at most four times a session.
                 {
                     static int s_hitchProfiles = 0;
-                    if (s_hitchProfiles < 4 && now > 30.0 && speed >= 95.0 && gameFlips >= 1u && gameFlips <= 30u &&
+                    // After 30 s (boot and menus look like hitches), or once a state was loaded.
+                    if (s_hitchProfiles < 6 && (now > 30.0 || g_saveStateLoads.load(std::memory_order_relaxed) > 0u) &&
+                        speed >= 95.0 && gameFlips >= 1u && gameFlips <= 30u &&
                         vif1Percent < 35.0 && !ps2xMpegPlaying())
                     {
                         ++s_hitchProfiles;

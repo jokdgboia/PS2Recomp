@@ -199,8 +199,55 @@ namespace
         return queued || busy;
     }
 
+    // The delay at every execution start. The game's stream stopper
+    // (0x379250, called with a voice slot) asks MultiStream's
+    // SOUND_GetStreamInfo for the slot's stream (12 or 13) and waits a vblank
+    // at a time, up to 101 (1.7 s, nothing drawn), until the stream reports
+    // "ready" (info byte 0x12, bit 31 of the IOP's status word); on timeout it
+    // force-stops every stream. The stream in the slot is often a voice line
+    // that has already ended: the library shows it as not playing (state byte
+    // 0) and its ready byte, cleared when the line started, never set. On the
+    // PS2 the line was reported ready while it played (disc reads take time
+    // there; ours finish at once), so the byte stayed set and the wait passed
+    // at once. An ended stream has nothing to wait for: report it ready to
+    // that one caller. PS2X_MANHUNT_STREAMWAIT=0 turns this off.
+    constexpr uint32_t kSoundGetStreamInfo = 0x3b02a0u;
+    constexpr uint32_t kStreamStopperCallReturn = 0x3792d0u; // after its jal SOUND_GetStreamInfo
+    constexpr uint32_t kStreamStates = 0x5e5d40u;            // MultiStream EE side: byte per stream, 0 = not playing
+    constexpr uint32_t kInfoReadyByte = 0x12u;
+
+    PS2Runtime::RecompiledFunction g_originalGetStreamInfo = nullptr;
+
+    void getStreamInfo(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ra = argument(ctx, 31);
+        const uint32_t stream = argument(ctx, 4);
+        const uint32_t info = argument(ctx, 5);
+        g_originalGetStreamInfo(rdram, ctx, runtime);
+        if (ra != kStreamStopperCallReturn || stream >= 64u || info == 0u)
+            return;
+        if (rdram[(kStreamStates + stream) & 0x1FFFFFFu] != 0u || rdram[(info + kInfoReadyByte) & 0x1FFFFFFu] != 0u)
+            return;
+        rdram[(info + kInfoReadyByte) & 0x1FFFFFFu] = 1u;
+        static uint32_t s_reported = 0u;
+        if (s_reported++ < 5u)
+            std::fprintf(stderr, "[manhunt] stream %u already ended: no wait before stopping it (execution start)\n", stream);
+    }
+
     void applyManhunt(PS2Runtime &runtime)
     {
+        {
+            const char *wait = std::getenv("PS2X_MANHUNT_STREAMWAIT");
+            if (!(wait && wait[0] == '0'))
+            {
+                g_originalGetStreamInfo = runtime.lookupFunction(kSoundGetStreamInfo);
+                if (g_originalGetStreamInfo)
+                {
+                    runtime.registerFunction(kSoundGetStreamInfo, &getStreamInfo);
+                    std::fprintf(stderr, "[manhunt] voice streams that already ended are stopped without the 1.7 s wait\n");
+                }
+            }
+        }
         {
             const char *idle = std::getenv("PS2X_MANHUNT_IDLE");
             if (!(idle && idle[0] == '0'))
