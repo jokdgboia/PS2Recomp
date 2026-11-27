@@ -1,3 +1,4 @@
+#include "runtime/gs/gs_hires.h"
 #include "runtime/gs/gs_frontend.h"
 #include "ps2x/iop/savestate.h"
 #include "runtime/gs/gs_cpu_backend.h"
@@ -528,6 +529,15 @@ void GS::applyDisplayWrite(uint32_t regOffset, uint64_t value)
     case 0xA0: m_shownDisplay.display2 = value; break;
     case 0xE0: m_shownDisplay.bgcolor = value; break;
     default: break;
+    }
+    if (gs_hires::scale() != 0 && (regOffset == 0x00 || regOffset == 0x70 || regOffset == 0x90))
+    {
+        // Higher resolution: the GPU copies are presented from the buffer
+        // shown at this point of the stream (as the PS2-sized picture is).
+        const bool second = (m_shownDisplay.pmode & 2ull) != 0ull;
+        const uint64_t dispfb = second ? m_shownDisplay.dispfb2 : m_shownDisplay.dispfb1;
+        gs_hires::recorder().pushDisplay(static_cast<uint32_t>(dispfb & 0x1FFull), static_cast<uint32_t>((dispfb >> 32) & 0x7FFull),
+                                         static_cast<uint32_t>((dispfb >> 43) & 0x7FFull));
     }
 }
 

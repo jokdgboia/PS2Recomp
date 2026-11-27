@@ -1,0 +1,162 @@
+#include "runtime/gs/gs_hires.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+
+int ps2xResolutionSetting(); // ps2_pad.cpp: controls.txt "resolution"
+
+namespace gs_hires
+{
+    int scale()
+    {
+        // PS2X_HIRES=N, else controls.txt "resolution = N" (4 by default);
+        // 1 means the PS2's own picture (no GPU redraw).
+        static const int s_scale = []()
+        {
+            int value = 0;
+            if (const char *text = std::getenv("PS2X_HIRES"))
+                value = std::atoi(text);
+            else
+                value = ps2xResolutionSetting();
+            return value <= 1 ? 0 : (value > 6 ? 6 : value);
+        }();
+        return s_scale;
+    }
+
+    namespace
+    {
+        // Field by field (the structs have padding).
+        bool sameDraw(const GSDrawState &a, const GSDrawState &b)
+        {
+            const GSContext &x = a.context, &y = b.context;
+            return x.frame.fbp == y.frame.fbp && x.frame.fbw == y.frame.fbw && x.frame.psm == y.frame.psm &&
+                   x.frame.fbmsk == y.frame.fbmsk && x.scissor.x0 == y.scissor.x0 && x.scissor.x1 == y.scissor.x1 &&
+                   x.scissor.y0 == y.scissor.y0 && x.scissor.y1 == y.scissor.y1 && x.tex0.tbp0 == y.tex0.tbp0 &&
+                   x.tex0.tbw == y.tex0.tbw && x.tex0.psm == y.tex0.psm && x.tex0.tw == y.tex0.tw && x.tex0.th == y.tex0.th &&
+                   x.tex0.tcc == y.tex0.tcc && x.tex0.tfx == y.tex0.tfx && x.tex0.cbp == y.tex0.cbp &&
+                   x.tex0.cpsm == y.tex0.cpsm && x.tex0.csm == y.tex0.csm && x.tex0.csa == y.tex0.csa &&
+                   x.xyoffset.ofx == y.xyoffset.ofx && x.xyoffset.ofy == y.xyoffset.ofy && x.zbuf.zbp == y.zbuf.zbp &&
+                   x.zbuf.psm == y.zbuf.psm && x.zbuf.zmask == y.zbuf.zmask && x.tex1 == y.tex1 && x.clamp == y.clamp &&
+                   x.alpha == y.alpha && x.test == y.test && x.fba == y.fba && a.prim.type == b.prim.type &&
+                   a.prim.iip == b.prim.iip && a.prim.tme == b.prim.tme && a.prim.fge == b.prim.fge &&
+                   a.prim.abe == b.prim.abe && a.prim.fst == b.prim.fst && a.texa.ta0 == b.texa.ta0 &&
+                   a.texa.aem == b.texa.aem && a.texa.ta1 == b.texa.ta1 && a.pabe == b.pabe && a.dthe == b.dthe &&
+                   a.colclamp == b.colclamp && a.fogR == b.fogR && a.fogG == b.fogG && a.fogB == b.fogB &&
+                   a.textureWidth == b.textureWidth && a.textureHeight == b.textureHeight &&
+                   a.linearFilter == b.linearFilter;
+        }
+    }
+
+    bool Recorder::isFrameBuffer(uint32_t fbp, uint32_t &width) const
+    {
+        const auto it = m_frameBuffers.find(fbp);
+        if (it == m_frameBuffers.end())
+            return false;
+        width = it->second;
+        return true;
+    }
+
+    void Recorder::noteFrameBuffer(uint32_t fbp, uint32_t width)
+    {
+        m_frameBuffers[fbp] = width;
+    }
+
+    void Recorder::touchPages(const std::array<uint64_t, 8> &pages)
+    {
+        for (uint32_t word = 0; word < 8u; ++word)
+        {
+            uint64_t bits = pages[word];
+            while (bits != 0u)
+            {
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+                bits &= bits - 1u;
+                ++m_pageGen[word * 64u + bit];
+            }
+        }
+    }
+
+    uint64_t Recorder::pagesVersion(const std::array<uint64_t, 8> &pages) const
+    {
+        uint64_t hash = 1469598103934665603ull;
+        for (uint32_t word = 0; word < 8u; ++word)
+        {
+            uint64_t bits = pages[word];
+            while (bits != 0u)
+            {
+                const uint32_t page = word * 64u + static_cast<uint32_t>(__builtin_ctzll(bits));
+                bits &= bits - 1u;
+                hash = (hash ^ (static_cast<uint64_t>(page) << 32 | m_pageGen[page])) * 1099511628211ull;
+            }
+        }
+        return hash;
+    }
+
+    std::shared_ptr<const Texture> Recorder::findTexture(uint64_t key) const
+    {
+        const auto it = m_textures.find(key);
+        return it == m_textures.end() ? nullptr : it->second;
+    }
+
+    std::shared_ptr<const Texture> Recorder::addTexture(uint64_t key, uint32_t width, uint32_t height, std::vector<uint32_t> rgba)
+    {
+        if (m_textures.size() > 2048u)
+            m_textures.clear(); // the GPU side keeps its own copies by id
+        auto texture = std::make_shared<Texture>();
+        texture->id = m_nextTextureId++;
+        texture->width = width;
+        texture->height = height;
+        texture->rgba = std::move(rgba);
+        uint32_t minAlpha = 255u;
+        for (uint32_t texel : texture->rgba)
+            minAlpha = std::min(minAlpha, texel >> 24);
+        texture->minAlpha = static_cast<uint8_t>(minAlpha);
+        m_textures[key] = texture;
+        return texture;
+    }
+
+    void Recorder::pushPrim(const State &state, Prim prim)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!(m_haveLast && state.texture == m_last.texture && state.sourceFbp == m_last.sourceFbp &&
+              sameDraw(state.draw, m_last.draw)))
+        {
+            m_stream->states.push_back(state);
+            m_last = state;
+            m_haveLast = true;
+            m_lastIndex = static_cast<uint32_t>(m_stream->states.size() - 1u);
+        }
+        prim.state = m_lastIndex;
+        m_stream->prims.push_back(prim);
+    }
+
+    void Recorder::pushUpload(Upload upload)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        upload.beforePrim = m_stream->prims.size();
+        m_stream->uploads.push_back(std::move(upload));
+    }
+
+    void Recorder::pushDisplay(uint32_t fbp, uint32_t x, uint32_t y)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_stream->displays.push_back(Display{m_stream->prims.size(), fbp, x, y});
+    }
+
+    std::unique_ptr<Stream> Recorder::take()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto out = std::move(m_stream);
+        m_stream = std::make_unique<Stream>();
+        m_stream->states.reserve(out->states.capacity());
+        m_stream->prims.reserve(out->prims.capacity());
+        m_haveLast = false; // state indices start over in the new stream
+        return out;
+    }
+
+    Recorder &recorder()
+    {
+        static Recorder s_recorder;
+        return s_recorder;
+    }
+}

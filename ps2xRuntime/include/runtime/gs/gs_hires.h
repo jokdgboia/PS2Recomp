@@ -1,0 +1,143 @@
+#pragma once
+
+#include "runtime/gs/gs_types.h"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+// Higher internal resolution (PS2X_HIRES=2..4). The software GS stays the
+// reference: it draws at the PS2's own size into emulated VRAM, which the game
+// can read back and reuse. Every draw is also recorded here, in order, on the
+// GS worker, and redrawn on the GPU (gs_hires_gl.cpp, on the window's thread)
+// into scaled copies of the frame buffers; the shown buffer is presented from
+// its scaled copy. A frame buffer the game reads back as a texture is sampled
+// from its scaled copy too, so post passes (glow, blur, the final copy into
+// the shown buffer) keep the resolution.
+namespace gs_hires
+{
+    // 0 = off, else the scale of the GPU copies (PS2X_HIRES).
+    int scale();
+
+    // A texture decoded from VRAM to RGBA8 (alpha as the GS stores it,
+    // 0x80 = 1.0), shared by the draws that use the same content.
+    struct Texture
+    {
+        uint64_t id = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint8_t minAlpha = 0; // lowest texel alpha (lets the GPU side skip alpha-test passes)
+        std::vector<uint32_t> rgba;
+    };
+
+    struct Vertex
+    {
+        float x = 0.0f; // pixels in the frame buffer (XYOFFSET removed)
+        float y = 0.0f;
+        double z = 0.0; // GS depth units
+        uint8_t r = 0, g = 0, b = 0, a = 0;
+        float s = 0.0f, t = 0.0f, q = 1.0f; // STQ, or texel coordinates when fst
+        uint8_t fog = 0xFF;
+    };
+
+    struct State
+    {
+        GSDrawState draw{};                      // the registers as the software GS used them
+        std::shared_ptr<const Texture> texture;  // decoded texture (tme, not a frame buffer)
+        int32_t sourceFbp = -1;                  // >= 0: the texture is this frame buffer
+        uint32_t sourceWidth = 0;                // its width in pixels (TBW * 64)
+    };
+
+    struct Prim
+    {
+        uint32_t state = 0; // index into Stream::states
+        uint8_t type = 0;   // GSPrimType
+        uint8_t count = 0;  // vertices used (1..3)
+        Vertex v[3];
+    };
+
+    // Image data the game writes into a frame buffer (movies, copies): the
+    // scaled copy takes it over (upscaled).
+    struct Upload
+    {
+        size_t beforePrim = 0; // applied before this primitive
+        uint32_t fbp = 0, fbw = 0;
+        uint32_t x = 0, y = 0, w = 0, h = 0;
+        std::vector<uint32_t> rgba;
+    };
+
+    // The shown frame buffer changed (as the GS applies display registers,
+    // in stream order): present this one from here on.
+    struct Display
+    {
+        size_t beforePrim = 0;
+        uint32_t fbp = 0;
+        uint32_t x = 0, y = 0; // DBX, DBY
+    };
+
+    // What the GS drew since the last hand-over.
+    struct Stream
+    {
+        std::vector<State> states;
+        std::vector<Prim> prims;
+        std::vector<Upload> uploads;
+        std::vector<Display> displays;
+    };
+
+    // GS worker side: GSCpuBackend feeds it under its lock.
+    class Recorder
+    {
+    public:
+        // Frame buffers seen as draw targets (by FBP), with their width.
+        bool isFrameBuffer(uint32_t fbp, uint32_t &width) const;
+        void noteFrameBuffer(uint32_t fbp, uint32_t width);
+
+        // VRAM pages written since a texture was decoded make it stale.
+        void touchPages(const std::array<uint64_t, 8> &pages);
+        uint64_t pagesVersion(const std::array<uint64_t, 8> &pages) const;
+
+        std::shared_ptr<const Texture> findTexture(uint64_t key) const;
+        std::shared_ptr<const Texture> addTexture(uint64_t key, uint32_t width, uint32_t height, std::vector<uint32_t> rgba);
+
+        // Appends the primitive, and its state unless equal to the last one,
+        // in one step (the window thread may take the stream in between).
+        void pushPrim(const State &state, Prim prim);
+        void pushUpload(Upload upload);
+        void pushDisplay(uint32_t fbp, uint32_t x, uint32_t y);
+
+        // Window side: everything recorded since the last call.
+        std::unique_ptr<Stream> take();
+
+    private:
+        mutable std::mutex m_mutex; // the stream only (taken by the window thread)
+        std::unique_ptr<Stream> m_stream = std::make_unique<Stream>();
+        bool m_haveLast = false;
+        State m_last{};
+        uint32_t m_lastIndex = 0;
+        std::unordered_map<uint32_t, uint32_t> m_frameBuffers;
+        std::array<uint32_t, 512> m_pageGen{};
+        std::unordered_map<uint64_t, std::shared_ptr<const Texture>> m_textures;
+        uint64_t m_nextTextureId = 1;
+    };
+
+    Recorder &recorder();
+}
+
+// Window side (gs_hires_gl.cpp): replays the recorded stream into the scaled
+// frame buffers. Call on the thread that owns the GL context.
+namespace gs_hires_gl
+{
+    // Replays everything recorded so far. Returns false if the GPU path is
+    // unavailable (then present the PS2-sized picture).
+    bool update();
+    // The scaled copy of the shown frame buffer (as of the last replayed
+    // display change): texture id, its size in PS2 pixels, the scale and the
+    // display origin. False if there is none yet.
+    bool shownTexture(uint32_t &glTexture, uint32_t &width, uint32_t &height, int &scale, uint32_t &originX, uint32_t &originY);
+    // The scaled copy of the frame buffer at FBP (debugging).
+    bool frameTexture(uint32_t fbp, uint32_t &glTexture, uint32_t &width, uint32_t &height, int &scale);
+    void shutdown();
+}

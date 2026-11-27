@@ -1,3 +1,4 @@
+#include "runtime/gs/gs_hires.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_psmct16.h"
@@ -761,6 +762,8 @@ void GSCpuBackend::Submit(const GSPrimitiveBatch &batch)
         return;
     if (batch.state.prim.aa1)
         g_gsAa1Primitives.fetch_add(1u, std::memory_order_relaxed);
+    if (gs_hires::scale() != 0)
+        RecordHiresUnlocked(batch);
     static const bool s_batching = []()
     {
         const char *text = std::getenv("PS2X_GS_BATCH");
@@ -1121,6 +1124,7 @@ void GSCpuBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 
 void GSCpuBackend::LoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
+    ++m_hiresClutGen;
     const bool fourBit = isFourBitIndexedPsm(tex0.psm);
     const bool sixteenBit = tex0.cpsm == GS_PSM_CT16 || tex0.cpsm == GS_PSM_CT16S;
     const bool thirtyTwoBit = tex0.cpsm == GS_PSM_CT32 || tex0.cpsm == GS_PSM_CT24;
@@ -2563,6 +2567,8 @@ void GSCpuBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 
         if (m_transferState.copiedPixels >= totalPixels)
         {
+            if (gs_hires::scale() != 0)
+                NoteHiresWriteUnlocked(dbp, dbw * 64u, dpsm, dsax, m_transfer.trxpos.dsay, rrw, m_transfer.trxreg.rrh);
             m_transferState.direction = 3u;
             m_transferState.totalPixels = 0u;
             return;
@@ -2685,6 +2691,9 @@ void GSCpuBackend::PerformLocalToLocalTransfer()
 
     m_transferState.copiedPixels = total;
     m_transferState.direction = 3u;
+    if (gs_hires::scale() != 0)
+        NoteHiresWriteUnlocked(m_transfer.bitbltbuf.dbp, std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u) * 64u,
+                               m_transfer.bitbltbuf.dpsm, m_transfer.trxpos.dsax, m_transfer.trxpos.dsay, rrw, rrh);
 }
 
 void GSCpuBackend::PerformLocalToHostTransfer()
@@ -2806,6 +2815,8 @@ bool GSCpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
                 }
                 WriteVramUnlocked(context.frame.psm, fbp, fbw, x, y, pixel);
             }
+        if (gs_hires::scale() != 0)
+            RecordHiresClearUnlocked(context, (rgba & 0x00FFFFFFu) | (static_cast<uint32_t>(a) << 24u), x0, y0, x1, y1);
         return true;
     }
 
@@ -2824,9 +2835,324 @@ bool GSCpuBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
                 }
                 WriteVramUnlocked(context.frame.psm, fbp, fbw, x, y, pixel);
             }
+        if (gs_hires::scale() != 0)
+            RecordHiresClearUnlocked(context, (rgba & 0x00FFFFFFu) | (static_cast<uint32_t>(a) << 24u), x0, y0, x1, y1);
         return true;
     }
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// Higher-resolution recording (runtime/gs/gs_hires.h). Each draw is recorded
+// in stream order with its registers, its vertices relative to the frame
+// buffer, and its texture: a frame buffer drawn earlier (then the GPU side
+// samples its scaled copy) or texels decoded from VRAM exactly as the sampler
+// reads them, cached by content.
+// ---------------------------------------------------------------------------
+namespace
+{
+    bool hiresColorPsm(uint32_t psm)
+    {
+        return psm == GS_PSM_CT32 || psm == GS_PSM_CT24 || psm == GS_PSM_CT16 || psm == GS_PSM_CT16S;
+    }
+
+    uint64_t hiresMix(uint64_t hash, uint64_t value)
+    {
+        hash ^= value + 0x9E3779B97F4A7C15ull + (hash << 6) + (hash >> 2);
+        return hash * 0xFF51AFD7ED558CCDull;
+    }
+
+    // Field by field: the structs have padding.
+    bool hiresSameDraw(const GSDrawState &a, const GSDrawState &b)
+    {
+        const GSContext &x = a.context, &y = b.context;
+        return x.frame.fbp == y.frame.fbp && x.frame.fbw == y.frame.fbw && x.frame.psm == y.frame.psm &&
+               x.frame.fbmsk == y.frame.fbmsk && x.scissor.x0 == y.scissor.x0 && x.scissor.x1 == y.scissor.x1 &&
+               x.scissor.y0 == y.scissor.y0 && x.scissor.y1 == y.scissor.y1 && x.tex0.tbp0 == y.tex0.tbp0 &&
+               x.tex0.tbw == y.tex0.tbw && x.tex0.psm == y.tex0.psm && x.tex0.tw == y.tex0.tw && x.tex0.th == y.tex0.th &&
+               x.tex0.tcc == y.tex0.tcc && x.tex0.tfx == y.tex0.tfx && x.tex0.cbp == y.tex0.cbp &&
+               x.tex0.cpsm == y.tex0.cpsm && x.tex0.csm == y.tex0.csm && x.tex0.csa == y.tex0.csa &&
+               x.xyoffset.ofx == y.xyoffset.ofx && x.xyoffset.ofy == y.xyoffset.ofy && x.zbuf.zbp == y.zbuf.zbp &&
+               x.zbuf.psm == y.zbuf.psm && x.zbuf.zmask == y.zbuf.zmask && x.tex1 == y.tex1 && x.clamp == y.clamp &&
+               x.alpha == y.alpha && x.test == y.test && x.fba == y.fba && a.prim.type == b.prim.type &&
+               a.prim.iip == b.prim.iip && a.prim.tme == b.prim.tme && a.prim.fge == b.prim.fge &&
+               a.prim.abe == b.prim.abe && a.prim.fst == b.prim.fst && a.texa.ta0 == b.texa.ta0 &&
+               a.texa.aem == b.texa.aem && a.texa.ta1 == b.texa.ta1 && a.pabe == b.pabe && a.dthe == b.dthe &&
+               a.colclamp == b.colclamp && a.fogR == b.fogR && a.fogG == b.fogG && a.fogB == b.fogB &&
+               a.textureWidth == b.textureWidth && a.textureHeight == b.textureHeight &&
+               a.linearFilter == b.linearFilter;
+    }
+}
+
+void GSCpuBackend::DecodeHiresTextureUnlocked(const GSDrawState &state, std::vector<uint32_t> &out)
+{
+    const GSTex0Reg &tex = state.context.tex0;
+    const uint32_t width = std::max<uint32_t>(state.textureWidth, 1u);
+    const uint32_t height = std::max<uint32_t>(state.textureHeight, 1u);
+    out.resize(static_cast<size_t>(width) * height);
+    for (uint32_t v = 0; v < height; ++v)
+    {
+        for (uint32_t u = 0; u < width; ++u)
+        {
+            const uint32_t raw = ReadTextureVramUnlocked(tex.psm, tex.tbp0, tex.tbw, u, v);
+            uint32_t rgba = 0xFFFF00FFu;
+            switch (tex.psm)
+            {
+            case GS_PSM_CT32:
+            case GS_PSM_Z32:
+            case GS_PSM_CT24:
+            case GS_PSM_Z24:
+                rgba = applyTexa(state.texa, tex.psm, raw);
+                break;
+            case GS_PSM_CT16:
+            case GS_PSM_CT16S:
+            case GS_PSM_Z16:
+            case GS_PSM_Z16S:
+                rgba = applyTexa(state.texa, tex.psm, Rgba5551ToRgba8888(static_cast<u16>(raw)));
+                break;
+            case GS_PSM_T8:
+            case GS_PSM_T8H:
+            case GS_PSM_T4:
+            case GS_PSM_T4HL:
+            case GS_PSM_T4HH:
+                rgba = LookupCLUT(state, static_cast<u8>(raw), tex.cpsm, tex.csm, tex.csa, tex.psm);
+                break;
+            default:
+                break;
+            }
+            out[static_cast<size_t>(v) * width + u] = rgba;
+        }
+    }
+}
+
+void GSCpuBackend::NoteHiresWriteUnlocked(uint32_t blockBase, uint32_t bufferWidth, uint8_t psm,
+                                          uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    if (w == 0u || h == 0u || bufferWidth == 0u)
+        return;
+    gs_hires::Recorder &rec = gs_hires::recorder();
+    const uint32_t widthPixels = bufferWidth; // in pixels
+    rec.touchPages(vramPagesUncached(blockBase * 256u, widthPixels, std::max(widthPixels, x + w) - 1u, psm,
+                                     static_cast<int>(y), static_cast<int>(y + h - 1u)));
+    ++m_hiresWriteGen;
+    uint32_t fbWidth = 0;
+    if ((blockBase % 32u) != 0u || !hiresColorPsm(psm) || !rec.isFrameBuffer(blockBase / 32u, fbWidth) || fbWidth != widthPixels)
+        return;
+    // Written into a frame buffer: its scaled copy takes the new pixels over.
+    gs_hires::Upload upload;
+    upload.fbp = blockBase / 32u;
+    upload.fbw = fbWidth;
+    upload.x = x;
+    upload.y = y;
+    upload.w = w;
+    upload.h = h;
+    upload.rgba.resize(static_cast<size_t>(w) * h);
+    const uint32_t bw = widthPixels / 64u;
+    for (uint32_t row = 0; row < h; ++row)
+        for (uint32_t col = 0; col < w; ++col)
+        {
+            uint32_t value = ReadVramUnlocked(psm, blockBase, bw, x + col, y + row);
+            if (psm == GS_PSM_CT16 || psm == GS_PSM_CT16S)
+                value = Rgba5551ToRgba8888(static_cast<u16>(value));
+            else if (psm == GS_PSM_CT24)
+                value |= 0x80000000u;
+            upload.rgba[static_cast<size_t>(row) * w + col] = value;
+        }
+    rec.pushUpload(std::move(upload));
+}
+
+// A clear done without a draw: recorded as a flat sprite that writes only the
+// colour (no blending, tests or depth).
+void GSCpuBackend::RecordHiresClearUnlocked(const GSContext &context, uint32_t rgba,
+                                            uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+    GSPrimitiveBatch batch{};
+    batch.state.context = context;
+    batch.state.context.zbuf.zmask = true;
+    batch.state.context.test = 1ull << 16; // ZTE on, ZTST = always
+    batch.state.context.alpha = 0;
+    batch.state.prim.type = GS_PRIM_SPRITE;
+    batch.state.prim.iip = false;
+    batch.state.prim.tme = false;
+    batch.state.prim.abe = false;
+    batch.state.prim.fge = false;
+    batch.state.colclamp = 1;
+    batch.vertexCount = 2;
+    const float ofx = static_cast<float>(context.xyoffset.ofx >> 4);
+    const float ofy = static_cast<float>(context.xyoffset.ofy >> 4);
+    for (uint32_t i = 0; i < 2u; ++i)
+    {
+        GSVertex &v = batch.vertices[i];
+        v.x = static_cast<float>(i == 0u ? x0 : x1 + 1u) + ofx;
+        v.y = static_cast<float>(i == 0u ? y0 : y1 + 1u) + ofy;
+        v.z = 0.0;
+        v.r = static_cast<uint8_t>(rgba);
+        v.g = static_cast<uint8_t>(rgba >> 8u);
+        v.b = static_cast<uint8_t>(rgba >> 16u);
+        v.a = static_cast<uint8_t>(rgba >> 24u);
+    }
+    RecordHiresUnlocked(batch);
+}
+
+void GSCpuBackend::RecordHiresUnlocked(const GSPrimitiveBatch &batch)
+{
+    gs_hires::Recorder &rec = gs_hires::recorder();
+    const GSDrawState &state = batch.state;
+    const GSContext &ctx = state.context;
+    const uint32_t frameWidth = std::max<uint32_t>(ctx.frame.fbw, 1u) * 64u;
+
+    gs_hires::State st;
+    st.draw = state;
+    const bool unchanged = m_hiresHaveLast && m_hiresLastWriteGen == m_hiresWriteGen &&
+                           m_hiresLastClutGen == m_hiresClutGen && hiresSameDraw(state, m_hiresLastDraw);
+    if (unchanged)
+    {
+        st.texture = m_hiresLastTexture;
+        st.sourceFbp = m_hiresLastSource;
+        st.sourceWidth = m_hiresLastSourceWidth;
+    }
+    else
+    {
+        // This draw (and the ones after it with the same state) writes its
+        // frame and depth pages: textures read from there are stale.
+        rec.noteFrameBuffer(ctx.frame.fbp, frameWidth);
+        VramPageMask written = vramPages(ctx.frame.fbp * 8192u, frameWidth, frameWidth - 1u, ctx.frame.psm,
+                                         ctx.scissor.y0, ctx.scissor.y1);
+        if (!ctx.zbuf.zmask)
+            pagesAdd(written, vramPages(ctx.zbuf.zbp * 8192u, frameWidth, frameWidth - 1u, ctx.zbuf.psm,
+                                        ctx.scissor.y0, ctx.scissor.y1));
+        rec.touchPages(written);
+        ++m_hiresWriteGen;
+
+        if (state.prim.tme)
+        {
+            const uint32_t tbp = ctx.tex0.tbp0;
+            const uint32_t texBufferWidth = std::max<uint32_t>(ctx.tex0.tbw, 1u) * 64u;
+            uint32_t width = 0;
+            if ((tbp % 32u) == 0u && hiresColorPsm(ctx.tex0.psm) && rec.isFrameBuffer(tbp / 32u, width) &&
+                width == texBufferWidth)
+            {
+                st.sourceFbp = static_cast<int32_t>(tbp / 32u);
+                st.sourceWidth = width;
+            }
+            else
+            {
+                const VramPageMask &pages = texturePages(state);
+                if (pagesIntersect(pages, m_pendingWritePages))
+                    FlushPendingUnlocked(); // queued draws write these texels first
+                const bool indexed = ctx.tex0.psm == GS_PSM_T8 || ctx.tex0.psm == GS_PSM_T8H || ctx.tex0.psm == GS_PSM_T4 ||
+                                     ctx.tex0.psm == GS_PSM_T4HL || ctx.tex0.psm == GS_PSM_T4HH;
+                if (indexed && m_hiresClutHashGen != m_hiresClutGen)
+                {
+                    // The CLUT is reloaded with every texture switch; hash its
+                    // content once per load.
+                    uint64_t h = 0;
+                    const uint64_t *clut = reinterpret_cast<const uint64_t *>(m_clut.data());
+                    for (uint32_t i = 0; i < m_clut.size() / 4u; ++i)
+                        h = hiresMix(h, clut[i]);
+                    m_hiresClutHash = h;
+                    m_hiresClutHashGen = m_hiresClutGen;
+                }
+                uint64_t regKey = hiresMix(0, tbp);
+                regKey = hiresMix(regKey, ctx.tex0.tbw | (static_cast<uint64_t>(ctx.tex0.psm) << 8) |
+                                              (static_cast<uint64_t>(state.textureWidth) << 16) |
+                                              (static_cast<uint64_t>(state.textureHeight) << 32));
+                regKey = hiresMix(regKey, state.texa.ta0 | (static_cast<uint64_t>(state.texa.ta1) << 8) |
+                                              (static_cast<uint64_t>(state.texa.aem) << 16) |
+                                              (static_cast<uint64_t>(ctx.tex0.cpsm) << 24) |
+                                              (static_cast<uint64_t>(ctx.tex0.csm) << 32) |
+                                              (static_cast<uint64_t>(ctx.tex0.csa) << 40));
+                const uint64_t version = rec.pagesVersion(pages);
+                const uint64_t clutHash = indexed ? m_hiresClutHash : 0u;
+                HiresTexFast &fast = m_hiresTexFast[regKey];
+                if (fast.texture && fast.version == version && fast.clutHash == clutHash)
+                    st.texture = fast.texture;
+                else
+                {
+                uint64_t key = hiresMix(0, tbp);
+                key = hiresMix(key, ctx.tex0.tbw | (static_cast<uint64_t>(ctx.tex0.psm) << 8) |
+                                        (static_cast<uint64_t>(state.textureWidth) << 16) |
+                                        (static_cast<uint64_t>(state.textureHeight) << 32));
+                key = hiresMix(key, state.texa.ta0 | (static_cast<uint64_t>(state.texa.ta1) << 8) |
+                                        (static_cast<uint64_t>(state.texa.aem) << 16));
+                // Content, not write counts: the game re-uploads the same
+                // textures every frame.
+                for (uint32_t word = 0; word < 8u; ++word)
+                {
+                    uint64_t bits = pages[word];
+                    while (bits != 0u)
+                    {
+                        const uint32_t page = word * 64u + static_cast<uint32_t>(__builtin_ctzll(bits));
+                        bits &= bits - 1u;
+                        const uint64_t *data = reinterpret_cast<const uint64_t *>(m_vram + page * 8192u);
+                        uint64_t h = page;
+                        for (uint32_t i = 0; i < 1024u; i += 4u)
+                            h = hiresMix(h, data[i] ^ (data[i + 1] * 3u) ^ (data[i + 2] * 5u) ^ (data[i + 3] * 7u));
+                        key = hiresMix(key, h);
+                    }
+                }
+                if (indexed)
+                {
+                    key = hiresMix(key, ctx.tex0.cpsm | (static_cast<uint64_t>(ctx.tex0.csm) << 8) |
+                                            (static_cast<uint64_t>(ctx.tex0.csa) << 16));
+                    key = hiresMix(key, m_hiresClutHash);
+                }
+                st.texture = rec.findTexture(key);
+                if (!st.texture)
+                {
+                    std::vector<uint32_t> rgba;
+                    DecodeHiresTextureUnlocked(state, rgba);
+                    st.texture = rec.addTexture(key, std::max<uint32_t>(state.textureWidth, 1u),
+                                                std::max<uint32_t>(state.textureHeight, 1u), std::move(rgba));
+                }
+                fast.texture = st.texture;
+                fast.version = version;
+                fast.clutHash = clutHash;
+                if (m_hiresTexFast.size() > 8192u)
+                    m_hiresTexFast.clear();
+                }
+            }
+        }
+        m_hiresHaveLast = true;
+        m_hiresLastDraw = state;
+        m_hiresLastWriteGen = m_hiresWriteGen;
+        m_hiresLastClutGen = m_hiresClutGen;
+        m_hiresLastTexture = st.texture;
+        m_hiresLastSource = st.sourceFbp;
+        m_hiresLastSourceWidth = st.sourceWidth;
+    }
+
+    gs_hires::Prim prim;
+    prim.type = static_cast<uint8_t>(state.prim.type);
+    prim.count = static_cast<uint8_t>(std::min<uint32_t>(batch.vertexCount, 3u));
+    const float ofx = static_cast<float>(ctx.xyoffset.ofx >> 4);
+    const float ofy = static_cast<float>(ctx.xyoffset.ofy >> 4);
+    for (uint32_t i = 0; i < prim.count; ++i)
+    {
+        const GSVertex &in = batch.vertices[i];
+        gs_hires::Vertex &v = prim.v[i];
+        v.x = in.x - ofx;
+        v.y = in.y - ofy;
+        v.z = in.z;
+        v.r = in.r;
+        v.g = in.g;
+        v.b = in.b;
+        v.a = in.a;
+        if (state.prim.fst)
+        {
+            v.s = static_cast<float>(in.u) / 16.0f;
+            v.t = static_cast<float>(in.v) / 16.0f;
+            v.q = 1.0f;
+        }
+        else
+        {
+            v.s = in.s;
+            v.t = in.t;
+            v.q = in.q;
+        }
+        v.fog = in.fog;
+    }
+    rec.pushPrim(st, prim);
 }
 
 bool GSCpuBackend::CopyFrameToHostRgba(const GSFrameReg &frame,

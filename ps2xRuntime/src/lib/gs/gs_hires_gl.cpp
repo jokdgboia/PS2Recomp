@@ -1,0 +1,1029 @@
+// Higher-resolution redraw of the recorded GS stream (runtime/gs/gs_hires.h)
+// with OpenGL, on the thread that owns the window's GL context.
+//
+// Each frame buffer the game draws into gets a scaled copy (colour + depth).
+// Conventions: PS2 row 0 is GL row 0 (so a copy reads the right way up when
+// drawn as a texture with raylib); the stored alpha is A/128 (0x80 = 1.0),
+// the blend factor the GS uses, clamped to 1. The shader follows the software
+// renderer's rules: pixels sample at their corner (half a scaled pixel), texels
+// half a texel back for both filters, (Ct*Cf)>>7 texture functions, fog >>8.
+
+#include "runtime/gs/gs_hires.h"
+
+#define GL_SILENCE_DEPRECATION
+#include <OpenGL/gl3.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unordered_map>
+#include <vector>
+
+double ps2xHostSeconds(); // ps2_pad.cpp: seconds since the runner started
+
+namespace
+{
+    const char *const kVertexShader = R"(#version 330
+layout(location = 0) in vec3 aPos;    // x, y in PS2 pixels, z depth 0..1
+layout(location = 1) in vec4 aColor;  // 0..255
+layout(location = 2) in vec3 aTex;    // s, t, q (texels with q = 1 for UV)
+layout(location = 3) in float aFog;   // 0..255
+uniform vec2 uTarget;                 // frame buffer size in PS2 pixels
+uniform float uScale;
+out vec4 vColor;
+out vec3 vTex;
+out float vFog;
+flat out vec4 vFlatColor;
+void main()
+{
+    // The GS samples a pixel at its corner: half a (scaled) pixel later.
+    vec2 p = aPos.xy + vec2(0.5 / uScale);
+    gl_Position = vec4(p / uTarget * 2.0 - 1.0, aPos.z * 2.0 - 1.0, 1.0);
+    vColor = aColor;
+    vFlatColor = aColor;
+    vTex = aTex;
+    vFog = aFog;
+}
+)";
+
+    const char *const kFragmentShader = R"(#version 330
+in vec4 vColor;
+in vec3 vTex;
+in float vFog;
+flat in vec4 vFlatColor;
+uniform int uTexMode;        // 0 none, 1 decoded texture, 2 frame buffer copy
+uniform sampler2D uTexture;
+uniform vec2 uTexSize;       // texture size in PS2 texels
+uniform vec2 uTexDims;       // TW, TH (STQ scale)
+uniform float uSrcScale;     // scale of a frame buffer copy (1 for decoded textures)
+uniform int uFst;
+uniform int uLinear;
+uniform int uWrapU, uWrapV;  // 0 repeat, 1 clamp
+uniform int uTfx, uTcc;
+uniform int uIip;
+uniform int uFog;
+uniform vec3 uFogColor;
+uniform int uAtst;
+uniform float uAref;
+uniform int uAlphaPass;      // 0 all, 1 passing the alpha test, 2 failing it
+out vec4 outColor;
+
+vec2 wrapCoord(vec2 c)
+{
+    if (uWrapU == 1) c.x = clamp(c.x, 0.5 / (uTexSize.x * uSrcScale), 1.0 - 0.5 / (uTexSize.x * uSrcScale));
+    else c.x = fract(c.x);
+    if (uWrapV == 1) c.y = clamp(c.y, 0.5 / (uTexSize.y * uSrcScale), 1.0 - 0.5 / (uTexSize.y * uSrcScale));
+    else c.y = fract(c.y);
+    return c;
+}
+
+vec4 fetchTexel(vec2 uv)     // uv in PS2 texels
+{
+    vec4 t;
+    if (uLinear != 0)
+    {
+        // Bilinear from (u - 0.5): GL blends around coordinate * size - 0.5.
+        vec2 c = (uv - 0.5 + 0.5 / uSrcScale) / uTexSize;
+        if (uWrapU == 0 && uWrapV == 0)
+            t = texture(uTexture, c);
+        else
+            t = texture(uTexture, wrapCoord(c));
+    }
+    else
+    {
+        vec2 c = (floor((uv - 0.5) * uSrcScale) + 0.5) / (uTexSize * uSrcScale);
+        t = texture(uTexture, wrapCoord(c));
+    }
+    vec4 v = t * 255.0;
+    if (uTexMode == 2)
+        v.a = t.a * 128.0;   // frame buffer copies keep A/128
+    return v;
+}
+
+void main()
+{
+    vec4 cf = (uIip != 0) ? vColor : vFlatColor;
+    vec4 c = cf;
+    if (uTexMode != 0)
+    {
+        vec2 uv = (uFst != 0) ? vTex.xy : (vTex.xy / vTex.z) * uTexDims;
+        vec4 ct = fetchTexel(uv);
+        if (uTfx == 0)
+        {
+            c.rgb = floor(ct.rgb * cf.rgb / 128.0);
+            c.a = (uTcc != 0) ? floor(ct.a * cf.a / 128.0) : cf.a;
+        }
+        else if (uTfx == 1)
+        {
+            c.rgb = ct.rgb;
+            c.a = (uTcc != 0) ? ct.a : cf.a;
+        }
+        else if (uTfx == 2)
+        {
+            c.rgb = floor(ct.rgb * cf.rgb / 128.0) + cf.a;
+            c.a = (uTcc != 0) ? ct.a + cf.a : cf.a;
+        }
+        else
+        {
+            c.rgb = floor(ct.rgb * cf.rgb / 128.0) + cf.a;
+            c.a = (uTcc != 0) ? ct.a : cf.a;
+        }
+        c = clamp(c, 0.0, 255.0);
+    }
+    if (uFog != 0)
+    {
+        float f = floor(vFog);
+        c.rgb = floor(f * c.rgb / 256.0) + floor((255.0 - f) * uFogColor / 256.0);
+    }
+    float a = floor(c.a + 0.0001);
+    bool pass = true;
+    if (uAtst == 0) pass = false;
+    else if (uAtst == 2) pass = a < uAref;
+    else if (uAtst == 3) pass = a <= uAref;
+    else if (uAtst == 4) pass = a == uAref;
+    else if (uAtst == 5) pass = a >= uAref;
+    else if (uAtst == 6) pass = a > uAref;
+    else if (uAtst == 7) pass = a != uAref;
+    if (uAlphaPass == 1 && !pass) discard;
+    if (uAlphaPass == 2 && pass) discard;
+    outColor = vec4(c.rgb / 255.0, min(a / 128.0, 1.0));
+}
+)";
+
+    // The 512 x 512 copy of a 512-wide frame buffer covers 448-line pictures.
+    struct Surface
+    {
+        GLuint fbo = 0, color = 0, depth = 0;
+        uint32_t width = 0, height = 0; // PS2 pixels
+        int scale = 1;
+    };
+
+    struct GlVertex
+    {
+        float x, y, z;
+        float r, g, b, a;
+        float s, t, q;
+        float fog;
+    };
+
+    struct Renderer
+    {
+        bool tried = false, ready = false;
+        GLuint program = 0, vao = 0, vbo = 0;
+        GLint uTarget = -1, uScale = -1, uTexMode = -1, uTexture = -1, uTexSize = -1, uTexDims = -1, uSrcScale = -1,
+              uFst = -1, uLinear = -1, uWrapU = -1, uWrapV = -1, uTfx = -1, uTcc = -1, uIip = -1, uFog = -1,
+              uFogColor = -1, uAtst = -1, uAref = -1, uAlphaPass = -1;
+        std::unordered_map<uint32_t, Surface> surfaces;
+        struct CachedTexture
+        {
+            GLuint id = 0;
+            uint64_t lastUse = 0;
+        };
+        std::unordered_map<uint64_t, CachedTexture> textures;
+        uint64_t updates = 0;
+        std::vector<GlVertex> vertices;
+        GLuint uploadTexture = 0, uploadFbo = 0;
+        GLuint feedbackTexture = 0, feedbackFbo = 0;
+        GLsizei feedbackW = 0, feedbackH = 0;
+        uint64_t unsupportedBlends = 0;
+        bool haveDisplay = false;
+        uint32_t displayFbp = 0, displayX = 0, displayY = 0;
+    };
+
+    Renderer &renderer()
+    {
+        static Renderer s_renderer;
+        return s_renderer;
+    }
+
+    // A draw that reads the frame buffer it writes sees the pixels as they are
+    // before it (as on the GS): each primitive of such a run reads a snapshot
+    // of the region it samples, refreshed just before it is drawn.
+    GLuint feedbackTexture(Renderer &r, const Surface &s)
+    {
+        const GLsizei w = static_cast<GLsizei>(s.width * s.scale), h = static_cast<GLsizei>(s.height * s.scale);
+        if (r.feedbackW != w || r.feedbackH != h)
+        {
+            if (r.feedbackTexture == 0)
+            {
+                glGenTextures(1, &r.feedbackTexture);
+                glGenFramebuffers(1, &r.feedbackFbo);
+            }
+            glBindTexture(GL_TEXTURE_2D, r.feedbackTexture);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glBindFramebuffer(GL_FRAMEBUFFER, r.feedbackFbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r.feedbackTexture, 0);
+            r.feedbackW = w;
+            r.feedbackH = h;
+        }
+        return r.feedbackTexture;
+    }
+
+    // Copies the region [x0, x1) x [y0, y1) (PS2 pixels) of the surface into
+    // the snapshot. Leaves the read/draw frame buffers bound elsewhere.
+    void feedbackRefresh(Renderer &r, const Surface &s, int x0, int y0, int x1, int y1)
+    {
+        const int sc = s.scale;
+        x0 = std::clamp(x0, 0, static_cast<int>(s.width));
+        x1 = std::clamp(x1, 0, static_cast<int>(s.width));
+        y0 = std::clamp(y0, 0, static_cast<int>(s.height));
+        y1 = std::clamp(y1, 0, static_cast<int>(s.height));
+        if (x1 <= x0 || y1 <= y0)
+            return;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, s.fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, r.feedbackFbo);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glBlitFramebuffer(x0 * sc, y0 * sc, x1 * sc, y1 * sc, x0 * sc, y0 * sc, x1 * sc, y1 * sc, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    }
+
+    GLuint compile(GLenum kind, const char *source)
+    {
+        const GLuint shader = glCreateShader(kind);
+        glShaderSource(shader, 1, &source, nullptr);
+        glCompileShader(shader);
+        GLint ok = 0;
+        glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+        if (!ok)
+        {
+            char log[2048];
+            glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
+            std::fprintf(stderr, "[hires] shader: %s\n", log);
+            glDeleteShader(shader);
+            return 0;
+        }
+        return shader;
+    }
+
+    bool initRenderer(Renderer &r)
+    {
+        const GLuint vs = compile(GL_VERTEX_SHADER, kVertexShader);
+        const GLuint fs = compile(GL_FRAGMENT_SHADER, kFragmentShader);
+        if (!vs || !fs)
+            return false;
+        r.program = glCreateProgram();
+        glAttachShader(r.program, vs);
+        glAttachShader(r.program, fs);
+        glLinkProgram(r.program);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
+        GLint ok = 0;
+        glGetProgramiv(r.program, GL_LINK_STATUS, &ok);
+        if (!ok)
+        {
+            char log[2048];
+            glGetProgramInfoLog(r.program, sizeof(log), nullptr, log);
+            std::fprintf(stderr, "[hires] program: %s\n", log);
+            return false;
+        }
+        const auto loc = [&](const char *name) { return glGetUniformLocation(r.program, name); };
+        r.uTarget = loc("uTarget");
+        r.uScale = loc("uScale");
+        r.uTexMode = loc("uTexMode");
+        r.uTexture = loc("uTexture");
+        r.uTexSize = loc("uTexSize");
+        r.uTexDims = loc("uTexDims");
+        r.uSrcScale = loc("uSrcScale");
+        r.uFst = loc("uFst");
+        r.uLinear = loc("uLinear");
+        r.uWrapU = loc("uWrapU");
+        r.uWrapV = loc("uWrapV");
+        r.uTfx = loc("uTfx");
+        r.uTcc = loc("uTcc");
+        r.uIip = loc("uIip");
+        r.uFog = loc("uFog");
+        r.uFogColor = loc("uFogColor");
+        r.uAtst = loc("uAtst");
+        r.uAref = loc("uAref");
+        r.uAlphaPass = loc("uAlphaPass");
+
+        glGenVertexArrays(1, &r.vao);
+        glGenBuffers(1, &r.vbo);
+        glBindVertexArray(r.vao);
+        glBindBuffer(GL_ARRAY_BUFFER, r.vbo);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(GlVertex), reinterpret_cast<void *>(offsetof(GlVertex, x)));
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(GlVertex), reinterpret_cast<void *>(offsetof(GlVertex, r)));
+        glEnableVertexAttribArray(2);
+        glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, sizeof(GlVertex), reinterpret_cast<void *>(offsetof(GlVertex, s)));
+        glEnableVertexAttribArray(3);
+        glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(GlVertex), reinterpret_cast<void *>(offsetof(GlVertex, fog)));
+        glBindVertexArray(0);
+
+        glGenTextures(1, &r.uploadTexture);
+        glGenFramebuffers(1, &r.uploadFbo);
+        std::fprintf(stderr, "[hires] GPU redraw at %dx\n", gs_hires::scale());
+        return true;
+    }
+
+    Surface &surfaceFor(Renderer &r, uint32_t fbp, uint32_t width)
+    {
+        Surface &s = r.surfaces[fbp];
+        if (s.fbo != 0 && s.width == width)
+            return s;
+        if (s.fbo != 0)
+        {
+            glDeleteFramebuffers(1, &s.fbo);
+            glDeleteTextures(1, &s.color);
+            glDeleteTextures(1, &s.depth);
+        }
+        s.width = width;
+        s.height = std::max<uint32_t>(width, 512u);
+        s.scale = gs_hires::scale();
+        const GLsizei w = static_cast<GLsizei>(s.width * s.scale), h = static_cast<GLsizei>(s.height * s.scale);
+        glGenTextures(1, &s.color);
+        glBindTexture(GL_TEXTURE_2D, s.color);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        glGenTextures(1, &s.depth);
+        glBindTexture(GL_TEXTURE_2D, s.depth);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, w, h, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glGenFramebuffers(1, &s.fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.color, 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, s.depth, 0);
+        glViewport(0, 0, w, h);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDepthMask(GL_TRUE);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClearDepth(0.0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        return s;
+    }
+
+    GLuint textureFor(Renderer &r, const gs_hires::Texture &texture)
+    {
+        auto it = r.textures.find(texture.id);
+        if (it != r.textures.end())
+        {
+            it->second.lastUse = r.updates;
+            return it->second.id;
+        }
+        if (r.textures.size() > 2000u)
+        {
+            // Textures not drawn with for a while (about 10 s of window updates).
+            for (auto e = r.textures.begin(); e != r.textures.end();)
+            {
+                if (e->second.lastUse + 600u < r.updates)
+                {
+                    glDeleteTextures(1, &e->second.id);
+                    e = r.textures.erase(e);
+                }
+                else
+                    ++e;
+            }
+        }
+        GLuint id = 0;
+        glGenTextures(1, &id);
+        glBindTexture(GL_TEXTURE_2D, id);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(texture.width), static_cast<GLsizei>(texture.height), 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, texture.rgba.data());
+        r.textures[texture.id] = Renderer::CachedTexture{id, r.updates};
+        return id;
+    }
+
+    // (A - B) * C + D with A, B, D in {Cs, Cd, 0} and C in {As, Ad, FIX}, as
+    // GL blending: src * Fs (+/-) dst * Fd. False where GL cannot express it
+    // (a factor above 1); those draw unblended.
+    bool setBlend(uint64_t alphaReg, bool abe)
+    {
+        if (!abe)
+        {
+            glDisable(GL_BLEND);
+            return true;
+        }
+        const uint32_t A = alphaReg & 3u, B = (alphaReg >> 2) & 3u, C = (alphaReg >> 4) & 3u, D = (alphaReg >> 6) & 3u;
+        const uint32_t fix = static_cast<uint32_t>((alphaReg >> 32) & 0xFFu);
+        GLenum cFactor = GL_SRC_ALPHA, cInverse = GL_ONE_MINUS_SRC_ALPHA;
+        if (C == 1u)
+        {
+            cFactor = GL_DST_ALPHA;
+            cInverse = GL_ONE_MINUS_DST_ALPHA;
+        }
+        else if (C == 2u)
+        {
+            cFactor = GL_CONSTANT_ALPHA;
+            cInverse = GL_ONE_MINUS_CONSTANT_ALPHA;
+            glBlendColor(0.0f, 0.0f, 0.0f, std::min(1.0f, static_cast<float>(fix) / 128.0f));
+        }
+        enum { Cs = 0, Cd = 1, Zero = 2 };
+        GLenum src = GL_ONE, dst = GL_ZERO, eq = GL_FUNC_ADD;
+        bool ok = true;
+        if (A == B)
+        {
+            src = (D == Cs) ? GL_ONE : GL_ZERO;
+            dst = (D == Cd) ? GL_ONE : GL_ZERO;
+        }
+        else if (A == Cs && B == Cd)
+        {
+            if (D == Cd) { src = cFactor; dst = cInverse; }
+            else if (D == Zero) { src = cFactor; dst = cFactor; eq = GL_FUNC_SUBTRACT; }
+            else ok = false;
+        }
+        else if (A == Cs && B == Zero)
+        {
+            if (D == Cd) { src = cFactor; dst = GL_ONE; }
+            else if (D == Zero) { src = cFactor; dst = GL_ZERO; }
+            else ok = false;
+        }
+        else if (A == Cd && B == Cs)
+        {
+            if (D == Cs) { src = cInverse; dst = cFactor; }
+            else if (D == Zero) { src = cFactor; dst = cFactor; eq = GL_FUNC_REVERSE_SUBTRACT; }
+            else ok = false;
+        }
+        else if (A == Cd && B == Zero)
+        {
+            if (D == Cs) { src = GL_ONE; dst = cFactor; }
+            else if (D == Zero) { src = GL_ZERO; dst = cFactor; }
+            else ok = false;
+        }
+        else if (A == Zero && B == Cs)
+        {
+            if (D == Cs) { src = cInverse; dst = GL_ZERO; }
+            else if (D == Cd) { src = cFactor; dst = GL_ONE; eq = GL_FUNC_REVERSE_SUBTRACT; }
+            else { src = GL_ZERO; dst = GL_ZERO; }
+        }
+        else // A == Zero && B == Cd
+        {
+            if (D == Cs) { src = GL_ONE; dst = cFactor; eq = GL_FUNC_SUBTRACT; }
+            else if (D == Cd) { src = GL_ZERO; dst = cInverse; }
+            else { src = GL_ZERO; dst = GL_ZERO; }
+        }
+        if (!ok)
+        {
+            glDisable(GL_BLEND);
+            return false;
+        }
+        glEnable(GL_BLEND);
+        // The GS writes the source alpha, unblended.
+        glBlendFuncSeparate(src, dst, GL_ONE, GL_ZERO);
+        glBlendEquationSeparate(eq, GL_FUNC_ADD);
+        return true;
+    }
+
+    double depthScale(uint8_t zpsm)
+    {
+        switch (zpsm & 0x0Fu)
+        {
+        case 0x0: return 4294967295.0; // PSMZ32
+        case 0x1: return 16777215.0;   // PSMZ24
+        default: return 65535.0;       // PSMZ16, PSMZ16S
+        }
+    }
+
+    void appendPrim(std::vector<GlVertex> &out, const gs_hires::Prim &p, double zScale)
+    {
+        const auto make = [&](const gs_hires::Vertex &v, const gs_hires::Vertex &colorFrom) -> GlVertex
+        {
+            GlVertex g{};
+            g.x = v.x;
+            g.y = v.y;
+            g.z = static_cast<float>(std::clamp(v.z / zScale, 0.0, 1.0));
+            g.r = colorFrom.r;
+            g.g = colorFrom.g;
+            g.b = colorFrom.b;
+            g.a = colorFrom.a;
+            g.s = v.s;
+            g.t = v.t;
+            g.q = v.q;
+            g.fog = v.fog;
+            return g;
+        };
+        if (p.type == GS_PRIM_SPRITE && p.count >= 2u)
+        {
+            // Two corners: flat colour and depth of the second, texture
+            // coordinates from each corner.
+            const gs_hires::Vertex &a = p.v[0], &b = p.v[1];
+            gs_hires::Vertex c[4] = {a, b, a, b};
+            c[0].x = a.x; c[0].y = a.y; c[0].s = a.s / a.q; c[0].t = a.t / a.q;
+            c[1].x = b.x; c[1].y = a.y; c[1].s = b.s / b.q; c[1].t = a.t / a.q;
+            c[2].x = a.x; c[2].y = b.y; c[2].s = a.s / a.q; c[2].t = b.t / b.q;
+            c[3].x = b.x; c[3].y = b.y; c[3].s = b.s / b.q; c[3].t = b.t / b.q;
+            for (gs_hires::Vertex &v : c)
+            {
+                v.q = 1.0f;
+                v.z = b.z;
+                v.fog = b.fog;
+            }
+            const int order[6] = {0, 1, 2, 1, 3, 2};
+            for (int i : order)
+                out.push_back(make(c[i], b));
+            return;
+        }
+        if ((p.type == GS_PRIM_LINE || p.type == GS_PRIM_LINESTRIP) && p.count >= 2u)
+        {
+            // A line one PS2 pixel thick (wide GL lines are not available),
+            // across its minor axis.
+            const gs_hires::Vertex &a = p.v[0], &b = p.v[1];
+            const bool xMajor = std::fabs(b.x - a.x) >= std::fabs(b.y - a.y);
+            gs_hires::Vertex c[4] = {a, a, b, b};
+            if (xMajor)
+            {
+                c[1].y += 1.0f;
+                c[3].y += 1.0f;
+            }
+            else
+            {
+                c[1].x += 1.0f;
+                c[3].x += 1.0f;
+            }
+            const int order[6] = {0, 1, 2, 1, 3, 2};
+            for (int i : order)
+                out.push_back(make(c[i], c[i]));
+            return;
+        }
+        if (p.count == 3u)
+        {
+            for (int i = 0; i < 3; ++i)
+                out.push_back(make(p.v[i], p.v[i]));
+        }
+    }
+
+    void writePpm(const char *name, const std::vector<uint8_t> &rgba, int w, int h, bool flip);
+
+    void readSurface(const Surface &s, std::vector<uint8_t> &pixels)
+    {
+        const int w = static_cast<int>(s.width * s.scale), h = static_cast<int>(s.height * s.scale);
+        pixels.resize(static_cast<size_t>(w) * h * 4u);
+        glBindTexture(GL_TEXTURE_2D, s.color);
+        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+    }
+
+    void drawRun(Renderer &r, const gs_hires::Stream &stream, const gs_hires::State &st, size_t first, size_t last)
+    {
+        const GSDrawState &d = st.draw;
+        const GSContext &ctx = d.context;
+        const uint32_t width = std::max<uint32_t>(ctx.frame.fbw, 1u) * 64u;
+        Surface &target = surfaceFor(r, ctx.frame.fbp, width);
+
+        r.vertices.clear();
+        const double zScale = depthScale(ctx.zbuf.psm);
+        for (size_t i = first; i < last; ++i)
+            appendPrim(r.vertices, stream.prims[i], zScale);
+        if (r.vertices.empty())
+            return;
+        // The texture first: a frame buffer copy may need a snapshot (which
+        // binds other frame buffers).
+        int texMode = 0;
+        bool feedback = false;
+        GLuint textureId = 0;
+        float srcScale = 1.0f, sizeU = d.textureWidth, sizeV = d.textureHeight;
+        if (d.prim.tme)
+        {
+            if (st.sourceFbp >= 0)
+            {
+                auto it = r.surfaces.find(static_cast<uint32_t>(st.sourceFbp));
+                if (it != r.surfaces.end() && it->second.fbo != 0)
+                {
+                    feedback = it->second.fbo == target.fbo;
+                    textureId = feedback ? feedbackTexture(r, target) : it->second.color;
+                    srcScale = static_cast<float>(it->second.scale);
+                    sizeU = static_cast<float>(it->second.width);
+                    sizeV = static_cast<float>(it->second.height);
+                    texMode = 2;
+                }
+            }
+            else if (st.texture)
+            {
+                textureId = textureFor(r, *st.texture);
+                texMode = 1;
+            }
+        }
+
+        {
+            // PS2X_HIRES_TRACE=n: describe the first n draw runs that read a frame buffer.
+            static int s_traceLeft = []()
+            {
+                const char *text = std::getenv("PS2X_HIRES_TRACE");
+                return text ? std::atoi(text) : 0;
+            }();
+            if (s_traceLeft > 0 && (st.sourceFbp >= 0 || (d.prim.tme && !st.texture)))
+            {
+                --s_traceLeft;
+                const gs_hires::Prim &p0 = stream.prims[first];
+                std::fprintf(stderr,
+                             "[hires] run fb=%u src=%d texMode=%d tex=%u/%u/%02x tfx=%u tcc=%u fst=%u lin=%u clamp=%llx "
+                             "alpha=%llx test=%llx prims=%zu v0=(%.1f,%.1f rgba %u,%u,%u,%u st %.3f,%.3f,%.3f) v1=(%.1f,%.1f st %.3f,%.3f,%.3f)\n",
+                             ctx.frame.fbp, st.sourceFbp, texMode, ctx.tex0.tbp0, ctx.tex0.tbw, ctx.tex0.psm, ctx.tex0.tfx,
+                             ctx.tex0.tcc, d.prim.fst ? 1u : 0u, d.linearFilter ? 1u : 0u,
+                             static_cast<unsigned long long>(ctx.clamp), static_cast<unsigned long long>(ctx.alpha),
+                             static_cast<unsigned long long>(ctx.test), last - first, p0.v[0].x, p0.v[0].y, p0.v[0].r,
+                             p0.v[0].g, p0.v[0].b, p0.v[0].a, p0.v[0].s, p0.v[0].t, p0.v[0].q, p0.v[1].x, p0.v[1].y,
+                             p0.v[1].s, p0.v[1].t, p0.v[1].q);
+            }
+        }
+
+        // Flat shading: the last vertex's colour (the shader takes the
+        // provoking vertex, set to the last one).
+        glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
+        glViewport(0, 0, static_cast<GLsizei>(target.width * target.scale), static_cast<GLsizei>(target.height * target.scale));
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(static_cast<GLint>(ctx.scissor.x0 * target.scale), static_cast<GLint>(ctx.scissor.y0 * target.scale),
+                  static_cast<GLsizei>((ctx.scissor.x1 - ctx.scissor.x0 + 1u) * target.scale),
+                  static_cast<GLsizei>((ctx.scissor.y1 - ctx.scissor.y0 + 1u) * target.scale));
+
+        glUseProgram(r.program);
+        glUniform2f(r.uTarget, static_cast<float>(target.width), static_cast<float>(target.height));
+        glUniform1f(r.uScale, static_cast<float>(target.scale));
+        glUniform1i(r.uIip, d.prim.iip ? 1 : 0);
+        glUniform1i(r.uFog, d.prim.fge ? 1 : 0);
+        glUniform3f(r.uFogColor, d.fogR, d.fogG, d.fogB);
+
+        if (texMode != 0)
+        {
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, textureId);
+            {
+                const GLint filter = d.linearFilter ? GL_LINEAR : GL_NEAREST;
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+                const uint32_t wrapU = ctx.clamp & 3u, wrapV = (ctx.clamp >> 2) & 3u;
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrapU == 0u ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrapV == 0u ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+                glUniform1i(r.uTexture, 0);
+                glUniform2f(r.uTexSize, sizeU, sizeV);
+                glUniform2f(r.uTexDims, static_cast<float>(d.textureWidth), static_cast<float>(d.textureHeight));
+                glUniform1f(r.uSrcScale, srcScale);
+                glUniform1i(r.uFst, d.prim.fst ? 1 : 0);
+                glUniform1i(r.uLinear, d.linearFilter ? 1 : 0);
+                glUniform1i(r.uWrapU, wrapU == 0u ? 0 : 1);
+                glUniform1i(r.uWrapV, wrapV == 0u ? 0 : 1);
+                glUniform1i(r.uTfx, ctx.tex0.tfx);
+                glUniform1i(r.uTcc, ctx.tex0.tcc);
+            }
+        }
+        glUniform1i(r.uTexMode, texMode);
+
+        // Tests and masks.
+        const uint64_t test = ctx.test;
+        const bool ate = (test & 1u) != 0u;
+        const uint32_t atst = static_cast<uint32_t>((test >> 1) & 7u);
+        const uint32_t afail = static_cast<uint32_t>((test >> 12) & 3u);
+        const bool zte = ((test >> 16) & 1u) != 0u;
+        const uint32_t ztst = static_cast<uint32_t>((test >> 17) & 3u);
+        glUniform1i(r.uAtst, ate ? static_cast<int>(atst) : 1);
+        glUniform1f(r.uAref, static_cast<float>((test >> 4) & 0xFFu));
+
+        glEnable(GL_DEPTH_TEST);
+        static const GLenum kDepthFunc[4] = {GL_NEVER, GL_ALWAYS, GL_GEQUAL, GL_GREATER};
+        glDepthFunc(zte ? kDepthFunc[ztst] : GL_ALWAYS);
+        const bool zWrite = !ctx.zbuf.zmask && !(zte && ztst == 0u);
+        const uint32_t fbmsk = ctx.frame.fbmsk;
+        const bool rgb24 = ctx.frame.psm == GS_PSM_CT24;
+        const GLboolean writeR = (fbmsk & 0xFFu) != 0xFFu, writeG = (fbmsk & 0xFF00u) != 0xFF00u,
+                        writeB = (fbmsk & 0xFF0000u) != 0xFF0000u, writeA = !rgb24 && (fbmsk & 0xFF000000u) != 0xFF000000u;
+
+        if (!setBlend(ctx.alpha, d.prim.abe))
+            ++r.unsupportedBlends;
+
+        // The alpha test splits a draw into the pixels that pass and those
+        // that fail (drawn per AFAIL). When the lowest possible alpha of the
+        // draw already passes (opaque textures, the usual case), one pass
+        // without the test is the same.
+        bool testNeeded = ate && atst != 1u;
+        if (testNeeded && (atst == 5u || atst == 6u))
+        {
+            uint32_t minAv = 255u;
+            for (size_t i = first; i < last; ++i)
+                for (uint32_t k = 0; k < stream.prims[i].count; ++k)
+                    minAv = std::min<uint32_t>(minAv, stream.prims[i].v[k].a);
+            uint32_t minA = minAv; // untextured, or the texture's alpha unused
+            if (texMode != 0 && ctx.tex0.tcc != 0u)
+            {
+                const uint32_t minAt = (texMode == 1 && st.texture) ? st.texture->minAlpha : 0u;
+                if (ctx.tex0.tfx == 0u)
+                    minA = (minAt * minAv) >> 7;
+                else if (ctx.tex0.tfx == 2u)
+                    minA = std::min<uint32_t>(255u, minAt + minAv);
+                else
+                    minA = minAt;
+            }
+            const uint32_t aref = static_cast<uint32_t>((test >> 4) & 0xFFu);
+            if ((atst == 5u && minA >= aref) || (atst == 6u && minA > aref))
+                testNeeded = false;
+        }
+
+        const auto drawPasses = [&]()
+        {
+            glBindVertexArray(r.vao);
+            glBindBuffer(GL_ARRAY_BUFFER, r.vbo);
+            glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(r.vertices.size() * sizeof(GlVertex)), r.vertices.data(),
+                         GL_STREAM_DRAW);
+            const GLsizei count = static_cast<GLsizei>(r.vertices.size());
+            // Pixels that pass the alpha test (all of them without one).
+            glColorMask(writeR, writeG, writeB, writeA);
+            glDepthMask(zWrite ? GL_TRUE : GL_FALSE);
+            glUniform1i(r.uAlphaPass, testNeeded ? 1 : 0);
+            glDrawArrays(GL_TRIANGLES, 0, count);
+            // Pixels that fail it, by AFAIL: frame only, Z only, or RGB only.
+            if (testNeeded && afail != 0u)
+            {
+                glUniform1i(r.uAlphaPass, 2);
+                if (afail == 1u)
+                {
+                    glColorMask(writeR, writeG, writeB, writeA);
+                    glDepthMask(GL_FALSE);
+                }
+                else if (afail == 2u)
+                {
+                    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+                    glDepthMask(zWrite ? GL_TRUE : GL_FALSE);
+                }
+                else
+                {
+                    glColorMask(writeR, writeG, writeB, ctx.frame.psm == GS_PSM_CT32 ? GL_FALSE : writeA);
+                    glDepthMask(GL_FALSE);
+                }
+                glDrawArrays(GL_TRIANGLES, 0, count);
+            }
+        };
+
+        if (!feedback)
+        {
+            drawPasses();
+            return;
+        }
+        // Reads its own target: one primitive at a time, each reading a fresh
+        // snapshot of the texels it samples (plus a texel of margin).
+        const auto bind = [&]()
+        {
+            glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
+            glEnable(GL_SCISSOR_TEST);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, textureId);
+        };
+        for (size_t i = first; i < last; ++i)
+        {
+            const gs_hires::Prim &p = stream.prims[i];
+            r.vertices.clear();
+            appendPrim(r.vertices, p, zScale);
+            if (r.vertices.empty())
+                continue;
+            float u0 = 1e9f, v0 = 1e9f, u1 = -1e9f, v1 = -1e9f;
+            for (uint32_t k = 0; k < p.count; ++k)
+            {
+                const float q = d.prim.fst ? 1.0f : (p.v[k].q != 0.0f ? p.v[k].q : 1.0f);
+                const float u = d.prim.fst ? p.v[k].s : p.v[k].s / q * d.textureWidth;
+                const float v = d.prim.fst ? p.v[k].t : p.v[k].t / q * d.textureHeight;
+                u0 = std::min(u0, u);
+                v0 = std::min(v0, v);
+                u1 = std::max(u1, u);
+                v1 = std::max(v1, v);
+            }
+            feedbackRefresh(r, target, static_cast<int>(std::floor(u0)) - 2, static_cast<int>(std::floor(v0)) - 2,
+                            static_cast<int>(std::ceil(u1)) + 2, static_cast<int>(std::ceil(v1)) + 2);
+            bind();
+            drawPasses();
+        }
+    }
+
+    void applyUpload(Renderer &r, const gs_hires::Upload &u)
+    {
+        Surface &target = surfaceFor(r, u.fbp, u.fbw);
+        std::vector<uint32_t> pixels(u.rgba.size());
+        for (size_t i = 0; i < pixels.size(); ++i)
+        {
+            const uint32_t v = u.rgba[i];
+            const uint32_t a = std::min<uint32_t>((v >> 24) * 2u, 255u); // stored as A/128
+            pixels[i] = (v & 0x00FFFFFFu) | (a << 24);
+        }
+        glBindTexture(GL_TEXTURE_2D, r.uploadTexture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(u.w), static_cast<GLsizei>(u.h), 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, pixels.data());
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, r.uploadFbo);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r.uploadTexture, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.fbo);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        const GLint s = target.scale;
+        glBlitFramebuffer(0, 0, static_cast<GLint>(u.w), static_cast<GLint>(u.h),
+                          static_cast<GLint>(u.x) * s, static_cast<GLint>(u.y) * s,
+                          static_cast<GLint>(u.x + u.w) * s, static_cast<GLint>(u.y + u.h) * s,
+                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    }
+}
+
+namespace
+{
+    // PS2X_HIRES_DUMP=seconds: once, after the redraw at that time, write every
+    // scaled frame buffer and up to 8 decoded textures as PPM files
+    // (hires_fbp<N>.ppm, hires_tex<id>.ppm) in the working directory.
+    void writePpm(const char *name, const std::vector<uint8_t> &rgba, int w, int h, bool flip)
+    {
+        if (FILE *f = std::fopen(name, "wb"))
+        {
+            std::fprintf(f, "P6\n%d %d\n255\n", w, h);
+            for (int y = 0; y < h; ++y)
+            {
+                const int row = flip ? h - 1 - y : y;
+                for (int x = 0; x < w; ++x)
+                    std::fwrite(&rgba[(static_cast<size_t>(row) * w + x) * 4u], 1, 3, f);
+            }
+            std::fclose(f);
+        }
+    }
+
+    void dumpIfDue(Renderer &r, const gs_hires::Stream &stream)
+    {
+        static const double s_at = []()
+        {
+            const char *text = std::getenv("PS2X_HIRES_DUMP");
+            return text ? std::strtod(text, nullptr) : -1.0;
+        }();
+        static bool s_done = false;
+        if (s_at < 0.0 || s_done || ps2xHostSeconds() < s_at)
+            return;
+        s_done = true;
+        for (auto &entry : r.surfaces)
+        {
+            const Surface &s = entry.second;
+            const int w = static_cast<int>(s.width * s.scale), h = static_cast<int>(s.height * s.scale);
+            std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4u);
+            glBindTexture(GL_TEXTURE_2D, s.color);
+            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+            char name[64];
+            std::snprintf(name, sizeof(name), "hires_fbp%u.ppm", entry.first);
+            writePpm(name, pixels, w, h, false);
+            std::fprintf(stderr, "[hires] wrote %s (%dx%d)\n", name, w, h);
+        }
+        int written = 0;
+        for (const gs_hires::State &st : stream.states)
+        {
+            if (!st.texture || written >= 8)
+                continue;
+            const gs_hires::Texture &t = *st.texture;
+            std::vector<uint8_t> pixels(t.rgba.size() * 4u);
+            std::memcpy(pixels.data(), t.rgba.data(), pixels.size());
+            char name[64];
+            std::snprintf(name, sizeof(name), "hires_tex%llu.ppm", static_cast<unsigned long long>(t.id));
+            writePpm(name, pixels, static_cast<int>(t.width), static_cast<int>(t.height), false);
+            std::fprintf(stderr, "[hires] wrote %s (%ux%u, tbp %u psm 0x%x)\n", name, t.width, t.height,
+                         st.draw.context.tex0.tbp0, st.draw.context.tex0.psm);
+            ++written;
+        }
+        size_t textured = 0, fromFrames = 0;
+        for (const gs_hires::State &st : stream.states)
+        {
+            textured += st.draw.prim.tme ? 1u : 0u;
+            fromFrames += st.sourceFbp >= 0 ? 1u : 0u;
+        }
+        std::fprintf(stderr, "[hires] stream: %zu states (%zu textured, %zu from frame buffers), %zu prims, %zu uploads\n",
+                     stream.states.size(), textured, fromFrames, stream.prims.size(), stream.uploads.size());
+    }
+}
+
+namespace gs_hires_gl
+{
+    bool update()
+    {
+        if (gs_hires::scale() == 0)
+            return false;
+        Renderer &r = renderer();
+        if (!r.tried)
+        {
+            r.tried = true;
+            r.ready = initRenderer(r);
+            if (!r.ready)
+                std::fprintf(stderr, "[hires] GPU redraw unavailable; showing the normal picture\n");
+        }
+        if (!r.ready)
+            return false;
+        ++r.updates;
+        std::unique_ptr<gs_hires::Stream> stream = gs_hires::recorder().take();
+        if (!stream)
+            return true;
+
+        // Keep the window's GL state as raylib left it.
+        GLint viewport[4];
+        glGetIntegerv(GL_VIEWPORT, viewport);
+        GLint program = 0, vao = 0, texture = 0, activeTexture = 0, framebuffer = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &activeTexture);
+        glActiveTexture(GL_TEXTURE0);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
+        const GLboolean blend = glIsEnabled(GL_BLEND), depth = glIsEnabled(GL_DEPTH_TEST), scissor = glIsEnabled(GL_SCISSOR_TEST),
+                        cull = glIsEnabled(GL_CULL_FACE);
+        glDisable(GL_CULL_FACE); // the GS draws both windings (raylib culls back faces)
+        GLint blendSrcRgb, blendDstRgb, blendSrcA, blendDstA, blendEqRgb, blendEqA;
+        glGetIntegerv(GL_BLEND_SRC_RGB, &blendSrcRgb);
+        glGetIntegerv(GL_BLEND_DST_RGB, &blendDstRgb);
+        glGetIntegerv(GL_BLEND_SRC_ALPHA, &blendSrcA);
+        glGetIntegerv(GL_BLEND_DST_ALPHA, &blendDstA);
+        glGetIntegerv(GL_BLEND_EQUATION_RGB, &blendEqRgb);
+        glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &blendEqA);
+        glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+
+        size_t upload = 0, display = 0;
+        size_t i = 0;
+        const size_t n = stream->prims.size();
+        const auto nextEvent = [&]()
+        {
+            size_t next = n;
+            if (upload < stream->uploads.size())
+                next = std::min(next, stream->uploads[upload].beforePrim);
+            if (display < stream->displays.size())
+                next = std::min(next, stream->displays[display].beforePrim);
+            return next;
+        };
+        for (;;)
+        {
+            while (upload < stream->uploads.size() && stream->uploads[upload].beforePrim <= i)
+                applyUpload(r, stream->uploads[upload++]);
+            while (display < stream->displays.size() && stream->displays[display].beforePrim <= i)
+            {
+                const gs_hires::Display &shown = stream->displays[display++];
+                r.haveDisplay = true;
+                r.displayFbp = shown.fbp;
+                r.displayX = shown.x;
+                r.displayY = shown.y;
+            }
+            if (i >= n)
+                break;
+            const uint32_t state = stream->prims[i].state;
+            const size_t stop = std::max(nextEvent(), i + 1);
+            size_t j = i + 1;
+            while (j < n && j < stop && stream->prims[j].state == state)
+                ++j;
+            const gs_hires::State &st = stream->states[state];
+            const uint8_t type = st.draw.prim.type;
+            if (type != GS_PRIM_POINT)
+                drawRun(r, *stream, st, i, j);
+            i = j;
+        }
+
+        dumpIfDue(r, *stream);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(framebuffer));
+        glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+        glUseProgram(static_cast<GLuint>(program));
+        glBindVertexArray(static_cast<GLuint>(vao));
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture));
+        glActiveTexture(static_cast<GLenum>(activeTexture));
+        if (blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+        if (depth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+        if (scissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+        if (cull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+        glBlendFuncSeparate(static_cast<GLenum>(blendSrcRgb), static_cast<GLenum>(blendDstRgb),
+                            static_cast<GLenum>(blendSrcA), static_cast<GLenum>(blendDstA));
+        glBlendEquationSeparate(static_cast<GLenum>(blendEqRgb), static_cast<GLenum>(blendEqA));
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glDepthMask(GL_TRUE);
+        glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+        return true;
+    }
+
+    bool shownTexture(uint32_t &glTexture, uint32_t &width, uint32_t &height, int &scale, uint32_t &originX, uint32_t &originY)
+    {
+        Renderer &r = renderer();
+        if (!r.ready || !r.haveDisplay)
+            return false;
+        originX = r.displayX;
+        originY = r.displayY;
+        return frameTexture(r.displayFbp, glTexture, width, height, scale);
+    }
+
+    bool frameTexture(uint32_t fbp, uint32_t &glTexture, uint32_t &width, uint32_t &height, int &scale)
+    {
+        Renderer &r = renderer();
+        if (!r.ready)
+            return false;
+        auto it = r.surfaces.find(fbp);
+        if (it == r.surfaces.end() || it->second.fbo == 0)
+            return false;
+        glTexture = it->second.color;
+        width = it->second.width;
+        height = it->second.height;
+        scale = it->second.scale;
+        return true;
+    }
+
+    void shutdown()
+    {
+        Renderer &r = renderer();
+        for (auto &entry : r.surfaces)
+        {
+            glDeleteFramebuffers(1, &entry.second.fbo);
+            glDeleteTextures(1, &entry.second.color);
+            glDeleteTextures(1, &entry.second.depth);
+        }
+        r.surfaces.clear();
+        for (auto &entry : r.textures)
+            glDeleteTextures(1, &entry.second.id);
+        r.textures.clear();
+        r.ready = false;
+    }
+}
