@@ -51,7 +51,7 @@ namespace
         ActStart, ActSelect,
         ActMoveUp, ActMoveDown, ActMoveLeft, ActMoveRight,
         ActLookUp, ActLookDown, ActLookLeft, ActLookRight,
-        ActSaveState, ActLoadState, ActPicture, ActFullscreen,
+        ActSaveState, ActLoadState, ActPicture, ActFullscreen, ActSwitchResolution,
         ActCount
     };
 
@@ -73,6 +73,7 @@ namespace
             {"move_up", {KEY_W}}, {"move_down", {KEY_S}}, {"move_left", {KEY_A}}, {"move_right", {KEY_D}},
             {"look_up", {KEY_I}}, {"look_down", {KEY_K}}, {"look_left", {KEY_J}}, {"look_right", {KEY_L}},
             {"save_state", {KEY_F5}}, {"load_state", {KEY_F9}}, {"picture", {KEY_G}}, {"fullscreen", {KEY_F11}},
+            {"switch_resolution", {KEY_H}},
         };
         return s_info;
     }
@@ -135,6 +136,7 @@ namespace
     {
         std::vector<std::vector<int>> keys; // per Action
         bool fullscreenAtStart = false;
+        int resolution = 4; // GPU redraw scale; 1 = the PS2's own picture
     };
 
     std::string trimmed(const std::string &text)
@@ -184,6 +186,15 @@ namespace
                 if (action == "fullscreen_at_start")
                 {
                     map.fullscreenAtStart = !value.empty() && (value[0] == 'y' || value[0] == 'Y' || value[0] == '1');
+                    continue;
+                }
+                if (action == "resolution")
+                {
+                    const int scale = std::atoi(value.c_str());
+                    if (scale >= 1 && scale <= 6)
+                        map.resolution = scale;
+                    else
+                        std::fprintf(stderr, "[keys] line %d: resolution must be 1 to 6 (ignored)\n", lineNumber);
                     continue;
                 }
                 int index = -1;
@@ -263,6 +274,12 @@ bool ps2xHotkeyPressed(const char *name)
 bool ps2xFullscreenAtStart()
 {
     return keyMap().fullscreenAtStart;
+}
+
+// controls.txt "resolution = N": draw the picture N times as sharp (1 = off).
+int ps2xResolutionSetting()
+{
+    return keyMap().resolution;
 }
 
 // Seconds since the runner started; shared by the scripted presses and the

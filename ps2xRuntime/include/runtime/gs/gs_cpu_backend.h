@@ -1,11 +1,19 @@
 #pragma once
 
+#include <memory>
+
 #include "runtime/gs/gs_backend.h"
 #include "runtime/gs/gs_texture_page_cache.h"
 
 #include <array>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
+
+namespace gs_hires
+{
+    struct Texture;
+}
 
 class GSCpuBackend final : public GSRasterBackend
 {
@@ -80,6 +88,33 @@ private:
     int m_pendingY0 = 0;
     int m_pendingY1 = -1;
     uint64_t m_pendingArea = 0;
+    // Higher-resolution recording (runtime/gs/gs_hires.h, PS2X_HIRES).
+    void RecordHiresUnlocked(const GSPrimitiveBatch &batch);
+    void NoteHiresWriteUnlocked(uint32_t blockBase, uint32_t bufferWidth, uint8_t psm,
+                                uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+    void DecodeHiresTextureUnlocked(const GSDrawState &state, std::vector<uint32_t> &out);
+    void RecordHiresClearUnlocked(const GSContext &context, uint32_t rgba, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
+    uint64_t m_hiresClutGen = 0;  // m_clut changes
+    uint64_t m_hiresWriteGen = 0; // VRAM writes the recorder has heard of
+    bool m_hiresHaveLast = false;
+    GSDrawState m_hiresLastDraw{};
+    uint64_t m_hiresLastWriteGen = 0;
+    uint64_t m_hiresLastClutGen = 0;
+    std::shared_ptr<const gs_hires::Texture> m_hiresLastTexture;
+    int32_t m_hiresLastSource = -1;
+    uint32_t m_hiresLastSourceWidth = 0;
+    // Texture fast path: registers -> (VRAM page versions, CLUT content) at
+    // the last lookup and the texture found then.
+    struct HiresTexFast
+    {
+        uint64_t version = 0;
+        uint64_t clutHash = 0;
+        std::shared_ptr<const gs_hires::Texture> texture;
+    };
+    std::unordered_map<uint64_t, HiresTexFast> m_hiresTexFast;
+    uint64_t m_hiresClutHash = 0;
+    uint64_t m_hiresClutHashGen = ~0ull;
+
     void DrawSprite(const GSPrimitiveBatch &batch);
     void DrawTriangle(const GSPrimitiveBatch &batch);
     void DrawLine(const GSPrimitiveBatch &batch);

@@ -11,11 +11,13 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_framelog.h"
+#include "runtime/gs/gs_hires.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/MPEG.h"
 #include "ps2_host_backend.h"
+#include "rlgl.h" // after raylib.h (shares its Matrix type)
 #include "ps2_iop_host.h"
 #include "ps2x/iop/iop_subsystem.h"
 
@@ -4455,6 +4457,43 @@ void PS2Runtime::run()
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
         UploadFrame(frameTex, this, presentWidth, presentHeight);
+        // Higher resolution (PS2X_HIRES): redraw on the GPU what the GS drew
+        // since the last pass, and show the scaled copy of the shown buffer.
+        bool hiresShown = false;
+        Texture2D hiresTex{};
+        Rectangle hiresSrc{};
+        static bool s_hiresView = true;       // H switches to the PS2's own picture and back
+        static double s_hiresNoticeUntil = 0.0;
+        if (gs_hires::scale() != 0 && ps2xHotkeyPressed("switch_resolution"))
+        {
+            s_hiresView = !s_hiresView;
+            s_hiresNoticeUntil = GetTime() + 2.0;
+            std::cerr << "[video] picture: " << (s_hiresView ? "sharp" : "PS2 resolution") << std::endl;
+        }
+        if (gs_hires::scale() != 0 && gs_hires_gl::update() && s_hiresView)
+        {
+            static const int s_showFbp = []()
+            {
+                const char *text = std::getenv("PS2X_HIRES_SHOW"); // debug: show this frame buffer instead
+                return text ? std::atoi(text) : -1;
+            }();
+            uint32_t glTexture = 0, surfaceWidth = 0, surfaceHeight = 0, dbx = 0, dby = 0;
+            int hiresScale = 1;
+            const bool found = s_showFbp >= 0
+                                   ? gs_hires_gl::frameTexture(static_cast<uint32_t>(s_showFbp), glTexture, surfaceWidth, surfaceHeight, hiresScale)
+                                   : gs_hires_gl::shownTexture(glTexture, surfaceWidth, surfaceHeight, hiresScale, dbx, dby);
+            if (found)
+            {
+                hiresTex.id = glTexture;
+                hiresTex.width = static_cast<int>(surfaceWidth) * hiresScale;
+                hiresTex.height = static_cast<int>(surfaceHeight) * hiresScale;
+                hiresTex.mipmaps = 1;
+                hiresTex.format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8;
+                hiresSrc = Rectangle{static_cast<float>(dbx * hiresScale), static_cast<float>(dby * hiresScale),
+                                     static_cast<float>(presentWidth * hiresScale), static_cast<float>(presentHeight * hiresScale)};
+                hiresShown = true;
+            }
+        }
         pumpSpu2Stream(*m_iopSubsystem);
         {
             // [perf] every 2 s, also in the player's session logs: game speed, how
@@ -4668,7 +4707,7 @@ void PS2Runtime::run()
                       << (smooth.ready ? "" : " unavailable (shader or render target failed), showing sharp") << std::endl;
         }
         const bool smoothed = smooth.mode != 0 && smooth.ready;
-        if (smoothed && smooth.mode == 2)
+        if (smoothed && smooth.mode == 2 && !hiresShown)
         {
             const float texel[2] = {1.0f / static_cast<float>(FB_WIDTH), 1.0f / static_cast<float>(FB_HEIGHT)};
             BeginTextureMode(smooth.target);
@@ -4706,7 +4745,29 @@ void PS2Runtime::run()
             (screenHeight - dstHeight) * 0.5f,
             dstWidth,
             dstHeight};
-        if (smoothed)
+        if (hiresShown)
+        {
+            // The scaled copy: opaque (its alpha is the GS's, not coverage),
+            // with the soft blur at its own texel size unless "sharp".
+            SetTextureFilter(hiresTex, TEXTURE_FILTER_BILINEAR);
+            rlDrawRenderBatchActive();
+            rlDisableColorBlend();
+            if (smoothed)
+            {
+                const float texel[2] = {1.0f / static_cast<float>(hiresTex.width), 1.0f / static_cast<float>(hiresTex.height)};
+                BeginShaderMode(smooth.soft);
+                SetShaderValue(smooth.soft, smooth.softTexel, texel, SHADER_UNIFORM_VEC2);
+                DrawTexturePro(hiresTex, hiresSrc, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+                EndShaderMode();
+            }
+            else
+            {
+                DrawTexturePro(hiresTex, hiresSrc, dstRect, Vector2{0.0f, 0.0f}, 0.0f, WHITE);
+            }
+            rlDrawRenderBatchActive();
+            rlEnableColorBlend();
+        }
+        else if (smoothed)
         {
             // Soft blur while scaling; in smooth mode from the FXAA render texture,
             // which is stored bottom-up (read its top-left region flipped).
@@ -4732,7 +4793,15 @@ void PS2Runtime::run()
         {
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
-        if (GetTime() < s_smoothNoticeUntil)
+        if (GetTime() < s_hiresNoticeUntil)
+        {
+            const std::string notice = s_hiresView ? "Picture: sharp (drawn at " + std::to_string(gs_hires::scale()) + "x)  (H to change)"
+                                                   : std::string("Picture: PS2 resolution  (H to change)");
+            const int fontSize = std::max(20, GetScreenHeight() / 30);
+            DrawRectangle(16, 16, MeasureText(notice.c_str(), fontSize) + 24, fontSize + 16, Fade(BLACK, 0.6f));
+            DrawText(notice.c_str(), 28, 24, fontSize, RAYWHITE);
+        }
+        else if (GetTime() < s_smoothNoticeUntil)
         {
             const std::string notice = std::string("Picture: ") + smoothingName(smooth.mode) + "  (G to change)";
             const int fontSize = std::max(20, GetScreenHeight() / 30);
