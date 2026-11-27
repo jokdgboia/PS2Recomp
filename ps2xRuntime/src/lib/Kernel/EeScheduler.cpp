@@ -129,6 +129,87 @@ namespace
         s_perfContext = &context;
     }
 
+    // What one pass of a generated loop costs. Straight-line code is not
+    // charged at all; every loop pass was charged a flat 32 cycles, which
+    // made a tiny loop ~8x dearer than on the PS2: Manhunt's execution start
+    // makes ~7 million passes a second of one, so in emulated time it took
+    // over a second (5-11 frames/s while the host sat idle 80% of the time).
+    // A pass now costs its length in instructions (from the loop head to the
+    // backward branch, with the delay slot), at most the old 32: read once
+    // from the game's code. PS2X_LOOP_CYCLES=flat keeps 32.
+    std::vector<uint8_t> s_loopCost; // per RDRAM word; 0 = not looked at yet
+
+    bool branchTarget(uint32_t insn, uint32_t at, uint32_t &target) noexcept
+    {
+        const uint32_t op = insn >> 26;
+        const uint32_t rel = at + 4u + (static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(insn & 0xFFFFu))) << 2);
+        switch (op)
+        {
+        case 1: // REGIMM: BLTZ BGEZ BLTZL BGEZL (and the linking ones)
+        {
+            const uint32_t rt = (insn >> 16) & 31u;
+            if (rt <= 3u || (rt >= 16u && rt <= 19u))
+            {
+                target = rel;
+                return true;
+            }
+            return false;
+        }
+        case 2: // J
+            target = ((at + 4u) & 0xF0000000u) | ((insn & 0x03FFFFFFu) << 2);
+            return true;
+        case 4: case 5: case 6: case 7:     // BEQ BNE BLEZ BGTZ
+        case 20: case 21: case 22: case 23: // and the likely forms
+            target = rel;
+            return true;
+        case 16: case 17: case 18: // BC0x BC1x BC2x
+            if (((insn >> 21) & 31u) == 8u)
+            {
+                target = rel;
+                return true;
+            }
+            return false;
+        default:
+            return false;
+        }
+    }
+
+    uint32_t loopPassCycles(const uint8_t *rdram, uint32_t head) noexcept
+    {
+        constexpr uint32_t kRdramSize = 32u * 1024u * 1024u;
+        constexpr uint32_t kFlat = EeScheduler::kGeneratedCheckpointCycles;
+        static const bool s_flat = []()
+        {
+            const char *text = std::getenv("PS2X_LOOP_CYCLES");
+            return text && std::strcmp(text, "flat") == 0;
+        }();
+        const uint32_t phys = head & 0x1FFFFFFFu;
+        if (s_flat || !rdram || phys >= kRdramSize || (phys & 3u) != 0u)
+            return kFlat;
+        if (s_loopCost.empty())
+            s_loopCost.assign(kRdramSize / 4u, 0u);
+        uint8_t &slot = s_loopCost[phys >> 2];
+        if (slot == 0u)
+        {
+            // The farthest branch back to the head within 32 instructions.
+            uint32_t length = kFlat;
+            for (uint32_t i = 0; i < kFlat && phys + i * 4u + 4u <= kRdramSize; ++i)
+            {
+                uint32_t insn;
+                std::memcpy(&insn, rdram + phys + i * 4u, sizeof(insn));
+                uint32_t target = 0;
+                if (branchTarget(insn, head + i * 4u, target) && target == head)
+                    length = std::min(kFlat, i + 2u);
+            }
+            slot = static_cast<uint8_t>(std::max<uint32_t>(length, 2u));
+        }
+        return slot;
+    }
+
+    // While the call profile runs ([hitch], PS2X_CALLPROFILE): the loops
+    // passed most, sampled every 16th pass.
+    std::unordered_map<uint32_t, uint64_t> s_loopProfile;
+
     // Interrupts and the DI instruction. On the PS2 a thread that ran DI
     // (Status.EIE clear) takes no interrupt until its EI. Games rely on it:
     // Manhunt swaps the DMA lists its DMA-end handler chains with interrupts
@@ -197,6 +278,26 @@ namespace
                       << context->pc << std::dec << ": letting events through" << std::endl;
         }
         return false;
+    }
+}
+
+std::atomic<bool> g_loopProfileOn{false};
+
+void ps2xPrintLoopProfile()
+{
+    std::vector<std::pair<uint32_t, uint64_t>> ranked(s_loopProfile.begin(), s_loopProfile.end());
+    s_loopProfile.clear();
+    std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    uint64_t total = 0;
+    for (const auto &entry : ranked)
+        total += entry.second;
+    std::fprintf(stderr, "[loopprofile] about %llu loop passes, %zu loops:\n", static_cast<unsigned long long>(total * 16u),
+                 ranked.size());
+    for (size_t i = 0; i < ranked.size() && i < 25u; ++i)
+    {
+        const uint32_t cost = s_loopCost.empty() ? 0u : s_loopCost[(ranked[i].first & 0x1FFFFFFFu) >> 2];
+        std::fprintf(stderr, "[loopprofile] 0x%x passes~%llu cycles/pass=%u\n", ranked[i].first,
+                     static_cast<unsigned long long>(ranked[i].second * 16u), cost);
     }
 }
 
@@ -734,7 +835,17 @@ std::atomic<uint64_t> g_eeCallCheckpoints{0u};
 bool EeScheduler::checkpointDue(uint32_t cycles) noexcept
 {
     if (cycles == kGeneratedCheckpointCycles)
-        g_eeLoopCheckpoints.store(g_eeLoopCheckpoints.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+    {
+        const uint64_t passes = g_eeLoopCheckpoints.load(std::memory_order_relaxed) + 1u;
+        g_eeLoopCheckpoints.store(passes, std::memory_order_relaxed);
+        if (s_perfContext != nullptr)
+        {
+            // ctx->pc is the loop head here (the generated code sets it first).
+            cycles = loopPassCycles(m_rdram, s_perfContext->pc);
+            if (g_loopProfileOn.load(std::memory_order_relaxed) && (passes & 15u) == 0u)
+                ++s_loopProfile[s_perfContext->pc];
+        }
+    }
     else if (cycles == kGuestDispatchCycles)
         g_eeCallCheckpoints.store(g_eeCallCheckpoints.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
     accountCycles(cycles);
