@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cstdio>
 #include "iop_cdvd.h"
 
@@ -773,9 +774,13 @@ namespace ps2x::iop::detail
         bool readSectors(uint32_t lsn, uint32_t sectors, uint32_t destination)
         {
             static uint32_t s_traceCount = 0u;
+            // PS2X_CDTRACE=1: every read (not only the first 60), with the host time.
+            static const bool s_traceAll = std::getenv("PS2X_CDTRACE") != nullptr;
             const bool movieSectors = lsn >= 0xfa0u && lsn < 0xfa0u + 0x8299u;   // TITLES_N.PSS streaming
-            if (!movieSectors && s_traceCount++ < 60u)
-                std::fprintf(stderr, "[cdread:iop] lsn=0x%x sectors=%u dest=0x%x\n", lsn, sectors, destination);
+            if (!movieSectors && (s_traceAll || s_traceCount++ < 60u))
+                std::fprintf(stderr, "[cdread:iop] t=%.3f lsn=0x%x sectors=%u dest=0x%x\n",
+                             std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(), lsn,
+                             sectors, destination);
             // PS2X_CDREAD_TRACE_FROM=25: every IOP disc read from that many seconds on.
             static const double s_traceFrom = []()
             {
