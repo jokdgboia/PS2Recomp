@@ -21,6 +21,7 @@
 #endif
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -171,6 +172,12 @@ void main()
 }
 )";
 
+    // A rectangle in PS2 pixels (x1, y1 exclusive).
+    struct FeedbackRect
+    {
+        int x0, y0, x1, y1;
+    };
+
     // The 512 x 512 copy of a 512-wide frame buffer covers 448-line pictures.
     struct Surface
     {
@@ -215,6 +222,10 @@ void main()
         uint64_t hdGeneration = 0;
         uint64_t hdUploaded = 0;
         int hdBudget = 0; // pictures still to upload this window frame (a new place brings hundreds)
+        // Feedback runs (drawRun): write rectangles of the current group, and
+        // counts for PS2X_HIRES_STATS=1.
+        std::vector<FeedbackRect> feedbackWrites;
+        uint64_t statFeedbackGroups = 0, statFeedbackPrims = 0;
         uint64_t updates = 0;
         std::vector<GlVertex> vertices;
         GLuint uploadTexture = 0, uploadFbo = 0;
@@ -929,8 +940,15 @@ void main()
             drawPasses();
             return;
         }
-        // Reads its own target: one primitive at a time, each reading a fresh
-        // snapshot of the texels it samples (plus a texel of margin).
+        // Reads its own target. A primitive must see what earlier primitives
+        // of the run drew where it samples (light visibility is averaged
+        // down 16->8->4->2->1 pixels in place), so the region it samples is
+        // copied first. A copy costs a whole GPU submission on macOS
+        // (glBlitFramebuffer flushes the command buffer and waits): one per
+        // primitive took the window to ~15 updates a second where many
+        // lights shine. Primitives share one copy (of the regions they all
+        // sample) until one samples where the group has drawn; earlier
+        // groups are drawn before the next copy is taken.
         const auto bind = [&]()
         {
             glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
@@ -938,13 +956,9 @@ void main()
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, textureId);
         };
-        for (size_t i = first; i < last; ++i)
+        using Rect = FeedbackRect;
+        const auto readRect = [&](const gs_hires::Prim &p)
         {
-            const gs_hires::Prim &p = stream.prims[i];
-            r.vertices.clear();
-            appendPrim(r.vertices, p, zScale);
-            if (r.vertices.empty())
-                continue;
             float u0 = 1e9f, v0 = 1e9f, u1 = -1e9f, v1 = -1e9f;
             for (uint32_t k = 0; k < p.count; ++k)
             {
@@ -956,10 +970,66 @@ void main()
                 u1 = std::max(u1, u);
                 v1 = std::max(v1, v);
             }
-            feedbackRefresh(r, target, static_cast<int>(std::floor(u0)) - 2, static_cast<int>(std::floor(v0)) - 2,
-                            static_cast<int>(std::ceil(u1)) + 2, static_cast<int>(std::ceil(v1)) + 2);
-            bind();
-            drawPasses();
+            return Rect{static_cast<int>(std::floor(u0)) - 2, static_cast<int>(std::floor(v0)) - 2,
+                        static_cast<int>(std::ceil(u1)) + 2, static_cast<int>(std::ceil(v1)) + 2};
+        };
+        const auto writeRect = [&](const gs_hires::Prim &p)
+        {
+            float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+            for (uint32_t k = 0; k < p.count; ++k)
+            {
+                x0 = std::min(x0, p.v[k].x);
+                y0 = std::min(y0, p.v[k].y);
+                x1 = std::max(x1, p.v[k].x);
+                y1 = std::max(y1, p.v[k].y);
+            }
+            return Rect{static_cast<int>(std::floor(x0)) - 1, static_cast<int>(std::floor(y0)) - 1,
+                        static_cast<int>(std::ceil(x1)) + 1, static_cast<int>(std::ceil(y1)) + 1};
+        };
+        const auto overlaps = [](const Rect &a, const Rect &b)
+        {
+            return a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+        };
+        std::vector<FeedbackRect> &written = r.feedbackWrites;
+        static const bool s_onePerPrim = []()
+        {
+            const char *text = std::getenv("PS2X_HIRES_FEEDBACK_GROUPS"); // 0: a copy per primitive (as before)
+            return text && text[0] == '0';
+        }();
+        size_t i = first;
+        while (i < last)
+        {
+            written.clear();
+            Rect read{INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN};
+            size_t j = i;
+            for (; j < last; ++j)
+            {
+                const gs_hires::Prim &p = stream.prims[j];
+                const Rect rr = readRect(p);
+                bool conflict = false;
+                for (const Rect &w : written)
+                    if (overlaps(rr, w))
+                    {
+                        conflict = true;
+                        break;
+                    }
+                if ((conflict || s_onePerPrim) && j > i)
+                    break;
+                written.push_back(writeRect(p));
+                read = Rect{std::min(read.x0, rr.x0), std::min(read.y0, rr.y0), std::max(read.x1, rr.x1), std::max(read.y1, rr.y1)};
+            }
+            r.vertices.clear();
+            for (size_t k = i; k < j; ++k)
+                appendPrim(r.vertices, stream.prims[k], zScale);
+            ++r.statFeedbackGroups;
+            r.statFeedbackPrims += j - i;
+            if (!r.vertices.empty())
+            {
+                feedbackRefresh(r, target, read.x0, read.y0, read.x1, read.y1);
+                bind();
+                drawPasses();
+            }
+            i = j;
         }
     }
 
@@ -1078,6 +1148,21 @@ namespace gs_hires_gl
         if (!r.ready)
             return false;
         ++r.updates;
+        {
+            // PS2X_HIRES_STATS=1: every 2 s, the self-reading draws (primitives
+            // and the copies they needed).
+            static const bool s_stats = std::getenv("PS2X_HIRES_STATS") != nullptr;
+            static double s_last = 0.0;
+            if (s_stats)
+                if (const double now = ps2xHostSeconds(); now - s_last >= 2.0)
+                {
+                    s_last = now;
+                    std::fprintf(stderr, "[hires] self-reading primitives %llu, region copies %llu\n",
+                                 static_cast<unsigned long long>(r.statFeedbackPrims),
+                                 static_cast<unsigned long long>(r.statFeedbackGroups));
+                    r.statFeedbackPrims = r.statFeedbackGroups = 0;
+                }
+        }
         std::unique_ptr<gs_hires::Stream> stream = gs_hires::recorder().take();
         if (!stream)
             return true;
