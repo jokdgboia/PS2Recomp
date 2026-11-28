@@ -1,5 +1,8 @@
 #include "Common.h"
 #include <atomic>
+#include <cstring>
+
+void ps2xRumbleSet(bool smallMotor, uint8_t largeMotor); // ps2_rumble_mac.mm
 #include "Pad.h"
 #include "runtime/ee_scheduler.h"
 
@@ -84,6 +87,9 @@ namespace ps2_stubs
             uint8_t lastData[32]{};
             uint32_t readCount = 0u;
             uint32_t lastReadDataAddr = 0u;
+            // scePadSetActAlign: which motor each of the 6 bytes of
+            // scePadSetActDirect drives (0 small, 1 large, 0xFF none).
+            uint8_t actAlign[6] = {0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu};
         };
 
         std::mutex g_padOverrideMutex;
@@ -764,16 +770,62 @@ namespace ps2_stubs
 
     void scePadSetActAlign(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)rdram;
         (void)runtime;
+        {
+            std::lock_guard<std::mutex> lock(g_padStateMutex);
+            PadPortState *portState = lookupPadPortStateLocked(static_cast<int>(getRegU32(ctx, 4)),
+                                                               static_cast<int>(getRegU32(ctx, 5)));
+            const uint8_t *data = getConstMemPtr(rdram, getRegU32(ctx, 6));
+            if (portState && data)
+            {
+                std::memcpy(portState->actAlign, data, sizeof(portState->actAlign));
+                if (std::getenv("PS2X_PAD_TRACE"))
+                    std::fprintf(stderr, "[pad] act align %02x %02x %02x %02x %02x %02x\n", data[0], data[1], data[2],
+                                 data[3], data[4], data[5]);
+            }
+        }
         padTraceCall("scePadSetActAlign", ctx, runtime, static_cast<int32_t>(1));
         setReturnS32(ctx, 1);
     }
 
+    // The motors (controller vibration, ps2_rumble_mac.mm): the small one is
+    // on or off, the large one 0-255.
     void scePadSetActDirect(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        (void)rdram;
-        (void)runtime;
+        const int port = static_cast<int>(getRegU32(ctx, 4));
+        bool small = false;
+        uint8_t large = 0u;
+        bool aligned = false;
+        {
+            std::lock_guard<std::mutex> lock(g_padStateMutex);
+            const PadPortState *portState = lookupPadPortStateLocked(port, static_cast<int>(getRegU32(ctx, 5)));
+            const uint8_t *data = getConstMemPtr(rdram, getRegU32(ctx, 6));
+            if (portState && data)
+                for (int i = 0; i < 6; ++i)
+                {
+                    if (portState->actAlign[i] == 0u)
+                    {
+                        small = data[i] != 0u;
+                        aligned = true;
+                    }
+                    else if (portState->actAlign[i] == 1u)
+                    {
+                        large = data[i];
+                        aligned = true;
+                    }
+                }
+        }
+        if (aligned && port == 0)
+        {
+            ps2xRumbleSet(small, large);
+            // PS2X_PAD_TRACE: each change of the motors.
+            static const bool s_trace = std::getenv("PS2X_PAD_TRACE") != nullptr;
+            static std::atomic<uint32_t> s_last{0xFFFFFFFFu};
+            const uint32_t motors = (small ? 0x100u : 0u) | large;
+            if (s_trace && s_last.exchange(motors, std::memory_order_relaxed) != motors)
+                std::fprintf(stderr, "[pad] motors small=%d large=%u vsync=%llu\n", small ? 1 : 0, large,
+                             static_cast<unsigned long long>(runtime ? runtime->eeScheduler().currentVSyncTick() : 0u));
+        }
         setReturnS32(ctx, 1);
     }
 

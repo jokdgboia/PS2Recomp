@@ -645,6 +645,9 @@ extern "C" int glfwJoystickIsGamepad(int jid);
 extern "C" const char *glfwGetJoystickName(int jid);
 extern "C" const char *glfwGetJoystickGUID(int jid);
 bool ps2xFullscreenAtStart();                                       // ps2_pad.cpp
+bool ps2xHideMouseSetting();                                        // ps2_pad.cpp: controls.txt "hide_mouse"
+void ps2xRumbleUpdate(bool active);                                 // ps2_rumble_mac.mm: controller vibration
+void ps2xRumbleShutdown();
 extern std::atomic<uint64_t> g_padLastReadVsync;                    // Stubs/Pad.cpp
 std::atomic<bool> g_callProfileRequest{false};
 extern std::atomic<bool> g_loopProfileOn; // EeScheduler.cpp: sample loop heads while the call profile runs
@@ -1802,6 +1805,10 @@ bool PS2Runtime::initialize(const char *title)
             ToggleBorderlessWindowed();
             HideCursor();
         }
+        // controls.txt "hide_mouse" (yes by default): no pointer over the game
+        // picture in a window either; it shows again once it leaves the window.
+        if (ps2xHideMouseSetting())
+            HideCursor();
         InitAudioDevice();
         // PS2X_MUTE=1: silent (test runs), the sound path still runs and is measured.
         if (const char *mute = std::getenv("PS2X_MUTE"); mute && mute[0] == '1')
@@ -4666,6 +4673,7 @@ void PS2Runtime::run()
                 }
             }
         }
+        ps2xRumbleUpdate(IsWindowFocused());
         if (ps2xHotkeyPressed("save_state"))
             g_saveStateRequest.store(1, std::memory_order_release);
         if (ps2xHotkeyPressed("load_state"))
@@ -4677,7 +4685,7 @@ void PS2Runtime::run()
             ((IsKeyDown(KEY_LEFT_SUPER) || IsKeyDown(KEY_RIGHT_SUPER)) && IsKeyPressed(KEY_F)))
         {
             ToggleBorderlessWindowed();
-            if (IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE))
+            if (IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE) || ps2xHideMouseSetting())
                 HideCursor();
             else
                 ShowCursor();
@@ -4892,6 +4900,7 @@ void PS2Runtime::run()
     g_dmaOrderMemory = nullptr;
     g_gsAsync.stop();
     gs_texture_pack::shutdown(); // textures still queued for saving are written
+    ps2xRumbleShutdown();
 
     if (m_debugUiInitialized && m_debugUiShutdownCallback)
     {

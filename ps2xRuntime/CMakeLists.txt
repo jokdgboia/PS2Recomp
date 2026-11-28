@@ -530,6 +530,16 @@ target_include_directories(ps2_runtime PUBLIC
 )
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
+
+# Controller vibration: GameController + Core Haptics on macOS, nothing elsewhere.
+if(APPLE)
+    # Compiled as C++ with clang's Objective-C++ mode (no OBJCXX language needed).
+    target_sources(ps2_runtime PRIVATE src/lib/ps2_rumble_mac.mm)
+    set_source_files_properties(src/lib/ps2_rumble_mac.mm PROPERTIES LANGUAGE CXX COMPILE_FLAGS "-x objective-c++ -fobjc-arc")
+    target_link_libraries(ps2_runtime PUBLIC "-framework GameController" "-framework CoreHaptics" "-framework Foundation")
+else()
+    target_sources(ps2_runtime PRIVATE src/lib/ps2_rumble_none.cpp)
+endif()
 target_link_libraries(ps2EntryRunner
     PRIVATE
     ps2_runtime
