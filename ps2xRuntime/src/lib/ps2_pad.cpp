@@ -142,6 +142,8 @@ namespace
         bool smoothTextures = true; // texture_filter = smooth (or ps2)
         bool texturePack = true;    // texture_pack = yes: use recomp/textures/replace if it has pictures
         bool dumpTextures = false;  // dump_textures = yes: save the game's textures to recomp/textures/dump
+        bool hideMouse = true;      // hide_mouse = yes: no mouse pointer over the game picture
+        bool vibration = true;      // vibration = yes: the game's controller vibration (ps2_rumble_mac.mm)
     };
 
     std::string trimmed(const std::string &text)
@@ -213,6 +215,16 @@ namespace
                 if (action == "dump_textures")
                 {
                     map.dumpTextures = yes();
+                    continue;
+                }
+                if (action == "hide_mouse")
+                {
+                    map.hideMouse = yes();
+                    continue;
+                }
+                if (action == "vibration")
+                {
+                    map.vibration = yes();
                     continue;
                 }
                 if (action == "resolution")
@@ -324,6 +336,18 @@ bool ps2xTexturePackSetting()
 bool ps2xDumpTexturesSetting()
 {
     return keyMap().dumpTextures;
+}
+
+// controls.txt "hide_mouse": the pointer hides while over the game picture.
+bool ps2xHideMouseSetting()
+{
+    return keyMap().hideMouse;
+}
+
+// controls.txt "vibration": the game's controller vibration.
+bool ps2xVibrationSetting()
+{
+    return keyMap().vibration;
 }
 
 // Seconds since the runner started; shared by the scripted presses and the
