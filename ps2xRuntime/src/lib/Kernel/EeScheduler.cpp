@@ -2404,9 +2404,20 @@ void EeScheduler::applyPendingPreemption()
     m_timeSliceExpired = false;
 }
 
+std::atomic<uint64_t> g_eeCycleSnapshot{0u};
+extern std::atomic<uint64_t> g_vif1EarlyDue; // ps2_memory.cpp: big VIF1 transfers complete at PS2 time
+extern std::atomic<bool> g_vif1EarlyNow;
+
 void EeScheduler::processPendingEvents()
 {
     assertExecutor();
+    g_eeCycleSnapshot.store(m_eeCycle, std::memory_order_relaxed);
+    if (m_eeCycle >= g_vif1EarlyDue.load(std::memory_order_relaxed))
+    {
+        g_vif1EarlyDue.store(UINT64_MAX, std::memory_order_relaxed);
+        g_vif1EarlyNow.store(true, std::memory_order_relaxed);
+        postEvent(EeEvent{EeEventType::Dmac, 0u, 0u});
+    }
     // The usual checkpoint has nothing due, posted or pending: return with
     // the same end state as the full pass below (it runs twice per dispatch,
     // so its calls and fences were a large share of the game thread).
