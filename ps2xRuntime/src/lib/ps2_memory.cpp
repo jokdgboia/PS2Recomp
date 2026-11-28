@@ -28,6 +28,50 @@ bool ps2Path3TraceActive();
 // VU1 program starts (MSCAL/MSCNT) seen by VIF1; diagnostics for PS2X_PATH3TRACE.
 uint64_t g_vif1ProgramStarts = 0;
 
+extern std::atomic<uint64_t> g_vu1CyclesRun; // ps2_vu1_core.cpp
+extern std::atomic<uint64_t> g_eeCycleSnapshot; // EeScheduler.cpp: the game thread's EE cycle at its last event check
+
+// Big VIF1 transfers complete at PS2 time. The DMA worker runs a transfer's
+// VU1 work at host speed; for the heaviest frames (Manhunt's intro cutscene:
+// 3.5 MB, 3.1 M VU1 cycles = 10.6 ms on a PS2) that took ~23 ms, past the
+// vblank the game kicks its next frame at, so it ran at 20 instead of 30
+// frames/s. The game is told such a transfer has finished once its PS2 time
+// (VU1 cycles per byte, learned from the previous big transfers) has passed,
+// while the worker finishes it; later transfers, the display flip included,
+// queue behind it in order. Only the transfer the worker is running can
+// complete early, so the worker is at most one transfer behind the game.
+// PS2X_VIF1_PS2TIME=0 waits for the worker as before.
+std::atomic<uint64_t> g_vif1EarlyDue{UINT64_MAX}; // EE cycle the running tracked transfer is due (EeScheduler polls)
+std::atomic<bool> g_vif1EarlyNow{false};          // set by EeScheduler: complete it now (applyDmaWorkerCompletions)
+std::atomic<uint64_t> g_vif1EarlyCount{0u};
+
+namespace
+{
+    struct TrackedVif1
+    {
+        uint32_t id = 0u;
+        uint64_t kickCycle = 0u;
+        uint64_t bytes = 0u;
+        uint64_t vu1Start = 0u;
+        bool started = false;
+        bool early = false;
+    };
+    std::deque<TrackedVif1> s_trackedVif1; // under m_dmaWorkerMutex, in queue order
+    uint32_t s_nextTrackedId = 1u;
+    double s_vu1CyclesPerByte = 0.0; // worker side, under m_dmaWorkerMutex
+    constexpr size_t kTrackedVif1MinBytes = 256u * 1024u;
+
+    bool vif1Ps2Time()
+    {
+        static const bool s_on = []()
+        {
+            const char *text = std::getenv("PS2X_VIF1_PS2TIME");
+            return !(text && text[0] == '0');
+        }();
+        return s_on;
+    }
+}
+
 namespace
 {
     inline void inRange(uint32_t offset, size_t bytes, size_t regionSize, const char *op, uint32_t address)
@@ -2843,9 +2887,20 @@ void PS2Memory::dmaWorkerLoop()
                 return; // stop requested and nothing left
             job = std::move(m_dmaJobs.front());
             m_dmaJobs.pop_front();
+            if (job.kind == DmaJob::Kind::Vif1 && job.regOffset != 0u && !s_trackedVif1.empty() &&
+                s_trackedVif1.front().id == job.regOffset)
+            {
+                TrackedVif1 &tracked = s_trackedVif1.front();
+                tracked.started = true;
+                tracked.vu1Start = g_vu1CyclesRun.load(std::memory_order_relaxed);
+                if (s_vu1CyclesPerByte > 0.0)
+                    g_vif1EarlyDue.store(tracked.kickCycle + static_cast<uint64_t>(static_cast<double>(tracked.bytes) * s_vu1CyclesPerByte),
+                                         std::memory_order_relaxed);
+            }
         }
 
         const auto jobStart = g_frameLogOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const uint64_t jobVu1Cycles = g_frameLogOn ? g_vu1CyclesRun.load(std::memory_order_relaxed) : 0u;
         if (g_frameLogOn)
             ps2xFrameLog('S', static_cast<int64_t>(job.data.size()),
                          job.kind == DmaJob::Kind::Gif ? 0 : (job.kind == DmaJob::Kind::Vif1 ? 1 : 2));
@@ -2873,13 +2928,28 @@ void PS2Memory::dmaWorkerLoop()
             m_gifArbiter->drain();
         if (g_frameLogOn)
             ps2xFrameLog('E', std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - jobStart).count(),
-                         job.completesCause);
+                         job.completesCause,
+                         static_cast<int64_t>(g_vu1CyclesRun.load(std::memory_order_relaxed) - jobVu1Cycles)); // VU1 cycles
 
         bool finished = false;
         {
             std::lock_guard<std::mutex> lock(m_dmaWorkerMutex);
             ++m_dmaJobsDone;
             m_dmaQueuedBytes -= job.data.size();
+            bool completedEarly = false;
+            if (job.kind == DmaJob::Kind::Vif1 && job.regOffset != 0u && !s_trackedVif1.empty() &&
+                s_trackedVif1.front().id == job.regOffset)
+            {
+                const TrackedVif1 tracked = s_trackedVif1.front();
+                s_trackedVif1.pop_front();
+                g_vif1EarlyDue.store(UINT64_MAX, std::memory_order_relaxed);
+                const double perByte = static_cast<double>(g_vu1CyclesRun.load(std::memory_order_relaxed) - tracked.vu1Start) /
+                                       static_cast<double>(std::max<uint64_t>(tracked.bytes, 1u));
+                s_vu1CyclesPerByte = s_vu1CyclesPerByte == 0.0 ? perByte : s_vu1CyclesPerByte * 0.7 + perByte * 0.3;
+                completedEarly = tracked.early;
+            }
+            if (completedEarly)
+                job.completesCause = -1; // reported at PS2 time already
             if (job.kind == DmaJob::Kind::Display)
             {
                 if (!m_dmaPendingDisplayTicks.empty())
@@ -2961,6 +3031,15 @@ void PS2Memory::enqueueDmaJobs(std::vector<DmaJob> &jobs)
         }
         for (DmaJob &job : jobs)
         {
+            if (job.kind == DmaJob::Kind::Vif1 && job.completesCause == 1 && job.data.size() >= kTrackedVif1MinBytes &&
+                vif1Ps2Time())
+            {
+                if (s_nextTrackedId == 0u)
+                    s_nextTrackedId = 1u;
+                job.regOffset = s_nextTrackedId++;
+                s_trackedVif1.push_back(TrackedVif1{job.regOffset, g_eeCycleSnapshot.load(std::memory_order_relaxed),
+                                                    job.data.size()});
+            }
             if (job.completesCause >= 0 && job.completesCause < 3)
                 ++m_dmaOutstanding[static_cast<size_t>(job.completesCause)];
             m_dmaQueuedBytes += job.data.size();
@@ -2980,6 +3059,15 @@ void PS2Memory::applyDmaWorkerCompletions()
     std::array<uint32_t, 3> outstanding{};
     {
         std::lock_guard<std::mutex> lock(m_dmaWorkerMutex);
+        if (g_vif1EarlyNow.exchange(false, std::memory_order_relaxed) && !s_trackedVif1.empty() &&
+            s_trackedVif1.front().started && !s_trackedVif1.front().early)
+        {
+            s_trackedVif1.front().early = true;
+            m_dmaFinishedCauses.push_back(1u);
+            g_vif1EarlyCount.fetch_add(1u, std::memory_order_relaxed);
+            if (g_frameLogOn)
+                ps2xFrameLog('X', static_cast<int64_t>(s_trackedVif1.front().bytes));
+        }
         if (m_dmaFinishedCauses.empty())
             return;
         finished.swap(m_dmaFinishedCauses);

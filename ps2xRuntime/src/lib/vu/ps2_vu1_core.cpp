@@ -1,3 +1,4 @@
+#include <atomic>
 #include <array>
 #include <vector>
 #include "runtime/ps2_vu1.h"
@@ -1988,6 +1989,9 @@ void VU1Interpreter::resume(uint8_t *vuCode, uint32_t codeSize,
     run(vuCode, codeSize, vuData, dataSize, gs, memory, maxCycles);
 }
 
+// VU1 cycles run so far (the frame timeline logs them per DMA job).
+std::atomic<uint64_t> g_vu1CyclesRun{0u};
+
 void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                          uint8_t *vuData, uint32_t dataSize,
                          GS &gs, PS2Memory *memory, uint32_t maxCycles)
@@ -2521,6 +2525,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         m_pendingHaltT = false;
     }
     m_state.cycles = m_cycle;
+    if (m_unit == Unit::VU1)
+        g_vu1CyclesRun.fetch_add(m_cycle - statsStartCycle, std::memory_order_relaxed);
     if (useVuRounding && previousRoundingMode != -1)
         std::fesetround(previousRoundingMode);
 
