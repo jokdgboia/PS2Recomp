@@ -70,6 +70,44 @@ namespace
         }();
         return s_on;
     }
+
+    // How many tracked transfers may have completed (to the game) while the
+    // worker has not finished them: 1 = only the one it is running; 2 (the
+    // default) = also the one queued behind it, so a frame whose VU1 work takes
+    // longer than a frame on the host does not cost the game a vblank as long
+    // as the next one is quicker (PS2X_VIF1_AHEAD=1: as before).
+    uint32_t vif1Ahead()
+    {
+        static const uint32_t s_ahead = []()
+        {
+            const char *text = std::getenv("PS2X_VIF1_AHEAD");
+            return (text && text[0] == '1') ? 1u : 2u;
+        }();
+        return s_ahead;
+    }
+
+    // The tracked transfer that may complete next at PS2 time (under
+    // m_dmaWorkerMutex): the running one, or once that one has completed, the
+    // one queued behind it (vif1Ahead() == 2).
+    TrackedVif1 *nextEarlyVif1()
+    {
+        if (s_trackedVif1.empty())
+            return nullptr;
+        TrackedVif1 &front = s_trackedVif1.front();
+        if (!front.early)
+            return front.started ? &front : nullptr;
+        if (vif1Ahead() >= 2u && front.started && s_trackedVif1.size() >= 2u && !s_trackedVif1[1].early)
+            return &s_trackedVif1[1];
+        return nullptr;
+    }
+
+    void armVif1EarlyDue()
+    {
+        uint64_t due = UINT64_MAX;
+        if (const TrackedVif1 *next = nextEarlyVif1(); next && s_vu1CyclesPerByte > 0.0)
+            due = next->kickCycle + static_cast<uint64_t>(static_cast<double>(next->bytes) * s_vu1CyclesPerByte);
+        g_vif1EarlyDue.store(due, std::memory_order_relaxed);
+    }
 }
 
 namespace
@@ -2893,9 +2931,7 @@ void PS2Memory::dmaWorkerLoop()
                 TrackedVif1 &tracked = s_trackedVif1.front();
                 tracked.started = true;
                 tracked.vu1Start = g_vu1CyclesRun.load(std::memory_order_relaxed);
-                if (s_vu1CyclesPerByte > 0.0)
-                    g_vif1EarlyDue.store(tracked.kickCycle + static_cast<uint64_t>(static_cast<double>(tracked.bytes) * s_vu1CyclesPerByte),
-                                         std::memory_order_relaxed);
+                armVif1EarlyDue();
             }
         }
 
@@ -2942,11 +2978,11 @@ void PS2Memory::dmaWorkerLoop()
             {
                 const TrackedVif1 tracked = s_trackedVif1.front();
                 s_trackedVif1.pop_front();
-                g_vif1EarlyDue.store(UINT64_MAX, std::memory_order_relaxed);
                 const double perByte = static_cast<double>(g_vu1CyclesRun.load(std::memory_order_relaxed) - tracked.vu1Start) /
                                        static_cast<double>(std::max<uint64_t>(tracked.bytes, 1u));
                 s_vu1CyclesPerByte = s_vu1CyclesPerByte == 0.0 ? perByte : s_vu1CyclesPerByte * 0.7 + perByte * 0.3;
                 completedEarly = tracked.early;
+                armVif1EarlyDue(); // the next one (perhaps already completed: it was queued behind)
             }
             if (completedEarly)
                 job.completesCause = -1; // reported at PS2 time already
@@ -3039,6 +3075,7 @@ void PS2Memory::enqueueDmaJobs(std::vector<DmaJob> &jobs)
                 job.regOffset = s_nextTrackedId++;
                 s_trackedVif1.push_back(TrackedVif1{job.regOffset, g_eeCycleSnapshot.load(std::memory_order_relaxed),
                                                     job.data.size()});
+                armVif1EarlyDue(); // queued behind a completed one: it may be next
             }
             if (job.completesCause >= 0 && job.completesCause < 3)
                 ++m_dmaOutstanding[static_cast<size_t>(job.completesCause)];
@@ -3059,14 +3096,17 @@ void PS2Memory::applyDmaWorkerCompletions()
     std::array<uint32_t, 3> outstanding{};
     {
         std::lock_guard<std::mutex> lock(m_dmaWorkerMutex);
-        if (g_vif1EarlyNow.exchange(false, std::memory_order_relaxed) && !s_trackedVif1.empty() &&
-            s_trackedVif1.front().started && !s_trackedVif1.front().early)
+        if (g_vif1EarlyNow.exchange(false, std::memory_order_relaxed))
         {
-            s_trackedVif1.front().early = true;
-            m_dmaFinishedCauses.push_back(1u);
-            g_vif1EarlyCount.fetch_add(1u, std::memory_order_relaxed);
-            if (g_frameLogOn)
-                ps2xFrameLog('X', static_cast<int64_t>(s_trackedVif1.front().bytes));
+            if (TrackedVif1 *next = nextEarlyVif1())
+            {
+                next->early = true;
+                m_dmaFinishedCauses.push_back(1u);
+                g_vif1EarlyCount.fetch_add(1u, std::memory_order_relaxed);
+                if (g_frameLogOn)
+                    ps2xFrameLog('X', static_cast<int64_t>(next->bytes));
+            }
+            armVif1EarlyDue();
         }
         if (m_dmaFinishedCauses.empty())
             return;
@@ -3127,14 +3167,15 @@ void PS2Memory::queueOrderedDisplayWrite(uint32_t regOffset, uint64_t value, uin
     }
     {
         std::unique_lock<std::mutex> lock(m_dmaWorkerMutex);
-        // Bounded lag: the game may run at most two vblanks ahead of the
-        // transfers (and drawing) that come before its display changes: wait
-        // while a display write from more than two vblanks ago is still queued.
-        // (Not "two vblanks after the last one forwarded": then the second
-        // register write of every flip after a 3-vblank frame waited for the
-        // whole frame's VU1 work.)
+        // Bounded lag: the game may run at most two vblanks (a 30 frames/s
+        // frame) per transfer allowed ahead (vif1Ahead) ahead of the transfers
+        // (and drawing) that come before its display changes: wait while a
+        // display write from longer ago than that is still queued. (Not "after
+        // the last one forwarded": then the second register write of every flip
+        // after a 3-vblank frame waited for the whole frame's VU1 work.)
+        const uint64_t maxLag = 2u * vif1Ahead();
         const auto lagging = [&]()
-        { return !m_dmaPendingDisplayTicks.empty() && vsyncTick > m_dmaPendingDisplayTicks.front() + 2u; };
+        { return !m_dmaPendingDisplayTicks.empty() && vsyncTick > m_dmaPendingDisplayTicks.front() + maxLag; };
         if (lagging())
         {
             const auto start = std::chrono::steady_clock::now();
