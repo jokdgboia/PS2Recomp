@@ -101,7 +101,9 @@ namespace gs_hires
         void touchPages(const std::array<uint64_t, 8> &pages);
         uint64_t pagesVersion(const std::array<uint64_t, 8> &pages) const;
 
-        std::shared_ptr<const Texture> findTexture(uint64_t key) const;
+        // Decoded textures by key (place, format and content in GS memory);
+        // entries unused for a while are dropped when there are too many.
+        std::shared_ptr<const Texture> findTexture(uint64_t key);
         std::shared_ptr<const Texture> addTexture(uint64_t key, uint32_t width, uint32_t height, std::vector<uint32_t> rgba);
 
         // Appends the primitive, and its state unless equal to the last one,
@@ -123,7 +125,12 @@ namespace gs_hires
         uint32_t m_lastIndex = 0;
         std::unordered_map<uint32_t, uint32_t> m_frameBuffers;
         std::array<uint32_t, 512> m_pageGen{};
-        std::unordered_map<uint64_t, std::shared_ptr<const Texture>> m_textures;
+        struct CachedTexture
+        {
+            std::shared_ptr<const Texture> texture;
+            uint64_t lastUse = 0; // displayCount()
+        };
+        std::unordered_map<uint64_t, CachedTexture> m_textures;
         uint64_t m_nextTextureId = 1;
         std::atomic<uint64_t> m_displays{0};
     };
@@ -163,4 +170,20 @@ namespace gs_hires_gl
     // The scaled copy of the frame buffer at FBP (debugging).
     bool frameTexture(uint32_t fbp, uint32_t &glTexture, uint32_t &width, uint32_t &height, int &scale);
     void shutdown();
+
+    // What the last update() did (the window loop logs slow passes with it).
+    struct UpdateStats
+    {
+        double ms = 0.0;
+        uint32_t prims = 0;
+        uint32_t newTextures = 0;  // decoded textures uploaded to the GPU
+        uint32_t mipmaps = 0;      // mip levels made
+        uint32_t packPictures = 0; // texture pack pictures uploaded
+        uint32_t frameUploads = 0; // pictures the game wrote into frame buffers, copied in
+        uint32_t regionCopies = 0; // copies for draws that read their own target
+        uint64_t newTextureBytes = 0;
+        uint64_t packBytes = 0;
+        uint64_t frameUploadBytes = 0;
+    };
+    const UpdateStats &lastUpdate();
 }

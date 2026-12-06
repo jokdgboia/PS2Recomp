@@ -4471,7 +4471,11 @@ void PS2Runtime::run()
         });
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
+        // Window loop phases, for [slowloop] (a pass over 50 ms: a visible stall).
+        static double s_uploadMs = 0.0, s_rumbleMs = 0.0, s_presentMs = 0.0;
+        const double uploadStart = ps2xHostSeconds();
         UploadFrame(frameTex, this, presentWidth, presentHeight);
+        s_uploadMs = (ps2xHostSeconds() - uploadStart) * 1000.0;
         // Higher resolution (PS2X_HIRES): redraw on the GPU what the GS drew
         // since the last pass, and show the scaled copy of the shown buffer.
         bool hiresShown = false;
@@ -4543,7 +4547,31 @@ void PS2Runtime::run()
             PresentStats &stats = g_presentStats;
             const double now = ps2xHostSeconds();
             if (stats.lastLoopTime > 0.0)
-                stats.maxLoopGapMs = std::max(stats.maxLoopGapMs, (now - stats.lastLoopTime) * 1000.0);
+            {
+                const double gapMs = (now - stats.lastLoopTime) * 1000.0;
+                stats.maxLoopGapMs = std::max(stats.maxLoopGapMs, gapMs);
+                // [slowloop]: where a slow window pass went (at most 300 lines a session).
+                static int s_slowLines = 0;
+                static const double s_slowMs = []()
+                {
+                    const char *text = std::getenv("PS2X_SLOWLOOP_MS"); // default 50
+                    return text ? std::atof(text) : 50.0;
+                }();
+                if (gapMs > s_slowMs && s_slowLines < 300)
+                {
+                    ++s_slowLines;
+                    const gs_hires_gl::UpdateStats &u = gs_hires_gl::lastUpdate();
+                    std::fprintf(stderr,
+                                 "[slowloop] t=%.1f %.0fms: present %.0f, frame %.0f, redraw %.0f, rumble %.0f, rest %.0f; "
+                                 "redraw: %u prims, %u new textures (%llu KB), %u mipmaps, %u pack pictures (%llu KB), "
+                                 "%u frame uploads (%llu KB), %u region copies\n",
+                                 now, gapMs, s_presentMs, s_uploadMs, u.ms, s_rumbleMs,
+                                 gapMs - s_presentMs - s_uploadMs - u.ms - s_rumbleMs, u.prims, u.newTextures,
+                                 static_cast<unsigned long long>(u.newTextureBytes / 1024u), u.mipmaps, u.packPictures,
+                                 static_cast<unsigned long long>(u.packBytes / 1024u), u.frameUploads,
+                                 static_cast<unsigned long long>(u.frameUploadBytes / 1024u), u.regionCopies);
+                }
+            }
             stats.lastLoopTime = now;
             ++stats.loops;
             static double s_perfStart = now;
@@ -4673,7 +4701,9 @@ void PS2Runtime::run()
                 }
             }
         }
+        const double rumbleStart = ps2xHostSeconds();
         ps2xRumbleUpdate(IsWindowFocused());
+        s_rumbleMs = (ps2xHostSeconds() - rumbleStart) * 1000.0;
         if (ps2xHotkeyPressed("save_state"))
             g_saveStateRequest.store(1, std::memory_order_release);
         if (ps2xHotkeyPressed("load_state"))
@@ -4763,6 +4793,7 @@ void PS2Runtime::run()
             EndTextureMode();
         }
 
+        const double presentStart = ps2xHostSeconds();
         BeginDrawing();
         ClearBackground(BLACK);
         const float screenWidth = static_cast<float>(GetScreenWidth());
@@ -4876,6 +4907,7 @@ void PS2Runtime::run()
             g_windowShotPending.clear();
         }
         EndDrawing();
+        s_presentMs = (ps2xHostSeconds() - presentStart) * 1000.0;
 
         if (WindowShouldClose())
         {
