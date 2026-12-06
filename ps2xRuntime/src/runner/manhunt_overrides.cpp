@@ -199,32 +199,92 @@ namespace
         return queued || busy;
     }
 
-    // The delay at every execution start. The execution code (0x1bea70) calls
-    // 0x379250 with the execution's level; it takes the stream loaded into
-    // voice slot 12 or 13, asks MultiStream's SOUND_GetStreamInfo for it and
+    // Execution sounds. While the player can execute, the game keeps the
+    // current weapon's execution sounds loaded (paused) in MultiStream streams
+    // 12 and 13: voice slots 0 and 1 of its sound manager (0x5bcef0: stream id
+    // +0x8D8/+0x8DC, 0xA0 = none; active +0x2474/+0x2478; loaded and not
+    // started +0x2480/+0x2484). 0x378b60 loads both slots for the weapon and
+    // 0x378f80 slot 0 again at the kill (both skip a slot that already holds
+    // the right sound). The kill (0x1bea70) calls 0x379250 with its level: it
     // waits a vblank at a time, up to 101 (1.7 s, nothing drawn), until the
-    // stream reports "ready" (info byte 0x12, bit 31 of the IOP's status
-    // word); then it sets the stream's SPU channel volume (0x3b1050) and starts
-    // it (MultiStream command 0x2e, 0x3b00e0). On timeout it stops every
-    // stream instead (0x379430). The stream in the slot was often not playing
-    // and not ready (state byte 0, ready byte never set; read then as a voice
-    // line that had already ended: our disc reads finish at once, so short
-    // lines load and end between two status reports, where on the PS2 they
-    // are reported ready while they play), so the game waited the full 1.7 s.
-    // Such a stream is now reported ready to that one caller.
-    // PS2X_MANHUNT_STREAMWAIT=0 turns this off. Open (2026-12-06): executions
-    // are often silent. If the slot's stream is the execution's own sound,
-    // still loading, this starts it too early. Each execution start is logged
-    // with the stream's state ("[manhunt] execution sound"), and a timeout too.
+    // slot's stream reports "ready" (SOUND_GetStreamInfo info byte 0x12, bit
+    // 31 of the IOP's status word), sets the SPU channel volume (0x3b1050) and
+    // starts it (command 0x2e, 0x3b00e0); on timeout it stops every stream
+    // (0x379430).
+    //
+    // When a kill ends, the game stops both streams (command 5) and loads the
+    // sounds again for the next kill. The stream whose sound just played was
+    // stopped right as it ended, and here MultiStream kept that stop pending
+    // (status word 0 low bits 0xc, the old play position): the new load on that
+    // stream died two vblanks later, not playing and never ready, while the
+    // bookkeeping said "loaded". The next kill with the same weapon then waited
+    // 1.7 s for it (the delay first fixed by reporting such a stream ready,
+    // which started it silent: the player's "often no sound on executions").
+    // Found with the player's save state just before a silent execution. Now,
+    // before either loader runs, a slot whose sound is loaded but whose stream
+    // is dead is marked empty, so the game loads it again (ready in 2 vblanks,
+    // well before the kill starts it). PS2X_MANHUNT_EXECSOUND=0 turns this off.
+    //
+    // As a fallback the old fix stays: a stream not playing and not ready is
+    // reported ready to 0x379250 (no 1.7 s freeze; silent if it is dead).
+    // PS2X_MANHUNT_STREAMWAIT=0 turns that off. Each kill logs its stream
+    // ("[manhunt] execution sound"), a reload and a timeout too.
     constexpr uint32_t kSoundGetStreamInfo = 0x3b02a0u;
     constexpr uint32_t kStreamStopperCallReturn = 0x3792d0u; // after its jal SOUND_GetStreamInfo
     constexpr uint32_t kStreamStates = 0x5e5d40u;            // MultiStream EE side: byte per stream, 0 = not playing
+    constexpr uint32_t kStreamReady = 0x5e5dd0u;             // byte per stream, 1 = ready
     constexpr uint32_t kInfoReadyByte = 0x12u;
     constexpr uint32_t kStopAllStreams = 0x379430u;          // 0x379250's timeout path
+    constexpr uint32_t kLoadBothExecutionSounds = 0x378b60u; // (manager, weapon)
+    constexpr uint32_t kLoadKillSound = 0x378f80u;           // (manager, weapon): slot 0 only
+    constexpr uint32_t kSoundManager = 0x5bcef0u;
+    constexpr uint32_t kSlotStreamId[2] = {0x8D8u, 0x8DCu};
+    constexpr uint32_t kSlotLoaded[2] = {0x2480u, 0x2484u};
+    constexpr uint32_t kNoStream = 0xA0u;
+    constexpr uint32_t kFirstVoiceStream = 12u;
 
     PS2Runtime::RecompiledFunction g_originalGetStreamInfo = nullptr;
     PS2Runtime::RecompiledFunction g_originalStopAllStreams = nullptr;
+    PS2Runtime::RecompiledFunction g_originalLoadBothExecutionSounds = nullptr;
+    PS2Runtime::RecompiledFunction g_originalLoadKillSound = nullptr;
     bool g_streamWaitFix = true;
+
+    // Marks slots [0, slots) empty when their sound is loaded but their stream
+    // died, so the loader about to run loads them again (at most once a second
+    // a slot, in case a stream keeps failing).
+    void forgetDeadExecutionSounds(uint8_t *rdram, int slots)
+    {
+        static double s_lastForget[2] = {-10.0, -10.0};
+        static uint32_t s_lines = 0u;
+        const double now = ps2xHostSeconds();
+        for (int slot = 0; slot < slots; ++slot)
+        {
+            const uint32_t id = read32(rdram, kSoundManager + kSlotStreamId[slot]);
+            const uint32_t stream = kFirstVoiceStream + static_cast<uint32_t>(slot);
+            if (id == kNoStream || read32(rdram, kSoundManager + kSlotLoaded[slot]) == 0u ||
+                rdram[kStreamStates + stream] != 0u || rdram[kStreamReady + stream] != 0u || now - s_lastForget[slot] < 1.0)
+                continue;
+            s_lastForget[slot] = now;
+            write32(rdram, kSoundManager + kSlotStreamId[slot], kNoStream);
+            if (s_lines++ < 200u)
+                std::fprintf(stderr, "[manhunt] execution sound: stream %u died after loading sound 0x%x; loading it again\n",
+                             stream, id);
+        }
+    }
+
+    void loadBothExecutionSounds(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (argument(ctx, 4) == kSoundManager)
+            forgetDeadExecutionSounds(rdram, 2);
+        g_originalLoadBothExecutionSounds(rdram, ctx, runtime);
+    }
+
+    void loadKillSound(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (argument(ctx, 4) == kSoundManager)
+            forgetDeadExecutionSounds(rdram, 1);
+        g_originalLoadKillSound(rdram, ctx, runtime);
+    }
 
     void getStreamInfo(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -380,6 +440,18 @@ namespace
             }
         }
         {
+            const char *execSound = std::getenv("PS2X_MANHUNT_EXECSOUND");
+            if (!(execSound && execSound[0] == '0'))
+            {
+                g_originalLoadBothExecutionSounds = runtime.lookupFunction(kLoadBothExecutionSounds);
+                g_originalLoadKillSound = runtime.lookupFunction(kLoadKillSound);
+                if (g_originalLoadBothExecutionSounds && g_originalLoadKillSound)
+                {
+                    runtime.registerFunction(kLoadBothExecutionSounds, &loadBothExecutionSounds);
+                    runtime.registerFunction(kLoadKillSound, &loadKillSound);
+                    std::fprintf(stderr, "[manhunt] execution sounds whose stream died are loaded again before the kill\n");
+                }
+            }
             const char *wait = std::getenv("PS2X_MANHUNT_STREAMWAIT");
             g_streamWaitFix = !(wait && wait[0] == '0');
             g_originalGetStreamInfo = runtime.lookupFunction(kSoundGetStreamInfo);
