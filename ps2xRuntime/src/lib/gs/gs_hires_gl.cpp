@@ -30,7 +30,8 @@
 #include <vector>
 
 double ps2xHostSeconds(); // ps2_pad.cpp: seconds since the runner started
-bool ps2xWidescreen();     // ps2_runtime.cpp: the game draws a 16:9 view, shown at 16:9
+bool ps2xWidescreenShown(); // ps2_runtime.cpp: the game draws a 16:9 view, shown at 16:9 now (no movie)
+uint32_t ps2xShownHeight();  // ps2_runtime.cpp: lines of the frame buffer the window shows
 
 namespace
 {
@@ -1159,7 +1160,7 @@ namespace
                      stream.states.size(), textured, fromFrames, stream.prims.size(), stream.uploads.size());
     }
 
-    // Widescreen (ps2xWidescreen(): the game draws a 16:9 view into its
+    // Widescreen (ps2xWidescreenShown(): the game draws a 16:9 view into its
     // 4:3-sized frame buffer and the window shows it at 16:9, each PS2 pixel a
     // third wider). Flat 2D draws were laid out for 4:3 and would come out a
     // third too wide, so before a batch is drawn they are pulled in
@@ -1216,6 +1217,23 @@ namespace
             v1 = std::max(v1, w);
         }
         return count > 0;
+    }
+
+    // Two triangles of one quad (a glow is a fan of two): the same state and a
+    // shared edge (two corners at exactly the same place).
+    bool sameQuad(const gs_hires::Prim &a, const gs_hires::Prim &b)
+    {
+        if (a.state != b.state || a.count < 3u || b.count < 3u)
+            return false;
+        int shared = 0;
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                if (a.v[i].x == b.v[j].x && a.v[i].y == b.v[j].y)
+                {
+                    ++shared;
+                    break;
+                }
+        return shared >= 2;
     }
 
     void squeezePrim(gs_hires::Stream &stream, size_t index, float anchor, bool readsUnderItself)
@@ -1289,8 +1307,12 @@ namespace
                 y0 = std::min(y0, p.v[k].y);
                 y1 = std::max(y1, p.v[k].y);
             }
-            if (x1 - x0 >= 0.9f * width || x1 < -0.25f * width || x0 > 1.25f * width)
-                continue; // a full-screen layer, or off the screen
+            const float height = static_cast<float>(
+                std::min<uint32_t>(st.draw.context.scissor.y1 - st.draw.context.scissor.y0 + 1u, ps2xShownHeight()));
+            if (x1 - x0 >= 0.9f * width || y1 - y0 >= 0.9f * height || x1 < -0.25f * width || x0 > 1.25f * width)
+                continue; // a full-screen layer or a piece of one (a clear in strips), or off the screen
+            if (!hud && y1 - y0 <= 2.5f)
+                continue; // the scene: lines (the camcorder's noise), stretched like the picture
             bool underItself = false;
             if (st.sourceFbp >= 0 && static_cast<uint32_t>(st.sourceFbp) == fbp)
             {
@@ -1331,6 +1353,9 @@ namespace
                     break; // sorted by x0: no later box reaches A
                 if (A.fbp != B.fbp || A.y0 - kTouchY > B.y1 || B.y0 - kTouchY > A.y1)
                     continue;
+                if (!A.hud && !sameQuad(stream.prims[A.prim], stream.prims[B.prim]) &&
+                    !(stream.prims[A.prim].state == stream.prims[B.prim].state && A.x1 - A.x0 < 24.0f && B.x1 - B.x0 < 24.0f))
+                    continue; // the scene: each glow on its own (its own visibility box); letters (camcorder text) together
                 const size_t ra = root(order[oa]), rb = root(order[ob]);
                 if (ra != rb)
                     flats[rb].group = ra;
@@ -1346,6 +1371,53 @@ namespace
             Box &b = boxes[root(a)];
             b.x0 = std::min(b.x0, flats[a].x0);
             b.x1 = std::max(b.x1, flats[a].x1);
+        }
+        // PS2X_WIDE_TRACE="seconds,seconds,...": at each time describe the flat
+        // draws of the next 3 batches.
+        static std::vector<double> s_traceAt = []()
+        {
+            std::vector<double> at;
+            const char *text = std::getenv("PS2X_WIDE_TRACE");
+            while (text && *text)
+            {
+                char *end = nullptr;
+                const double value = std::strtod(text, &end);
+                if (end == text)
+                    break;
+                at.push_back(value);
+                text = (*end == ',') ? end + 1 : end;
+            }
+            return at;
+        }();
+        static int s_traceLeft = 0;
+        if (!s_traceAt.empty() && ps2xHostSeconds() >= s_traceAt.front())
+        {
+            s_traceAt.erase(s_traceAt.begin());
+            s_traceLeft = 3;
+        }
+        const bool trace = s_traceLeft > 0;
+        if (trace)
+        {
+            --s_traceLeft;
+            std::fprintf(stderr, "[wide] t=%.2f\n", ps2xHostSeconds());
+            std::fprintf(stderr, "[wide] batch: %zu prims, %zu flat, displayed", n, flats.size());
+            for (uint32_t fbp : r.displayedFbps)
+                std::fprintf(stderr, " %u", fbp);
+            std::fprintf(stderr, ", scene %lld\n", static_cast<long long>(r.sceneFbp));
+            for (size_t a = 0; a < flats.size(); ++a)
+            {
+                const Flat &f = flats[a];
+                const Box &b = boxes[root(a)];
+                const gs_hires::Prim &p = stream.prims[f.prim];
+                const gs_hires::State &st = stream.states[p.state];
+                std::fprintf(stderr,
+                             "[wide] prim %zu st %u fb %u %s type %u tme %u tex %u/%02x src %d abe %u alpha %llx box %.1f-%.1f,%.1f-%.1f "
+                             "rgba %u,%u,%u,%u group %zu %.1f-%.1f\n",
+                             f.prim, p.state, f.fbp, f.hud ? "hud" : "scene", static_cast<unsigned>(p.type),
+                             st.draw.prim.tme ? 1u : 0u, st.draw.context.tex0.tbp0, st.draw.context.tex0.psm, st.sourceFbp,
+                             st.draw.prim.abe ? 1u : 0u, static_cast<unsigned long long>(st.draw.context.alpha), f.x0, f.x1,
+                             f.y0, f.y1, p.v[0].r, p.v[0].g, p.v[0].b, p.v[0].a, root(a), b.x0, b.x1);
+            }
         }
         for (size_t a = 0; a < flats.size(); ++a)
         {
@@ -1412,7 +1484,7 @@ namespace gs_hires_gl
         std::unique_ptr<gs_hires::Stream> stream = gs_hires::recorder().take();
         if (!stream)
             return true;
-        if (ps2xWidescreen())
+        if (ps2xWidescreenShown())
             widenFlatDraws(r, *stream);
 
         // Keep the window's GL state as raylib left it.

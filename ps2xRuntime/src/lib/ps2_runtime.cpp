@@ -669,6 +669,19 @@ bool ps2xWidescreen()
 {
     return g_ps2xWidescreen.load(std::memory_order_relaxed);
 }
+// The picture is shown at 16:9 now (not while a movie plays: movies and what
+// the game draws over them, subtitles included, are 4:3).
+bool ps2xWidescreenShown()
+{
+    return ps2xWidescreen() && !ps2xMpegPlaying();
+}
+// Lines of the frame buffer the window shows (448 for Manhunt; the GPU redraw
+// tells a full-height layer drawn in strips from the HUD with it).
+static std::atomic<uint32_t> g_ps2xShownHeight{448u};
+uint32_t ps2xShownHeight()
+{
+    return g_ps2xShownHeight.load(std::memory_order_relaxed);
+}
 extern "C" int glfwJoystickPresent(int jid);                         // GLFW, inside raylib
 extern "C" int glfwJoystickIsGamepad(int jid);
 extern "C" const char *glfwGetJoystickName(int jid);
@@ -4765,6 +4778,8 @@ void PS2Runtime::run()
 
         const float srcWidth = static_cast<float>(std::max<uint32_t>(1u, presentWidth));
         const float srcHeight = static_cast<float>(std::max<uint32_t>(1u, presentHeight));
+        if (presentHeight >= 64u)
+            g_ps2xShownHeight.store(presentHeight, std::memory_order_relaxed);
 
         // Smoothing: FXAA at the game's resolution into a render texture, then
         // that is scaled to the window (see Smoothing above).
@@ -4906,7 +4921,7 @@ void PS2Runtime::run()
         // side bars. A window that is not full screen takes the 16:9 shape too
         // (and back), keeping its height.
         const bool widescreen = ps2xWidescreen();
-        const bool wideNow = widescreen && !ps2xMpegPlaying();
+        const bool wideNow = ps2xWidescreenShown();
         {
             static bool s_windowWide = false;
             if (widescreen != s_windowWide && !IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE) && !IsWindowFullscreen())
