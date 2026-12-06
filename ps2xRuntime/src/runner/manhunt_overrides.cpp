@@ -199,24 +199,32 @@ namespace
         return queued || busy;
     }
 
-    // The delay at every execution start. The game's stream stopper
-    // (0x379250, called with a voice slot) asks MultiStream's
-    // SOUND_GetStreamInfo for the slot's stream (12 or 13) and waits a vblank
-    // at a time, up to 101 (1.7 s, nothing drawn), until the stream reports
-    // "ready" (info byte 0x12, bit 31 of the IOP's status word); on timeout it
-    // force-stops every stream. The stream in the slot is often a voice line
-    // that has already ended: the library shows it as not playing (state byte
-    // 0) and its ready byte, cleared when the line started, never set. On the
-    // PS2 the line was reported ready while it played (disc reads take time
-    // there; ours finish at once), so the byte stayed set and the wait passed
-    // at once. An ended stream has nothing to wait for: report it ready to
-    // that one caller. PS2X_MANHUNT_STREAMWAIT=0 turns this off.
+    // The delay at every execution start. The execution code (0x1bea70) calls
+    // 0x379250 with the execution's level; it takes the stream loaded into
+    // voice slot 12 or 13, asks MultiStream's SOUND_GetStreamInfo for it and
+    // waits a vblank at a time, up to 101 (1.7 s, nothing drawn), until the
+    // stream reports "ready" (info byte 0x12, bit 31 of the IOP's status
+    // word); then it sets the stream's SPU channel volume (0x3b1050) and starts
+    // it (MultiStream command 0x2e, 0x3b00e0). On timeout it stops every
+    // stream instead (0x379430). The stream in the slot was often not playing
+    // and not ready (state byte 0, ready byte never set; read then as a voice
+    // line that had already ended: our disc reads finish at once, so short
+    // lines load and end between two status reports, where on the PS2 they
+    // are reported ready while they play), so the game waited the full 1.7 s.
+    // Such a stream is now reported ready to that one caller.
+    // PS2X_MANHUNT_STREAMWAIT=0 turns this off. Open (2026-12-06): executions
+    // are often silent. If the slot's stream is the execution's own sound,
+    // still loading, this starts it too early. Each execution start is logged
+    // with the stream's state ("[manhunt] execution sound"), and a timeout too.
     constexpr uint32_t kSoundGetStreamInfo = 0x3b02a0u;
     constexpr uint32_t kStreamStopperCallReturn = 0x3792d0u; // after its jal SOUND_GetStreamInfo
     constexpr uint32_t kStreamStates = 0x5e5d40u;            // MultiStream EE side: byte per stream, 0 = not playing
     constexpr uint32_t kInfoReadyByte = 0x12u;
+    constexpr uint32_t kStopAllStreams = 0x379430u;          // 0x379250's timeout path
 
     PS2Runtime::RecompiledFunction g_originalGetStreamInfo = nullptr;
+    PS2Runtime::RecompiledFunction g_originalStopAllStreams = nullptr;
+    bool g_streamWaitFix = true;
 
     void getStreamInfo(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -226,26 +234,163 @@ namespace
         g_originalGetStreamInfo(rdram, ctx, runtime);
         if (ra != kStreamStopperCallReturn || stream >= 64u || info == 0u)
             return;
-        if (rdram[(kStreamStates + stream) & 0x1FFFFFFu] != 0u || rdram[(info + kInfoReadyByte) & 0x1FFFFFFu] != 0u)
+        const uint32_t state = rdram[(kStreamStates + stream) & 0x1FFFFFFu];
+        const uint32_t ready = rdram[(info + kInfoReadyByte) & 0x1FFFFFFu];
+        // One line per execution start (the first ask), one when a wait ends.
+        static double s_lastAsk = -10.0;
+        static double s_waitStart = 0.0;
+        static uint32_t s_lines = 0u;
+        const double now = ps2xHostSeconds();
+        const bool first = now - s_lastAsk > 0.5;
+        s_lastAsk = now;
+        if (first)
+            s_waitStart = now;
+        const bool force = g_streamWaitFix && state == 0u && ready == 0u;
+        if (force)
+            rdram[(info + kInfoReadyByte) & 0x1FFFFFFu] = 1u;
+        if (s_lines < 200u && (first || ready != 0u || force))
+        {
+            ++s_lines;
+            if (first)
+                std::fprintf(stderr, "[manhunt] execution sound: stream %u %s, %s%s\n", stream, state ? "playing" : "not playing",
+                             ready ? "ready" : "not ready", force ? ": started at once" : ready ? "" : ": waiting");
+            else
+                std::fprintf(stderr, "[manhunt] execution sound: stream %u %s after %.2f s\n", stream,
+                             force ? "stopped playing, started" : "ready", now - s_waitStart);
+        }
+    }
+
+    void stopAllStreams(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        constexpr uint32_t kTimeoutCallReturn = 0x379300u; // 0x379250's own call (others: 0x1bf2ec, 0x377af0)
+        if (argument(ctx, 31) == kTimeoutCallReturn)
+            std::fprintf(stderr, "[manhunt] execution sound: not ready after 1.7 s; the game stops every stream\n");
+        g_originalStopAllStreams(rdram, ctx, runtime);
+    }
+
+    // The scrapyard cranes (SCRAP2: CJ_CRANEBODY and CJ_CRANEBODY01). Their
+    // script UseCrane starts with CutSceneStart (0x2c3cd0), which turns the
+    // game's input off (-0x71FC(gp) = 0; while it is 0 the input events of
+    // 0x1eb460 are dropped, so neither the sticks nor HasPadButtonBeenPressed
+    // see anything) and hides the HUD (0x10b770(0)). It then sets up the crane
+    // camera, locks the player's movement (LockPlayerMovement(TRUE), 0x1aa8a0)
+    // and hands the pad to the crane (SetPadControlEntityRotation). Input and
+    // HUD come back only from the player's own update (0x330390 and 0x330400:
+    // input on, 0x10b770(1)), on its normal path, which it leaves once the
+    // player is using the crane and is locked. So the crane works only if one
+    // more normal pass falls between CutSceneStart and the lock, which depends
+    // on the frames the three scripts that start the crane (its OnUseByPlayer,
+    // the fuel tank's ACTIVATE, UseCrane) land in relative to the player's use
+    // animation. On the PS2 it does; here it mostly did not: input stayed off,
+    // the crane could neither turn nor be left (triangle) and the HUD was gone.
+    // A locked player with input off can do nothing at all, and the cranes are
+    // the game's only users of LockPlayerMovement, so locking now does what
+    // that pass would have: input on, HUD on. PS2X_MANHUNT_CRANE=0 turns this off.
+    constexpr uint32_t kLockPlayerMovement = 0x1aa8a0u; // (player, lock)
+    constexpr uint32_t kInputOn = 0x54dc70u - 0x71FCu;  // -0x71FC(gp): input events accepted
+    // What 0x10b770(on) sets: the HUD parts shown (all 1 in normal play).
+    constexpr uint32_t kHudShown[] = {0x54dc70u - 0x4958u, 0x54dc70u - 0x6838u, 0x54b534u, 0x54b538u, 0x54b53cu};
+
+    PS2Runtime::RecompiledFunction g_originalLockPlayerMovement = nullptr;
+
+    void lockPlayerMovement(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t lock = argument(ctx, 5);
+        g_originalLockPlayerMovement(rdram, ctx, runtime);
+        if (lock == 0u || read32(rdram, kInputOn) != 0u)
             return;
-        rdram[(info + kInfoReadyByte) & 0x1FFFFFFu] = 1u;
+        write32(rdram, kInputOn, 1u);
+        for (const uint32_t address : kHudShown)
+            write32(rdram, address, 1u);
         static uint32_t s_reported = 0u;
-        if (s_reported++ < 5u)
-            std::fprintf(stderr, "[manhunt] stream %u already ended: no wait before stopping it (execution start)\n", stream);
+        if (s_reported++ < 3u)
+            std::fprintf(stderr, "[manhunt] crane: input and HUD were off as the player got in; turned on\n");
+    }
+
+    // PS2X_MANHUNT_SCRIPTLOG=seconds: from then on log the first 400 time
+    // slices of the level scripts (owner, instructions run, the state it ended
+    // in: 1 out of time, 3 sleeping, 4 hogging the processor, 6 finished; the
+    // performance counter used of the budget; where it stopped). Each script
+    // gets 0.1 ms a frame (29491 cycles of performance counter 0, -0x4D4C(gp),
+    // read with MFPC by the yield check 0x1d7160); the counter follows the
+    // emulated EE clock, which straight-line code does not advance, so here
+    // scripts rarely run out of time where the PS2's would.
+    constexpr uint32_t kScriptSlice = 0x1d70c0u;   // runs the script in a0 for one slice (budget a1)
+    constexpr uint32_t kScriptOwner = 0x08u;       // its entity (name pointer at +0x54), or 0
+    constexpr uint32_t kScriptIp = 0x1Cu;          // byte offset of the next instruction
+    constexpr uint32_t kScriptRun = 0x46Cu;        // instructions run in this slice
+    constexpr uint32_t kScriptSliceStart = 0x474u; // performance counter at the slice start
+    constexpr uint32_t kScriptState = 0x478u;
+
+    PS2Runtime::RecompiledFunction g_originalScriptSlice = nullptr;
+
+    bool scriptLogActive()
+    {
+        static const double s_after = []()
+        {
+            const char *text = std::getenv("PS2X_MANHUNT_SCRIPTLOG");
+            return text ? std::strtod(text, nullptr) : -1.0;
+        }();
+        static uint32_t s_count = 0u;
+        if (s_after < 0.0 || s_count >= 400u || ps2xHostSeconds() < s_after)
+            return false;
+        ++s_count;
+        return true;
+    }
+
+    void scriptSlice(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t script = argument(ctx, 4);
+        const uint32_t budget = argument(ctx, 5);
+        g_originalScriptSlice(rdram, ctx, runtime);
+        if (!scriptLogActive())
+            return;
+        const uint32_t owner = read32(rdram, script + kScriptOwner);
+        const uint32_t namePtr = owner ? read32(rdram, owner + 0x54u) : 0u;
+        char name[32] = "(level)";
+        if (namePtr != 0u && namePtr < PS2_RAM_SIZE - sizeof(name))
+        {
+            std::memcpy(name, rdram + namePtr, sizeof(name) - 1u);
+            name[sizeof(name) - 1u] = '\0';
+        }
+        const uint32_t used = ctx->cop0_perf - read32(rdram, script + kScriptSliceStart);
+        std::fprintf(stderr, "[script] t=%.3f %s 0x%x: %u instructions, state %u, %u cycles of %d, at 0x%x\n",
+                     ps2xHostSeconds(), name, script, read32(rdram, script + kScriptRun), read32(rdram, script + kScriptState),
+                     used, static_cast<int32_t>(budget), read32(rdram, script + kScriptIp));
     }
 
     void applyManhunt(PS2Runtime &runtime)
     {
         {
-            const char *wait = std::getenv("PS2X_MANHUNT_STREAMWAIT");
-            if (!(wait && wait[0] == '0'))
+            const char *crane = std::getenv("PS2X_MANHUNT_CRANE");
+            if (!(crane && crane[0] == '0'))
             {
-                g_originalGetStreamInfo = runtime.lookupFunction(kSoundGetStreamInfo);
-                if (g_originalGetStreamInfo)
+                g_originalLockPlayerMovement = runtime.lookupFunction(kLockPlayerMovement);
+                if (g_originalLockPlayerMovement)
                 {
-                    runtime.registerFunction(kSoundGetStreamInfo, &getStreamInfo);
-                    std::fprintf(stderr, "[manhunt] voice streams that already ended are stopped without the 1.7 s wait\n");
+                    runtime.registerFunction(kLockPlayerMovement, &lockPlayerMovement);
+                    std::fprintf(stderr, "[manhunt] cranes get the controller even when their script locks the player first\n");
                 }
+            }
+            if (std::getenv("PS2X_MANHUNT_SCRIPTLOG"))
+            {
+                g_originalScriptSlice = runtime.lookupFunction(kScriptSlice);
+                if (g_originalScriptSlice)
+                    runtime.registerFunction(kScriptSlice, &scriptSlice);
+            }
+        }
+        {
+            const char *wait = std::getenv("PS2X_MANHUNT_STREAMWAIT");
+            g_streamWaitFix = !(wait && wait[0] == '0');
+            g_originalGetStreamInfo = runtime.lookupFunction(kSoundGetStreamInfo);
+            g_originalStopAllStreams = runtime.lookupFunction(kStopAllStreams);
+            if (g_originalGetStreamInfo && g_originalStopAllStreams)
+            {
+                runtime.registerFunction(kSoundGetStreamInfo, &getStreamInfo);
+                runtime.registerFunction(kStopAllStreams, &stopAllStreams);
+                std::fprintf(stderr, "[manhunt] execution sound: %s\n",
+                             g_streamWaitFix ? "a stream not playing and not ready starts without the 1.7 s wait"
+                                             : "the game waits for its stream (PS2X_MANHUNT_STREAMWAIT=0)");
             }
         }
         {

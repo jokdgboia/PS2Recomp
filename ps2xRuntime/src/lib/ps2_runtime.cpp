@@ -436,6 +436,12 @@ namespace
         std::atomic<uint64_t> queueSum{0}, queueCalls{0};
         std::atomic<uint32_t> queueMin{UINT32_MAX};
         std::atomic<int32_t> ratioMinPpm{INT32_MAX}, ratioMaxPpm{INT32_MIN};
+        // What the player hears: the loudest output sample, and the longest
+        // stretch below -50 dB (the game's own sound gone quiet, as opposed to
+        // the queue running dry, which `silent` counts).
+        static constexpr uint32_t kQuietBelow = 104u; // -50 dB of full scale
+        std::atomic<uint32_t> peak{0u}, longestQuiet{0u};
+        uint32_t quietRun = 0u; // frames, audio thread only
 
         float frameAt(size_t offset, int channel) const
         {
@@ -500,6 +506,7 @@ namespace
             while (ppm > seen && !ratioMaxPpm.compare_exchange_weak(seen, ppm, std::memory_order_relaxed)) {}
 
             uint64_t silent = 0u;
+            uint32_t loudest = 0u, longestRun = 0u;
             for (unsigned int i = 0; i < frames; ++i)
             {
                 float left = 0.0f, right = 0.0f;
@@ -539,9 +546,18 @@ namespace
                 }
                 out[i * 2u] = static_cast<int16_t>(std::clamp(left * gain, -1.0f, 1.0f) * 32767.0f);
                 out[i * 2u + 1u] = static_cast<int16_t>(std::clamp(right * gain, -1.0f, 1.0f) * 32767.0f);
+                const uint32_t amp = static_cast<uint32_t>(std::max(std::abs(static_cast<int32_t>(out[i * 2u])),
+                                                                    std::abs(static_cast<int32_t>(out[i * 2u + 1u]))));
+                loudest = std::max(loudest, amp);
+                quietRun = amp < kQuietBelow ? quietRun + 1u : 0u;
+                longestRun = std::max(longestRun, quietRun);
             }
             outFrames.fetch_add(frames, std::memory_order_relaxed);
             silentFrames.fetch_add(silent, std::memory_order_relaxed);
+            uint32_t seenPeak = peak.load(std::memory_order_relaxed);
+            while (loudest > seenPeak && !peak.compare_exchange_weak(seenPeak, loudest, std::memory_order_relaxed)) {}
+            uint32_t seenQuiet = longestQuiet.load(std::memory_order_relaxed);
+            while (longestRun > seenQuiet && !longestQuiet.compare_exchange_weak(seenQuiet, longestRun, std::memory_order_relaxed)) {}
         }
     };
 
@@ -4185,6 +4201,42 @@ void PS2Runtime::run()
                         }
                     }
                 }
+                // PS2X_WATCHV="35110:60:5af59c,546a74": from that vsync on, for
+                // that many vsyncs, print the word at each EE address on one line
+                // (compare a good and a bad run frame by frame).
+                static const char *s_watchV = std::getenv("PS2X_WATCHV");
+                if (s_watchV)
+                {
+                    static const uint64_t s_watchFrom = std::strtoull(s_watchV, nullptr, 10);
+                    static const uint64_t s_watchCount = []()
+                    {
+                        const char *colon = std::strchr(s_watchV, ':');
+                        return colon ? std::strtoull(colon + 1, nullptr, 10) : 0ull;
+                    }();
+                    static uint64_t s_watchLast = 0u;
+                    if (vsyncNow >= s_watchFrom && vsyncNow < s_watchFrom + s_watchCount && vsyncNow != s_watchLast)
+                    {
+                        s_watchLast = vsyncNow;
+                        std::string line = "[watchv] vsync=" + std::to_string(vsyncNow);
+                        const char *list = std::strchr(s_watchV, ':');
+                        list = list ? std::strchr(list + 1, ':') : nullptr;
+                        while (list && *list)
+                        {
+                            ++list;
+                            char *endPtr = nullptr;
+                            const uint32_t address = static_cast<uint32_t>(std::strtoul(list, &endPtr, 16)) & 0x1FFFFFCu;
+                            if (endPtr == list)
+                                break;
+                            list = endPtr;
+                            uint32_t value = 0u;
+                            std::memcpy(&value, m_memory.getRDRAM() + address, sizeof(value));
+                            char hex[16];
+                            std::snprintf(hex, sizeof(hex), " %08x", value);
+                            line += hex;
+                        }
+                        std::fprintf(stderr, "%s\n", line.c_str());
+                    }
+                }
             }
             // PS2X_PEEK="seconds:526c00,548a00": once, at that host time, print
             // 32 words of EE RAM at each address.
@@ -4637,8 +4689,12 @@ void PS2Runtime::run()
                 const double callsM = static_cast<double>(callsNow - s_lastCalls) / 1e6;
                 s_lastLoops = loopsNow;
                 s_lastCalls = callsNow;
+                const uint32_t peak = audio.peak.exchange(0u);
+                const uint32_t quietFrames = audio.longestQuiet.exchange(0u);
                 std::cerr << line << " guest loops=" << std::fixed << std::setprecision(1) << loopsM << "M calls=" << callsM
-                          << "M" << std::defaultfloat << std::endl;
+                          << "M level=" << std::setprecision(0)
+                          << (peak ? 20.0 * std::log10(static_cast<double>(peak) / 32767.0) : -99.0) << "dB quiet="
+                          << quietFrames / 48u << "ms" << std::defaultfloat << std::endl;
                 // A hitch: full speed but few game frames and little 3D work (the
                 // game busy elsewhere, e.g. Manhunt's execution camera search).
                 // Profile the guest calls for 3 s, at most four times a session.
