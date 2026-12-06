@@ -517,23 +517,29 @@ namespace ps2_stubs
             return;
         }
 
-        std::time_t now = std::time(nullptr);
-        std::tm localTm{};
+        // The PS2's clock keeps Japan time (UTC+9) whatever the player's
+        // country; games turn it into the player's time with the console's
+        // timezone setting (libscf sceScfGetLocalTimefromRTC adds timezone +
+        // summer time - 9 h), and GetOsdConfigParam reports the host's offset
+        // from UTC as that setting. Local time here came out shifted by
+        // (offset - 9 h): Manhunt stamped its saves with it.
+        const std::time_t japanNow = std::time(nullptr) + 9 * 60 * 60;
+        std::tm clockTm{};
 #ifdef _WIN32
-        localtime_s(&localTm, &now);
+        gmtime_s(&clockTm, &japanNow);
 #else
-        localtime_r(&now, &localTm);
+        gmtime_r(&japanNow, &clockTm);
 #endif
 
         // sceCdCLOCK format (BCD fields).
         clockData[0] = 0;
-        clockData[1] = toBcd(static_cast<uint32_t>(localTm.tm_sec));
-        clockData[2] = toBcd(static_cast<uint32_t>(localTm.tm_min));
-        clockData[3] = toBcd(static_cast<uint32_t>(localTm.tm_hour));
+        clockData[1] = toBcd(static_cast<uint32_t>(clockTm.tm_sec));
+        clockData[2] = toBcd(static_cast<uint32_t>(clockTm.tm_min));
+        clockData[3] = toBcd(static_cast<uint32_t>(clockTm.tm_hour));
         clockData[4] = 0;
-        clockData[5] = toBcd(static_cast<uint32_t>(localTm.tm_mday));
-        clockData[6] = toBcd(static_cast<uint32_t>(localTm.tm_mon + 1));
-        clockData[7] = toBcd(static_cast<uint32_t>((localTm.tm_year + 1900) % 100));
+        clockData[5] = toBcd(static_cast<uint32_t>(clockTm.tm_mday));
+        clockData[6] = toBcd(static_cast<uint32_t>(clockTm.tm_mon + 1));
+        clockData[7] = toBcd(static_cast<uint32_t>((clockTm.tm_year + 1900) % 100));
         setReturnS32(ctx, 1);
     }
 

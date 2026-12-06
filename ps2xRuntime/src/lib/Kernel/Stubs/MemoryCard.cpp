@@ -1,6 +1,8 @@
 #include "Common.h"
 #include "MemoryCard.h"
 
+#include <chrono>
+#include <map>
 #include <sys/stat.h>
 #if !defined(_WIN32) && !defined(__APPLE__)
 #include <fcntl.h>
@@ -553,6 +555,108 @@ namespace ps2_stubs
             out.Year = static_cast<uint16_t>(tm.tm_year + 1900);
         }
 
+        // Creation dates the game set. A card entry has a creation and a
+        // modification date, and games can set them (sceMcSetFileInfo): Manhunt
+        // overwrites a save in place, then stamps its creation date with the
+        // clock, and its save list shows that date. A host file's creation date
+        // does not survive copies (cp, Finder, backups) and cannot be set
+        // everywhere, so each card directory keeps the dates the game set in a
+        // hidden file, one "name<TAB>YYYY-MM-DD HH:MM:SS" a line (as the game
+        // gave them). A file without one reports its modification date, which
+        // copies keep, as its creation date.
+        constexpr const char *kMcDatesFile = ".ps2x_mc_dates";
+        constexpr const char *kMcDatesHeader = "# ps2x memory card creation dates set by the game (name, tab, date)";
+
+        std::map<std::string, SceMcStDateTime> readMcDates(const std::filesystem::path &hostDir)
+        {
+            std::map<std::string, SceMcStDateTime> dates;
+            std::ifstream in(hostDir / kMcDatesFile);
+            std::string line;
+            while (in && std::getline(in, line))
+            {
+                if (!line.empty() && line.back() == '\r')
+                {
+                    line.pop_back();
+                }
+                const size_t tab = line.find('\t');
+                unsigned year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+                if (line.empty() || line[0] == '#' || tab == std::string::npos ||
+                    std::sscanf(line.c_str() + tab + 1, "%u-%u-%u %u:%u:%u", &year, &month, &day, &hour, &minute, &second) != 6)
+                {
+                    continue;
+                }
+                SceMcStDateTime value{};
+                value.Year = static_cast<uint16_t>(year);
+                value.Month = static_cast<uint8_t>(month);
+                value.Day = static_cast<uint8_t>(day);
+                value.Hour = static_cast<uint8_t>(hour);
+                value.Min = static_cast<uint8_t>(minute);
+                value.Sec = static_cast<uint8_t>(second);
+                dates[line.substr(0, tab)] = value;
+            }
+            return dates;
+        }
+
+        // Sets (or with nullptr forgets) the creation date of one entry.
+        void setMcCreated(const std::filesystem::path &hostDir, const std::string &name, const SceMcStDateTime *value)
+        {
+            std::map<std::string, SceMcStDateTime> dates = readMcDates(hostDir);
+            if (value)
+            {
+                dates[name] = *value;
+            }
+            else if (dates.erase(name) == 0u)
+            {
+                return;
+            }
+            std::error_code ec;
+            if (dates.empty())
+            {
+                std::filesystem::remove(hostDir / kMcDatesFile, ec);
+                return;
+            }
+            const std::filesystem::path temp = hostDir / (std::string(kMcDatesFile) + ".tmp");
+            {
+                std::ofstream out(temp, std::ios::trunc);
+                if (!out)
+                {
+                    return;
+                }
+                out << kMcDatesHeader << '\n';
+                for (const auto &[entryName, date] : dates)
+                {
+                    char text[32];
+                    std::snprintf(text, sizeof(text), "%04u-%02u-%02u %02u:%02u:%02u", date.Year, date.Month, date.Day,
+                                  date.Hour, date.Min, date.Sec);
+                    out << entryName << '\t' << text << '\n';
+                }
+                if (!out)
+                {
+                    return;
+                }
+            }
+            std::filesystem::rename(temp, hostDir / kMcDatesFile, ec);
+        }
+
+        // A card date (local time, as the game's clock gives it) as a host time.
+        bool mcDateToTimeT(const SceMcStDateTime &date, std::time_t &out)
+        {
+            if (date.Year < 1970u || date.Month < 1u || date.Month > 12u || date.Day < 1u || date.Day > 31u)
+            {
+                return false;
+            }
+            std::tm tm{};
+            tm.tm_year = date.Year - 1900;
+            tm.tm_mon = date.Month - 1;
+            tm.tm_mday = date.Day;
+            tm.tm_hour = date.Hour;
+            tm.tm_min = date.Min;
+            tm.tm_sec = date.Sec;
+            tm.tm_isdst = -1;
+            out = std::mktime(&tm);
+            return out != static_cast<std::time_t>(-1);
+        }
+
         void fillMcDirTableEntry(SceMcTblGetDir &entry,
                                  const std::string &name,
                                  bool isDirectory,
@@ -870,6 +974,7 @@ namespace ps2_stubs
                             {
                                 result = kMcResultSucceed;
                                 (void)orderedMcDirEntries(hostPath.parent_path()); // now a free entry
+                                setMcCreated(hostPath.parent_path(), hostPath.filename().string(), nullptr);
                             }
                             else
                             {
@@ -1035,7 +1140,9 @@ namespace ps2_stubs
                         appendSpecial(".");
                         appendSpecial("..");
 
-                        // In the card's own entry order (see orderedMcDirEntries).
+                        // In the card's own entry order (see orderedMcDirEntries);
+                        // creation dates as the game set them (see readMcDates).
+                        const std::map<std::string, SceMcStDateTime> createdDates = readMcDates(hostDir);
                         for (const McHostEntry &row : orderedMcDirEntries(hostDir))
                         {
                             const std::string &name = row.name;
@@ -1052,15 +1159,17 @@ namespace ps2_stubs
                             entryEc.clear();
                             const std::time_t modifiedTime = fileTimeToTimeTMc(entry.last_write_time(entryEc));
                             const std::time_t stamp = entryEc ? now : modifiedTime;
-                            const std::time_t createdTime =
-                                row.createdNs > 0 ? static_cast<std::time_t>(row.createdNs / 1000000000LL) : stamp;
                             SceMcTblGetDir tableEntry{};
                             fillMcDirTableEntry(tableEntry,
                                                 name,
                                                 isDirectory,
                                                 sizeBytes,
                                                 stamp,
-                                                createdTime);
+                                                stamp);
+                            if (const auto created = createdDates.find(name); created != createdDates.end())
+                            {
+                                tableEntry._Create = created->second;
+                            }
                             entries.push_back(tableEntry);
                         }
 
@@ -1294,6 +1403,7 @@ namespace ps2_stubs
                             if (!exists)
                             {
                                 (void)orderedMcDirEntries(hostPath.parent_path()); // record its place
+                                setMcCreated(hostPath.parent_path(), hostPath.filename().string(), nullptr); // a new file
                             }
                             result = allocateMcFdLocked(file, port, hostPath);
                             if (result < 0)
@@ -1381,6 +1491,14 @@ namespace ps2_stubs
                         (void)orderedMcDirEntries(oldDir);
                         std::filesystem::rename(oldHostPath, newHostPath, ec);
                         result = ec ? kMcResultDeniedPermit : kMcResultSucceed;
+                        if (!ec)
+                        {
+                            // The creation date goes with the entry.
+                            const std::map<std::string, SceMcStDateTime> dates = readMcDates(oldDir);
+                            const auto created = dates.find(oldHostPath.filename().string());
+                            setMcCreated(newDir, newHostPath.filename().string(), created != dates.end() ? &created->second : nullptr);
+                            setMcCreated(oldDir, oldHostPath.filename().string(), nullptr);
+                        }
                         if (!ec && oldDir == newDir)
                         {
                             renameMcOrderEntry(oldDir, oldHostPath.filename().string(), newHostPath.filename().string());
@@ -1437,11 +1555,24 @@ namespace ps2_stubs
         setReturnS32(ctx, 0);
     }
 
+    // sceMcSetFileInfo(port, slot, name, info, flags): sets what flags name of
+    // the entry from info (a sceMcTblGetDir): 1 its creation date, 2 its
+    // modification date, 4 its attributes (kept as the host has them).
     void sceMcSetFileInfo(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        constexpr uint32_t kSetCreated = 0x01u;
+        constexpr uint32_t kSetModified = 0x02u;
         const int32_t port = static_cast<int32_t>(getRegU32(ctx, 4));
         const int32_t slot = static_cast<int32_t>(getRegU32(ctx, 5));
         const std::string path = readPs2CStringBounded(rdram, getRegU32(ctx, 6), kMcMaxPathLen);
+        const uint32_t infoAddr = getRegU32(ctx, 7);
+        const uint32_t flags = getRegU32(ctx, 8);
+        SceMcTblGetDir info{};
+        const uint8_t *infoPtr = infoAddr ? getConstMemPtr(rdram, infoAddr) : nullptr;
+        if (infoPtr)
+        {
+            std::memcpy(&info, infoPtr, sizeof(info));
+        }
 
         int32_t result = kMcResultNoEntry;
         {
@@ -1461,12 +1592,29 @@ namespace ps2_stubs
                     if (std::filesystem::exists(hostPath, ec) && !ec)
                     {
                         result = kMcResultSucceed;
+                        if (infoPtr && (flags & kSetCreated) != 0u)
+                        {
+                            setMcCreated(hostPath.parent_path(), hostPath.filename().string(), &info._Create);
+                        }
+                        std::time_t modified = 0;
+                        if (infoPtr && (flags & kSetModified) != 0u && mcDateToTimeT(info._Modify, modified))
+                        {
+                            const auto hostTime = std::filesystem::file_time_type::clock::now() +
+                                                  std::chrono::duration_cast<std::filesystem::file_time_type::duration>(
+                                                      std::chrono::system_clock::from_time_t(modified) - std::chrono::system_clock::now());
+                            std::filesystem::last_write_time(hostPath, hostTime, ec);
+                        }
                     }
                 }
             }
 
             setMcCommandResultLocked(kMcCmdSetFileInfo, result);
         }
+        const SceMcStDateTime &created = info._Create;
+        RUNTIME_LOG("[MC] SetFileInfo port=" << port << " '" << path << "' flags=0x" << std::hex << flags << std::dec
+                                             << " created=" << created.Year << "-" << static_cast<int>(created.Month) << "-"
+                                             << static_cast<int>(created.Day) << " " << static_cast<int>(created.Hour) << ":"
+                                             << static_cast<int>(created.Min) << " -> " << result << std::endl);
         setReturnS32(ctx, 0);
     }
 
