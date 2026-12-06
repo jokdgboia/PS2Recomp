@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 
 int ps2xResolutionSetting(); // ps2_pad.cpp: controls.txt "resolution"
 bool ps2xSmoothTexturesSetting(); // ps2_pad.cpp: controls.txt "texture_filter"
@@ -95,16 +96,28 @@ namespace gs_hires
         return hash;
     }
 
-    std::shared_ptr<const Texture> Recorder::findTexture(uint64_t key) const
+    std::shared_ptr<const Texture> Recorder::findTexture(uint64_t key)
     {
         const auto it = m_textures.find(key);
-        return it == m_textures.end() ? nullptr : it->second;
+        if (it == m_textures.end())
+            return nullptr;
+        it->second.lastUse = displayCount();
+        return it->second.texture;
     }
 
     std::shared_ptr<const Texture> Recorder::addTexture(uint64_t key, uint32_t width, uint32_t height, std::vector<uint32_t> rgba)
     {
         if (m_textures.size() > 2048u)
-            m_textures.clear(); // the GPU side keeps its own copies by id
+        {
+            // Drop the textures not drawn with in the last ~4 s (clearing them
+            // all made the next frames decode hundreds again at once); all of
+            // them only if that is not enough.
+            const uint64_t now = displayCount();
+            for (auto it = m_textures.begin(); it != m_textures.end();)
+                it = (it->second.lastUse + 240u < now) ? m_textures.erase(it) : std::next(it);
+            if (m_textures.size() > 3072u)
+                m_textures.clear();
+        }
         auto texture = std::make_shared<Texture>();
         texture->id = m_nextTextureId++;
         texture->width = width;
@@ -115,7 +128,7 @@ namespace gs_hires
             minAlpha = std::min(minAlpha, texel >> 24);
         texture->minAlpha = static_cast<uint8_t>(minAlpha);
         texture->hash = contentHash(width, height, texture->rgba.data(), texture->rgba.size());
-        m_textures[key] = texture;
+        m_textures[key] = CachedTexture{texture, displayCount()};
         return texture;
     }
 

@@ -209,7 +209,8 @@ void main()
             uint64_t lastUse = 0;
             bool mips = false; // mip levels made (first smooth use)
         };
-        std::unordered_map<uint64_t, CachedTexture> textures;
+        std::unordered_map<uint64_t, CachedTexture> textures; // by content hash
+        uint64_t lastTextureSweep = 0;
         // Replacement pictures (gs_texture_pack), by content hash; id 0: none.
         struct HdTexture
         {
@@ -221,11 +222,14 @@ void main()
         std::unordered_map<uint64_t, HdTexture> hd;
         uint64_t hdGeneration = 0;
         uint64_t hdUploaded = 0;
-        int hdBudget = 0; // pictures still to upload this window frame (a new place brings hundreds)
+        // Bytes of pack pictures still to upload this window update (a new
+        // place brings hundreds; a 2048x2048 picture is 16 MB): at least one.
+        int64_t hdBudget = 0;
         // Feedback runs (drawRun): write rectangles of the current group, and
         // counts for PS2X_HIRES_STATS=1.
         std::vector<FeedbackRect> feedbackWrites;
         uint64_t statFeedbackGroups = 0, statFeedbackPrims = 0;
+        uint64_t statFeedbackRuns = 0, statFeedbackMaxRun = 0;
         uint64_t updates = 0;
         std::vector<GlVertex> vertices;
         GLuint uploadTexture = 0, uploadFbo = 0;
@@ -235,6 +239,8 @@ void main()
         bool haveDisplay = false;
         uint32_t displayFbp = 0, displayX = 0, displayY = 0;
     };
+
+    gs_hires_gl::UpdateStats g_updateStats; // the current / last update()
 
     Renderer &renderer()
     {
@@ -281,6 +287,7 @@ void main()
         glDisable(GL_SCISSOR_TEST);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glBlitFramebuffer(x0 * sc, y0 * sc, x1 * sc, y1 * sc, x0 * sc, y0 * sc, x1 * sc, y1 * sc, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        ++g_updateStats.regionCopies;
     }
 
     GLuint compile(GLenum kind, const char *source)
@@ -415,16 +422,21 @@ void main()
         return s;
     }
 
+    // One GPU copy per picture: keyed by the content hash, so a texture the
+    // game moved to another place in GS memory, or decoded again, is not
+    // uploaded and mip-mapped again (in the scrapyard that was hundreds per
+    // frame: 50-250 ms window stalls).
     Renderer::CachedTexture &textureFor(Renderer &r, const gs_hires::Texture &texture)
     {
-        auto it = r.textures.find(texture.id);
+        auto it = r.textures.find(texture.hash);
         if (it != r.textures.end())
         {
             it->second.lastUse = r.updates;
             return it->second;
         }
-        if (r.textures.size() > 2000u)
+        if (r.textures.size() > 2000u && r.lastTextureSweep != r.updates)
         {
+            r.lastTextureSweep = r.updates; // at most once per update
             // Textures not drawn with for a while (about 10 s of window updates).
             for (auto e = r.textures.begin(); e != r.textures.end();)
             {
@@ -442,8 +454,10 @@ void main()
         glBindTexture(GL_TEXTURE_2D, id);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(texture.width), static_cast<GLsizei>(texture.height), 0,
                      GL_RGBA, GL_UNSIGNED_BYTE, texture.rgba.data());
-        Renderer::CachedTexture &entry = r.textures[texture.id];
+        Renderer::CachedTexture &entry = r.textures[texture.hash];
         entry = Renderer::CachedTexture{id, r.updates, false};
+        ++g_updateStats.newTextures;
+        g_updateStats.newTextureBytes += static_cast<uint64_t>(texture.width) * texture.height * 4u;
         return entry;
     }
 
@@ -492,13 +506,15 @@ void main()
                 else
                     ++e;
             }
-        --r.hdBudget;
+        r.hdBudget -= static_cast<int64_t>(width) * height * 4;
         GLuint id = 0;
         glGenTextures(1, &id);
         glBindTexture(GL_TEXTURE_2D, id);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(width), static_cast<GLsizei>(height), 0, GL_RGBA,
                      GL_UNSIGNED_BYTE, rgba.data());
         glGenerateMipmap(GL_TEXTURE_2D);
+        ++g_updateStats.packPictures;
+        g_updateStats.packBytes += static_cast<uint64_t>(width) * height * 4u;
         uint32_t minAlpha = 255u;
         for (const uint32_t texel : rgba)
             minAlpha = std::min(minAlpha, texel >> 24);
@@ -820,6 +836,7 @@ void main()
                 {
                     glGenerateMipmap(GL_TEXTURE_2D);
                     cached->mips = true;
+                    ++g_updateStats.mipmaps;
                 }
                 const GLint filter = d.linearFilter ? GL_LINEAR : GL_NEAREST;
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, mip ? GL_LINEAR_MIPMAP_LINEAR : filter);
@@ -991,11 +1008,17 @@ void main()
             return a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
         };
         std::vector<FeedbackRect> &written = r.feedbackWrites;
+        static const bool s_feedbackStats = std::getenv("PS2X_HIRES_STATS") != nullptr;
         static const bool s_onePerPrim = []()
         {
             const char *text = std::getenv("PS2X_HIRES_FEEDBACK_GROUPS"); // 0: a copy per primitive (as before)
             return text && text[0] == '0';
         }();
+        if (s_feedbackStats)
+        {
+            ++r.statFeedbackRuns;
+            r.statFeedbackMaxRun = std::max<uint64_t>(r.statFeedbackMaxRun, last - first);
+        }
         size_t i = first;
         while (i < last)
         {
@@ -1046,6 +1069,8 @@ void main()
         glBindTexture(GL_TEXTURE_2D, r.uploadTexture);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(u.w), static_cast<GLsizei>(u.h), 0, GL_RGBA,
                      GL_UNSIGNED_BYTE, pixels.data());
+        ++g_updateStats.frameUploads;
+        g_updateStats.frameUploadBytes += static_cast<uint64_t>(u.w) * u.h * 4u;
         glBindFramebuffer(GL_READ_FRAMEBUFFER, r.uploadFbo);
         glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r.uploadTexture, 0);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.fbo);
@@ -1137,7 +1162,9 @@ namespace gs_hires_gl
         if (gs_hires::scale() == 0)
             return false;
         Renderer &r = renderer();
-        r.hdBudget = 8;
+        r.hdBudget = 8 << 20;
+        const double start = ps2xHostSeconds();
+        g_updateStats = gs_hires_gl::UpdateStats{};
         if (!r.tried)
         {
             r.tried = true;
@@ -1157,10 +1184,15 @@ namespace gs_hires_gl
                 if (const double now = ps2xHostSeconds(); now - s_last >= 2.0)
                 {
                     s_last = now;
-                    std::fprintf(stderr, "[hires] self-reading primitives %llu, region copies %llu\n",
+                    // (Scrapyard: ~20-60 runs a frame of 2-3 primitives, at most 8;
+                    // ordering a run's primitives by dependency saves no copy.)
+                    std::fprintf(stderr, "[hires] self-reading primitives %llu, region copies %llu (%llu runs, longest %llu)\n",
                                  static_cast<unsigned long long>(r.statFeedbackPrims),
-                                 static_cast<unsigned long long>(r.statFeedbackGroups));
+                                 static_cast<unsigned long long>(r.statFeedbackGroups),
+                                 static_cast<unsigned long long>(r.statFeedbackRuns),
+                                 static_cast<unsigned long long>(r.statFeedbackMaxRun));
                     r.statFeedbackPrims = r.statFeedbackGroups = 0;
+                    r.statFeedbackRuns = r.statFeedbackMaxRun = 0;
                 }
         }
         std::unique_ptr<gs_hires::Stream> stream = gs_hires::recorder().take();
@@ -1224,6 +1256,7 @@ namespace gs_hires_gl
             const uint8_t type = st.draw.prim.type;
             if (type != GS_PRIM_POINT)
                 drawRun(r, *stream, st, i, j);
+            g_updateStats.prims += static_cast<uint32_t>(j - i);
             i = j;
         }
 
@@ -1245,7 +1278,13 @@ namespace gs_hires_gl
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDepthMask(GL_TRUE);
         glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+        g_updateStats.ms = (ps2xHostSeconds() - start) * 1000.0;
         return true;
+    }
+
+    const UpdateStats &lastUpdate()
+    {
+        return g_updateStats;
     }
 
     bool shownTexture(uint32_t &glTexture, uint32_t &width, uint32_t &height, int &scale, uint32_t &originX, uint32_t &originY)
