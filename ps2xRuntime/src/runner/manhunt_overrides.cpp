@@ -29,6 +29,7 @@
 #include <cstring>
 
 double ps2xHostSeconds(); // ps2_pad.cpp
+void ps2xSetWidescreen(bool on); // ps2_runtime.cpp: the window shows 16:9, the GPU redraw fixes the HUD
 
 namespace
 {
@@ -367,6 +368,80 @@ namespace
             std::fprintf(stderr, "[manhunt] crane: input and HUD were off as the player got in; turned on\n");
     }
 
+    // Widescreen. Manhunt has its own Ratio option (Settings > Video: 4:3 or
+    // WIDESCREEN; word 0x5e0664, 1 = widescreen, kept in each save). 0x372d90
+    // applies the video settings; for widescreen 0x1c9850 sets two offsets the
+    // camera adds to its view window every frame (0x1c88f0: +0.04 across, -0.06
+    // down; gp-0x7388, gp-0x7384) and the PS2 sends the same 512x448 picture
+    // for a 16:9 TV to stretch. Those offsets do not make 16:9: the view gets
+    // 19% wider and less tall for a 33% wider screen, so everything looked 12%
+    // too wide and less was seen above and below; the HUD is not adjusted at
+    // all. Here the option is on by default: whenever the game applies its
+    // video settings (start, options reset, a save loaded) or a level camera
+    // runs (a save state from before), the ratio is set to widescreen, unless
+    // the player chose in the menu this session (the menu applies on every
+    // frame its cursor is on the Ratio row or below). While it is on, the
+    // camera's view gets exactly a third wider and keeps its height (more of
+    // the scene at the sides, true proportions), the window shows the picture
+    // at 16:9 (4:3 while a movie plays) and the GPU redraw gives the HUD its
+    // shape back (gs_hires_gl.cpp). PS2X_MANHUNT_WIDESCREEN=0 leaves the option
+    // and the camera to the game.
+    constexpr uint32_t kOptionRatio = 0x5e0664u;           // 0 = 4:3, 1 = widescreen
+    constexpr uint32_t kApplyVideoSettings = 0x372d90u;
+    constexpr uint32_t kVideoMenuApplyReturn = 0x36b840u;  // the video settings menu's own call
+    constexpr uint32_t kCameraApplyViewWindow = 0x1c88f0u; // (camera): offsets and zoom on its view window
+    constexpr uint32_t kCameraViewWindowX = 0x68u;         // RwCamera view window (restored after each frame)
+    constexpr uint32_t kWideOffsetX = 0x54dc70u - 0x7388u;
+    constexpr uint32_t kWideOffsetY = 0x54dc70u - 0x7384u;
+
+    PS2Runtime::RecompiledFunction g_originalApplyVideoSettings = nullptr;
+    PS2Runtime::RecompiledFunction g_originalCameraApplyViewWindow = nullptr;
+    int g_playerRatio = -1; // chosen in the video settings menu this session (-1: not yet)
+
+    float readFloat(const uint8_t *rdram, uint32_t address)
+    {
+        float value = 0.0f;
+        std::memcpy(&value, rdram + (address & 0x1FFFFFCu), sizeof(value));
+        return value;
+    }
+
+    void writeFloat(uint8_t *rdram, uint32_t address, float value)
+    {
+        std::memcpy(rdram + (address & 0x1FFFFFCu), &value, sizeof(value));
+    }
+
+    void applyVideoSettings(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (argument(ctx, 31) == kVideoMenuApplyReturn)
+            g_playerRatio = read32(rdram, kOptionRatio) == 1u ? 1 : 0; // the player's own choice
+        else
+            write32(rdram, kOptionRatio, g_playerRatio == 0 ? 0u : 1u);
+        g_originalApplyVideoSettings(rdram, ctx, runtime);
+        ps2xSetWidescreen(read32(rdram, kOptionRatio) == 1u);
+    }
+
+    void cameraApplyViewWindow(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        // A save state from before keeps its own ratio; until the player picks one in
+        // the menu, widescreen (only the apply function and the menu read the word).
+        if (g_playerRatio < 0 && read32(rdram, kOptionRatio) != 1u)
+            write32(rdram, kOptionRatio, 1u);
+        const bool wide = read32(rdram, kOptionRatio) == 1u;
+        float across = 0.0f;
+        if (wide)
+        {
+            // A third of the base width (the function resets a base over 1.9 to 0.7).
+            float base = readFloat(rdram, argument(ctx, 4) + kCameraViewWindowX);
+            if (!(base > 0.0f && base <= 1.9f))
+                base = 0.7f;
+            across = base / 3.0f;
+        }
+        writeFloat(rdram, kWideOffsetX, across);
+        writeFloat(rdram, kWideOffsetY, 0.0f);
+        ps2xSetWidescreen(wide);
+        g_originalCameraApplyViewWindow(rdram, ctx, runtime);
+    }
+
     // PS2X_MANHUNT_SCRIPTLOG=seconds: from then on log the first 400 time
     // slices of the level scripts (owner, instructions run, the state it ended
     // in: 1 out of time, 3 sleeping, 4 hogging the processor, 6 finished; the
@@ -421,6 +496,21 @@ namespace
 
     void applyManhunt(PS2Runtime &runtime)
     {
+        {
+            const char *wide = std::getenv("PS2X_MANHUNT_WIDESCREEN");
+            if (!(wide && wide[0] == '0'))
+            {
+                g_originalApplyVideoSettings = runtime.lookupFunction(kApplyVideoSettings);
+                g_originalCameraApplyViewWindow = runtime.lookupFunction(kCameraApplyViewWindow);
+                if (g_originalApplyVideoSettings && g_originalCameraApplyViewWindow)
+                {
+                    runtime.registerFunction(kApplyVideoSettings, &applyVideoSettings);
+                    runtime.registerFunction(kCameraApplyViewWindow, &cameraApplyViewWindow);
+                    ps2xSetWidescreen(true); // the window opens 16:9 (the logo movie shows 4:3 inside it)
+                    std::fprintf(stderr, "[manhunt] widescreen by default (the game's Ratio option): a 16:9 view, the HUD in shape\n");
+                }
+            }
+        }
         {
             const char *crane = std::getenv("PS2X_MANHUNT_CRANE");
             if (!(crane && crane[0] == '0'))

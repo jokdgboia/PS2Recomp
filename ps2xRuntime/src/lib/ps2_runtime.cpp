@@ -656,6 +656,19 @@ extern std::atomic<uint64_t> g_eeLoopCheckpoints;                  // EeSchedule
 extern std::atomic<uint64_t> g_eeCallCheckpoints;                  // EeScheduler.cpp
 bool ps2xMpegPlaying();                                             // Kernel/Stubs/MPEG.cpp
 bool ps2xHotkeyPressed(const char *name);                           // ps2_pad.cpp (controls.txt)
+
+// Widescreen: a game override says the game now draws a 16:9 view into its
+// (4:3-sized) frame buffer; the window shows it at 16:9 and the GPU redraw
+// gives flat HUD draws back their shape (gs_hires_gl.cpp).
+static std::atomic<bool> g_ps2xWidescreen{false};
+void ps2xSetWidescreen(bool on)
+{
+    g_ps2xWidescreen.store(on, std::memory_order_relaxed);
+}
+bool ps2xWidescreen()
+{
+    return g_ps2xWidescreen.load(std::memory_order_relaxed);
+}
 extern "C" int glfwJoystickPresent(int jid);                         // GLFW, inside raylib
 extern "C" int glfwJoystickIsGamepad(int jid);
 extern "C" const char *glfwGetJoystickName(int jid);
@@ -4085,6 +4098,32 @@ void PS2Runtime::run()
                             }
                     }
                 }
+                // PS2X_POKEV="63600:5468e8=3e6eeeef,5e0664=1;64000:5468e8=0":
+                // experiments: at each vsync write those 32-bit words (hex) into
+                // EE memory (groups separated by ';', in vsync order).
+                {
+                    static const char *s_poke = std::getenv("PS2X_POKEV");
+                    static const char *s_pokeNext = s_poke;
+                    while (s_pokeNext && *s_pokeNext && vsyncNow >= std::strtoull(s_pokeNext, nullptr, 10))
+                    {
+                        const char *colon = std::strchr(s_pokeNext, ':');
+                        const char *end = std::strchr(s_pokeNext, ';');
+                        const char *cursor = colon ? colon + 1 : nullptr;
+                        while (cursor && *cursor && (!end || cursor < end))
+                        {
+                            char *after = nullptr;
+                            const uint32_t address = static_cast<uint32_t>(std::strtoul(cursor, &after, 16)) & 0x1FFFFFCu;
+                            if (!after || *after != '=')
+                                break;
+                            const uint32_t value = static_cast<uint32_t>(std::strtoul(after + 1, &after, 16));
+                            std::memcpy(m_memory.getRDRAM() + address, &value, sizeof(value));
+                            std::fprintf(stderr, "[poke] vsync=%llu 0x%x = 0x%08x\n", static_cast<unsigned long long>(vsyncNow),
+                                         address, value);
+                            cursor = (after && *after == ',') ? after + 1 : nullptr;
+                        }
+                        s_pokeNext = end ? end + 1 : nullptr;
+                    }
+                }
                 // PS2X_IOPDUMP="1900:4d000,7a000": at that vsync print those 4 KB
                 // pages of IOP RAM as hex, 8 words a line.
                 {
@@ -4862,7 +4901,23 @@ void PS2Runtime::run()
             const char *aspect = std::getenv("PS2X_ASPECT");
             return aspect && std::strcmp(aspect, "raw") == 0;
         }();
-        const float displayAspect = s_rawAspect ? srcWidth / srcHeight : 4.0f / 3.0f;
+        // Widescreen (ps2xSetWidescreen, from a game override: the game draws a
+        // 16:9 view into its frame buffer): shown at 16:9, movies at 4:3 with
+        // side bars. A window that is not full screen takes the 16:9 shape too
+        // (and back), keeping its height.
+        const bool widescreen = ps2xWidescreen();
+        const bool wideNow = widescreen && !ps2xMpegPlaying();
+        {
+            static bool s_windowWide = false;
+            if (widescreen != s_windowWide && !IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE) && !IsWindowFullscreen())
+            {
+                s_windowWide = widescreen;
+                const int height = GetScreenHeight();
+                SetWindowSize(static_cast<int>(std::lround(height * (widescreen ? 16.0 / 9.0 : 4.0 / 3.0))), height);
+                std::cerr << "[video] widescreen " << (widescreen ? "on (16:9)" : "off (4:3)") << std::endl;
+            }
+        }
+        const float displayAspect = s_rawAspect ? srcWidth / srcHeight : (wideNow ? 16.0f / 9.0f : 4.0f / 3.0f);
         float dstWidth = screenWidth;
         float dstHeight = screenWidth / displayAspect;
         if (dstHeight > screenHeight)
