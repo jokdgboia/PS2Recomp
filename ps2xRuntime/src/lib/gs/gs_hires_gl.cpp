@@ -30,6 +30,7 @@
 #include <vector>
 
 double ps2xHostSeconds(); // ps2_pad.cpp: seconds since the runner started
+bool ps2xWidescreen();     // ps2_runtime.cpp: the game draws a 16:9 view, shown at 16:9
 
 namespace
 {
@@ -238,6 +239,10 @@ void main()
         uint64_t unsupportedBlends = 0;
         bool haveDisplay = false;
         uint32_t displayFbp = 0, displayX = 0, displayY = 0;
+        // Widescreen (widenFlatDraws): frame buffers the game has displayed, and the
+        // one its 3D scene (depth-tested triangles) was last drawn into.
+        std::vector<uint32_t> displayedFbps;
+        int64_t sceneFbp = -1;
     };
 
     gs_hires_gl::UpdateStats g_updateStats; // the current / last update()
@@ -1153,6 +1158,215 @@ namespace
         std::fprintf(stderr, "[hires] stream: %zu states (%zu textured, %zu from frame buffers), %zu prims, %zu uploads\n",
                      stream.states.size(), textured, fromFrames, stream.prims.size(), stream.uploads.size());
     }
+
+    // Widescreen (ps2xWidescreen(): the game draws a 16:9 view into its
+    // 4:3-sized frame buffer and the window shows it at 16:9, each PS2 pixel a
+    // third wider). Flat 2D draws were laid out for 4:3 and would come out a
+    // third too wide, so before a batch is drawn they are pulled in
+    // horizontally by 3/4, which gives them back their shape:
+    //  - the HUD, flat draws into a buffer the game displays: the draws are
+    //    grouped into elements (boxes that touch: a text box with its letters
+    //    and button icons, the radar with its blips); an element near the left
+    //    or right edge keeps to that edge, a small one in the middle (a marker
+    //    over someone) shrinks about its own centre, a larger one (text,
+    //    subtitles) toward the middle of the screen;
+    //  - textured flat draws into the 3D scene's buffer (light glows) shrink
+    //    about their own centre.
+    // Left alone: full-screen layers (copies, fades, the vignette), other
+    // buffers (shadows, effect targets) and, in the scene's buffer, draws
+    // without a picture of their own or that read a frame buffer. Manhunt
+    // measures how much of each lamp is visible inside the scene's buffer:
+    // a small untextured square over the lamp, a copy of the lamp's 16x16
+    // pixels into a spare corner (x 486-502 or 10-26), halvings down to one
+    // pixel, and that pixel stretched over the glow's box sets how bright the
+    // glow is. Those all work in the buffer's own pixels; squeezed, they read
+    // the wrong pixels and lamps hidden behind something glowed. A HUD draw
+    // that reads its own buffer is squeezed only if it reads the pixels under
+    // itself (then it reads the squeezed area); one that copies from
+    // elsewhere in the buffer is left alone.
+    constexpr float kWideSqueeze = 0.75f;
+
+    bool isFlat2D(const gs_hires::State &st)
+    {
+        const uint32_t ztst = static_cast<uint32_t>((st.draw.context.test >> 17) & 3u);
+        const bool zte = (st.draw.context.test >> 16) & 1u;
+        return !zte || ztst == 1u; // depth test off or ALWAYS
+    }
+
+    // Where a draw that samples a frame buffer reads, in that buffer's pixels.
+    bool sourceBox(const gs_hires::Prim &p, const gs_hires::State &st, float &u0, float &u1, float &v0, float &v1)
+    {
+        const int count = std::min<int>(p.count, 3);
+        u0 = v0 = 1e9f;
+        u1 = v1 = -1e9f;
+        for (int k = 0; k < count; ++k)
+        {
+            const gs_hires::Vertex &v = p.v[k];
+            float u = v.s, w = v.t;
+            if (!st.draw.prim.fst)
+            {
+                if (v.q == 0.0f || st.draw.textureWidth == 0u || st.draw.textureHeight == 0u)
+                    return false;
+                u = v.s / v.q * static_cast<float>(st.draw.textureWidth);
+                w = v.t / v.q * static_cast<float>(st.draw.textureHeight);
+            }
+            u0 = std::min(u0, u);
+            u1 = std::max(u1, u);
+            v0 = std::min(v0, w);
+            v1 = std::max(v1, w);
+        }
+        return count > 0;
+    }
+
+    void squeezePrim(gs_hires::Stream &stream, size_t index, float anchor, bool readsUnderItself)
+    {
+        gs_hires::Prim &p = stream.prims[index];
+        const gs_hires::State &st = stream.states[p.state];
+        const int count = std::min<int>(p.count, 3);
+        for (int k = 0; k < count; ++k)
+        {
+            gs_hires::Vertex &v = p.v[k];
+            v.x = anchor + (v.x - anchor) * kWideSqueeze;
+            if (!readsUnderItself)
+                continue;
+            if (st.draw.prim.fst)
+                v.s = anchor + (v.s - anchor) * kWideSqueeze;
+            else if (v.q != 0.0f && st.draw.textureWidth != 0u)
+            {
+                const float width = static_cast<float>(st.draw.textureWidth);
+                const float u = v.s / v.q * width;
+                v.s = (anchor + (u - anchor) * kWideSqueeze) / width * v.q;
+            }
+        }
+    }
+
+    void widenFlatDraws(Renderer &r, gs_hires::Stream &stream)
+    {
+        for (const gs_hires::Display &d : stream.displays)
+            if (std::find(r.displayedFbps.begin(), r.displayedFbps.end(), d.fbp) == r.displayedFbps.end())
+                r.displayedFbps.push_back(d.fbp);
+        const size_t n = stream.prims.size();
+        for (size_t i = 0; i < n; ++i)
+        {
+            const gs_hires::Prim &p = stream.prims[i];
+            const gs_hires::State &st = stream.states[p.state];
+            if (!isFlat2D(st) && p.count == 3u && p.type != GS_PRIM_SPRITE)
+                r.sceneFbp = st.draw.context.frame.fbp; // depth-tested triangles: the 3D scene
+        }
+
+        // The flat draws into a displayed buffer (the HUD) or the scene's buffer.
+        struct Flat
+        {
+            size_t prim;
+            uint32_t fbp;
+            bool hud;
+            bool underItself; // reads the pixels under itself
+            float width;      // of the frame buffer
+            float x0, x1, y0, y1;
+            size_t group;
+        };
+        std::vector<Flat> flats;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const gs_hires::Prim &p = stream.prims[i];
+            if (p.count < 2u || p.type == GS_PRIM_POINT)
+                continue;
+            const gs_hires::State &st = stream.states[p.state];
+            if (!isFlat2D(st))
+                continue;
+            const uint32_t fbp = st.draw.context.frame.fbp;
+            const bool hud = std::find(r.displayedFbps.begin(), r.displayedFbps.end(), fbp) != r.displayedFbps.end();
+            if (!hud && !(r.sceneFbp >= 0 && fbp == static_cast<uint32_t>(r.sceneFbp)))
+                continue; // shadows, effect targets
+            const float width = static_cast<float>(std::max<uint32_t>(1u, st.draw.context.frame.fbw) * 64u);
+            if (!hud && (!st.draw.prim.tme || st.sourceFbp >= 0))
+                continue; // the scene: only pictures (glows), not the lamps' visibility test
+            float x0 = p.v[0].x, x1 = p.v[0].x, y0 = p.v[0].y, y1 = p.v[0].y;
+            for (int k = 1; k < std::min<int>(p.count, 3); ++k)
+            {
+                x0 = std::min(x0, p.v[k].x);
+                x1 = std::max(x1, p.v[k].x);
+                y0 = std::min(y0, p.v[k].y);
+                y1 = std::max(y1, p.v[k].y);
+            }
+            if (x1 - x0 >= 0.9f * width || x1 < -0.25f * width || x0 > 1.25f * width)
+                continue; // a full-screen layer, or off the screen
+            bool underItself = false;
+            if (st.sourceFbp >= 0 && static_cast<uint32_t>(st.sourceFbp) == fbp)
+            {
+                float u0, u1, v0, v1;
+                const float tolerance = std::max(2.0f, 0.05f * std::max(x1 - x0, y1 - y0));
+                underItself = sourceBox(p, st, u0, u1, v0, v1) && std::fabs(u0 - x0) <= tolerance &&
+                              std::fabs(u1 - x1) <= tolerance && std::fabs(v0 - y0) <= tolerance &&
+                              std::fabs(v1 - y1) <= tolerance;
+                if (!underItself)
+                    continue; // a copy from elsewhere in the buffer
+            }
+            flats.push_back({i, fbp, hud, underItself, width, x0, x1, y0, y1, flats.size()});
+        }
+        if (flats.empty())
+            return;
+
+        // Elements: draws into the same buffer whose boxes touch (within a couple
+        // of pixels across, a few up and down: a slider's - and + just above its
+        // bar, lines of a list) form one group (swept in x order).
+        const auto root = [&](size_t a)
+        {
+            while (flats[a].group != a)
+                a = flats[a].group = flats[flats[a].group].group;
+            return a;
+        };
+        constexpr float kTouch = 2.0f, kTouchY = 10.0f;
+        std::vector<size_t> order(flats.size());
+        for (size_t a = 0; a < order.size(); ++a)
+            order[a] = a;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return flats[a].x0 < flats[b].x0; });
+        for (size_t oa = 0; oa < order.size(); ++oa)
+        {
+            const Flat &A = flats[order[oa]];
+            for (size_t ob = oa + 1; ob < order.size(); ++ob)
+            {
+                const Flat &B = flats[order[ob]];
+                if (B.x0 - kTouch > A.x1)
+                    break; // sorted by x0: no later box reaches A
+                if (A.fbp != B.fbp || A.y0 - kTouchY > B.y1 || B.y0 - kTouchY > A.y1)
+                    continue;
+                const size_t ra = root(order[oa]), rb = root(order[ob]);
+                if (ra != rb)
+                    flats[rb].group = ra;
+            }
+        }
+        struct Box
+        {
+            float x0 = 1e9f, x1 = -1e9f;
+        };
+        std::unordered_map<size_t, Box> boxes;
+        for (size_t a = 0; a < flats.size(); ++a)
+        {
+            Box &b = boxes[root(a)];
+            b.x0 = std::min(b.x0, flats[a].x0);
+            b.x1 = std::max(b.x1, flats[a].x1);
+        }
+        for (size_t a = 0; a < flats.size(); ++a)
+        {
+            const Flat &f = flats[a];
+            const Box &b = boxes[root(a)];
+            if (b.x1 - b.x0 >= 0.9f * f.width)
+                continue; // a full-screen layer drawn in pieces (a clear, a copy in strips)
+            float anchor = 0.5f * (b.x0 + b.x1); // scene: about its own centre
+            if (f.hud)
+            {
+                if (b.x1 <= 0.4f * f.width)
+                    anchor = 0.0f; // keeps to the left edge
+                else if (b.x0 >= 0.6f * f.width)
+                    anchor = f.width; // keeps to the right edge
+                else if (b.x1 - b.x0 >= 0.15f * f.width)
+                    anchor = 0.5f * f.width; // text and the like: toward the middle
+                // else a small marker in the middle: stays where it is
+            }
+            squeezePrim(stream, f.prim, anchor, f.underItself);
+        }
+    }
 }
 
 namespace gs_hires_gl
@@ -1198,6 +1412,8 @@ namespace gs_hires_gl
         std::unique_ptr<gs_hires::Stream> stream = gs_hires::recorder().take();
         if (!stream)
             return true;
+        if (ps2xWidescreen())
+            widenFlatDraws(r, *stream);
 
         // Keep the window's GL state as raylib left it.
         GLint viewport[4];
