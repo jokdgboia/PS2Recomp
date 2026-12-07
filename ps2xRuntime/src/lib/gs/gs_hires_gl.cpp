@@ -335,6 +335,13 @@ void main()
         // one its 3D scene (depth-tested triangles) was last drawn into.
         std::vector<uint32_t> displayedFbps;
         int64_t sceneFbp = -1;
+        // Frames without any 3D world (title cards, loading screens, menus):
+        // nothing in them is narrowed, and after a second of them in a row the
+        // window shows them at 4:3, like movies. (Such screens draw the picture
+        // once and then only what moves: a part narrowed with other pieces in
+        // the first frame and alone later landed twice, e.g. a tape's reels.)
+        bool frameHas3D = false;   // the frame being drawn, so far (across passes)
+        uint32_t framesWithout3D = 0;
     };
 
     gs_hires_gl::UpdateStats g_updateStats; // the current / last update()
@@ -1553,12 +1560,34 @@ namespace
             if (std::find(r.displayedFbps.begin(), r.displayedFbps.end(), d.fbp) == r.displayedFbps.end())
                 r.displayedFbps.push_back(d.fbp);
         const size_t n = stream.prims.size();
-        for (size_t i = 0; i < n; ++i)
+        // Per primitive: has its frame drawn 3D (depth-tested triangles) by then?
+        // Manhunt draws the world first, the copy to the shown buffer and the HUD
+        // after it; a frame's start may lie in an earlier pass.
+        std::vector<uint8_t> in3DFrame(n, 0u);
         {
-            const gs_hires::Prim &p = stream.prims[i];
-            const gs_hires::State &st = stream.states[p.state];
-            if (!isFlat2D(st) && p.count == 3u && p.type != GS_PRIM_SPRITE)
-                r.sceneFbp = st.draw.context.frame.fbp; // depth-tested triangles: the 3D scene
+            size_t display = 0;
+            for (size_t i = 0; i <= n; ++i)
+            {
+                while (display < stream.displays.size() && stream.displays[display].beforePrim <= i)
+                {
+                    if (display == 0 || stream.displays[display].beforePrim != stream.displays[display - 1].beforePrim)
+                    {
+                        r.framesWithout3D = r.frameHas3D ? 0u : r.framesWithout3D + 1u;
+                        r.frameHas3D = false;
+                    }
+                    ++display;
+                }
+                if (i == n)
+                    break;
+                const gs_hires::Prim &p = stream.prims[i];
+                const gs_hires::State &st = stream.states[p.state];
+                if (!isFlat2D(st) && p.count == 3u && p.type != GS_PRIM_SPRITE)
+                {
+                    r.sceneFbp = st.draw.context.frame.fbp; // depth-tested triangles: the 3D scene
+                    r.frameHas3D = true;
+                }
+                in3DFrame[i] = r.frameHas3D ? 1u : 0u;
+            }
         }
 
         // The flat draws into a displayed buffer (the HUD) or the scene's buffer.
@@ -1580,8 +1609,8 @@ namespace
             while (frame < stream.displays.size() && stream.displays[frame].beforePrim <= i)
                 ++frame;
             const gs_hires::Prim &p = stream.prims[i];
-            if (p.count < 2u || p.type == GS_PRIM_POINT)
-                continue;
+            if (p.count < 2u || p.type == GS_PRIM_POINT || !in3DFrame[i])
+                continue; // (no 3D in its frame so far: a flat screen, left as the PS2 draws it)
             const gs_hires::State &st = stream.states[p.state];
             if (!isFlat2D(st))
                 continue;
@@ -2006,6 +2035,19 @@ namespace gs_hires_gl
     const UpdateStats &lastUpdate()
     {
         return g_updateStats;
+    }
+
+    bool flatScreen()
+    {
+        // A second (30 game frames) of frames without 3D in a row: a title card,
+        // loading screen or menu; shorter runs are the static between camcorder
+        // shots, which must not flash side bars.
+        static const uint32_t s_frames = []()
+        {
+            const char *text = std::getenv("PS2X_FLAT_SCREEN_FRAMES"); // 0: never show flat screens at 4:3
+            return text ? static_cast<uint32_t>(std::max(0, std::atoi(text))) : 30u;
+        }();
+        return s_frames != 0u && renderer().framesWithout3D >= s_frames;
     }
 
     bool shownTexture(uint32_t &glTexture, uint32_t &width, uint32_t &height, int &scale, uint32_t &originX, uint32_t &originY)
