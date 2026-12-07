@@ -2603,6 +2603,14 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                 for (const uint32_t target : all)
                     list << " " << target;
                 std::cerr << list.str() << std::endl;
+                // Every caller -> callee pair with its count (callee:caller:count).
+                std::vector<std::pair<uint64_t, uint64_t>> pairs(s_profile.pairs.begin(), s_profile.pairs.end());
+                std::sort(pairs.begin(), pairs.end());
+                std::ostringstream pairList;
+                pairList << "[callprofile:pairs]" << std::hex;
+                for (const auto &[key, count] : pairs)
+                    pairList << " " << static_cast<uint32_t>(key >> 32) << ":" << static_cast<uint32_t>(key) << ":" << std::dec << count << std::hex;
+                std::cerr << pairList.str() << std::endl;
             }
         }
     }
@@ -4936,7 +4944,9 @@ void PS2Runtime::run()
         // side bars. A window that is not full screen takes the 16:9 shape too
         // (and back), keeping its height.
         const bool widescreen = ps2xWidescreen();
-        const bool wideNow = ps2xWidescreenShown();
+        // Flat screens (no 3D world for a second: title cards, loading screens,
+        // menus) are left as drawn and shown at 4:3, like movies.
+        const bool wideNow = ps2xWidescreenShown() && !(gs_hires::scale() != 0 && s_hiresView && gs_hires_gl::flatScreen());
         {
             static bool s_windowWide = false;
             if (widescreen != s_windowWide && !IsWindowState(FLAG_BORDERLESS_WINDOWED_MODE) && !IsWindowFullscreen())
