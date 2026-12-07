@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -117,9 +118,31 @@ namespace gs_hires
         // Window side: everything recorded since the last call.
         std::unique_ptr<Stream> take();
 
+        // GS worker side, before a display change: when the window has not yet
+        // taken the previous frame (its display change is still in the stream
+        // and this change starts a new frame), wait for it, as a PS2 waits for
+        // its GS. Without this a redraw slower than the game fell further behind
+        // with every pass (each pass replays all frames recorded meanwhile) until
+        // the picture froze. Waits while the window is replaying or took a stream
+        // in the last second (not while it is stopped, e.g. dragged), at most 2 s
+        // at once. PS2X_HIRES_AHEAD=N frames (default 1, 0: never wait).
+        void waitForWindow();
+        // Window side: the replay of the stream taken last is done.
+        void passDone();
+        // Window side: the window loop has ended; never wait again.
+        void windowClosed();
+        // Time the GS worker has waited for the window (nanoseconds, cumulative).
+        uint64_t windowWaitNs() const { return m_windowWaitNs.load(std::memory_order_relaxed); }
+
     private:
         mutable std::mutex m_mutex; // the stream only (taken by the window thread)
         std::unique_ptr<Stream> m_stream = std::make_unique<Stream>();
+        std::condition_variable m_taken; // take() happened
+        uint32_t m_frames = 0;           // frames (display changes at distinct primitives) in m_stream
+        double m_lastTake = -1.0;        // host seconds
+        bool m_windowBusy = false;       // between take() and passDone()
+        bool m_windowClosed = false;
+        std::atomic<uint64_t> m_windowWaitNs{0};
         bool m_haveLast = false;
         State m_last{};
         uint32_t m_lastIndex = 0;
@@ -181,6 +204,11 @@ namespace gs_hires_gl
         uint32_t packPictures = 0; // texture pack pictures uploaded
         uint32_t frameUploads = 0; // pictures the game wrote into frame buffers, copied in
         uint32_t regionCopies = 0; // copies for draws that read their own target
+        double copyMs = 0.0;       // CPU time of those copies
+        uint32_t frames = 0;       // game frames replayed (display changes at new primitives)
+        uint32_t draws = 0;        // draw runs (one state each)
+        double wideMs = 0.0;       // widescreen grouping of 2D draws
+        uint32_t widePieces = 0;
         uint64_t newTextureBytes = 0;
         uint64_t packBytes = 0;
         uint64_t frameUploadBytes = 0;

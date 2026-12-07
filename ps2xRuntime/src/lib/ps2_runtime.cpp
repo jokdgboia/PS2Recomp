@@ -823,6 +823,7 @@ std::atomic<uint64_t> g_gsSyncWaitNs{0};
 // PS2X_SHOT_WINDOW=1: with PS2X_SHOT_VSYNC, also save the window as shown
 // (after smoothing and scaling) as window_<vsync>.png.
 static std::string g_windowShotPending;
+static std::atomic<uint32_t> g_windowShotsEncoding{0}; // window shots whose PNG is still being written
 
 // Smoothing when the 512x448 (or so) frame is scaled up to the window. A PS2 on
 // a TV looks soft (Manhunt never uses the GS's own edge antialiasing, AA1);
@@ -1441,6 +1442,10 @@ namespace
                 {
                     if (item.display)
                     {
+                        // A new frame's display change waits while the window's
+                        // GPU redraw has not taken the previous frame (bounded).
+                        if (gs_hires::scale() != 0 && (item.regOffset == 0x00u || item.regOffset == 0x70u || item.regOffset == 0x90u))
+                            gs_hires::recorder().waitForWindow();
                         m_gs->applyDisplayWrite(item.regOffset, item.value);
                         ++displayItems;
                         continue;
@@ -4668,12 +4673,13 @@ void PS2Runtime::run()
                     std::fprintf(stderr,
                                  "[slowloop] t=%.1f %.0fms: present %.0f, frame %.0f, redraw %.0f, rumble %.0f, rest %.0f; "
                                  "redraw: %u prims, %u new textures (%llu KB), %u mipmaps, %u pack pictures (%llu KB), "
-                                 "%u frame uploads (%llu KB), %u region copies\n",
+                                 "%u frame uploads (%llu KB), %u region copies (%.0f ms), %u frames, %u draws, widescreen %.1f ms (%u pieces)\n",
                                  now, gapMs, s_presentMs, s_uploadMs, u.ms, s_rumbleMs,
                                  gapMs - s_presentMs - s_uploadMs - u.ms - s_rumbleMs, u.prims, u.newTextures,
                                  static_cast<unsigned long long>(u.newTextureBytes / 1024u), u.mipmaps, u.packPictures,
                                  static_cast<unsigned long long>(u.packBytes / 1024u), u.frameUploads,
-                                 static_cast<unsigned long long>(u.frameUploadBytes / 1024u), u.regionCopies);
+                                 static_cast<unsigned long long>(u.frameUploadBytes / 1024u), u.regionCopies, u.copyMs, u.frames,
+                                 u.draws, u.wideMs, u.widePieces);
                 }
             }
             stats.lastLoopTime = now;
@@ -4703,12 +4709,12 @@ void PS2Runtime::run()
                 const uint64_t presentFlushes = g_gsPresentFlushes.exchange(0u);
                 const uint64_t presentClean = g_gsPresentClean.exchange(0u);
                 const double vif1Percent = static_cast<double>(g_vif1Ns.exchange(0u)) / windowNs * 100.0;
-                char line[560];
+                char line[640];
                 std::snprintf(line, sizeof(line),
                               "[perf] t=%.1f speed=%.1f%% gameframes=%llu shown=%llu vsyncs=%llu skipped=%llu maxgap=%.0fms loops=%llu loopmax=%.0fms "
                               "getframe=%.1f/%.0fms drew=%llu/%llu aa1=%llu "
                               "sound q=%.0fms min=%.0fms gaps=%llu silent=%.0fms pitch=%+.1f..%+.1f%% dropped=%.0fms spu2drop=%.0fms iopahead=%.1fms "
-                              "ee vif1=%.0f%% gswait=%.0f%% paced=%.0f%% idle=%.0f%% vu1wait=%.0f%%",
+                              "ee vif1=%.0f%% gswait=%.0f%% paced=%.0f%% idle=%.0f%% vu1wait=%.0f%% hdwait=%.0fms",
                               now, speed,
                               static_cast<unsigned long long>(gameFlips),
                               static_cast<unsigned long long>(stats.framesShown),
@@ -4731,7 +4737,16 @@ void PS2Runtime::run()
                               static_cast<double>(g_gsSyncWaitNs.exchange(0u)) / windowNs * 100.0,
                               static_cast<double>(g_eeVblankWaitNs.exchange(0u)) / windowNs * 100.0,
                               static_cast<double>(g_eeIdleWaitNs.exchange(0u)) / windowNs * 100.0,
-                              static_cast<double>(g_dmaWorkerWaitNs.exchange(0u)) / windowNs * 100.0);
+                              static_cast<double>(g_dmaWorkerWaitNs.exchange(0u)) / windowNs * 100.0,
+                              [&]()
+                              {
+                                  // The GS worker's waits for the window (gs_hires waitForWindow), per window.
+                                  static uint64_t s_lastHdWait = 0u;
+                                  const uint64_t total = gs_hires::recorder().windowWaitNs();
+                                  const double ms = static_cast<double>(total - s_lastHdWait) / 1e6;
+                                  s_lastHdWait = total;
+                                  return ms;
+                              }());
                 // Guest work by the cycle model: loop passes and calls (millions).
                 static uint64_t s_lastLoops = 0u;
                 static uint64_t s_lastCalls = 0u;
@@ -5027,9 +5042,17 @@ void PS2Runtime::run()
         }
         if (!g_windowShotPending.empty())
         {
+            // Read now, encode the PNG on a thread: encoding stalled the window
+            // 0.3-0.5 s, and the game waits for the window's redraw.
             Image window = LoadImageFromScreen();
-            ExportImage(window, g_windowShotPending.c_str());
-            UnloadImage(window);
+            g_windowShotsEncoding.fetch_add(1u);
+            std::thread([window, name = g_windowShotPending]() mutable
+                        {
+                            ExportImage(window, name.c_str());
+                            UnloadImage(window);
+                            g_windowShotsEncoding.fetch_sub(1u);
+                        })
+                .detach();
             g_windowShotPending.clear();
         }
         EndDrawing();
@@ -5044,6 +5067,9 @@ void PS2Runtime::run()
     }
 
     requestStop();
+    gs_hires::recorder().windowClosed(); // the GS worker must not wait for a window that is gone
+    for (int i = 0; i < 200 && g_windowShotsEncoding.load() != 0u; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10)); // window shots still being written
     presenterStop.store(true, std::memory_order_release);
     if (presenterThread.joinable())
         presenterThread.join();
