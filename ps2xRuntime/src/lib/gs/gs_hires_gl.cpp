@@ -83,6 +83,8 @@ uniform int uAlphaPass;      // 0 all, 1 passing the alpha test, 2 failing it
 uniform int uMip;            // mip levels + anisotropic filtering (smooth textures)
 uniform int uAlphaBase;      // alpha from the full-size texture (alpha-tested cut-outs)
 uniform float uZQuant;        // > 0: depth in whole Z-buffer steps, as the GS compares (16-bit Z)
+uniform int uNative;         // a shrinking read of a frame buffer: sampled on the PS2's own pixel grid
+uniform float uScale;        // the target's scale (as in the vertex shader)
 out vec4 outColor;
 
 vec2 wrapCoord(vec2 c)
@@ -127,6 +129,34 @@ vec4 fetchTexel(vec2 uv)     // uv in PS2 texels
     return v;
 }
 
+// One PS2 texel of a scaled frame buffer copy: the mean of its block of scaled
+// texels (its colour as the PS2 would hold it, with the finer coverage averaged).
+vec4 blockTexel(ivec2 t)
+{
+    int s = max(int(uSrcScale.x + 0.5), 1);
+    ivec2 size = textureSize(uTexture, 0);
+    vec4 sum = vec4(0.0);
+    for (int y = 0; y < s; ++y)
+        for (int x = 0; x < s; ++x)
+            sum += texelFetch(uTexture, clamp(t * s + ivec2(x, y), ivec2(0), size - 1), 0);
+    return sum / float(s * s);
+}
+
+// Bilinear as the GS does it (around uv - 0.5), between whole PS2 texels.
+vec4 fetchNative(vec2 uv)
+{
+    vec2 t = uv - 0.5;
+    vec2 t0 = floor(t);
+    vec2 f = t - t0;
+    ivec2 i0 = ivec2(t0);
+    vec4 a = blockTexel(i0), b = blockTexel(i0 + ivec2(1, 0));
+    vec4 c = blockTexel(i0 + ivec2(0, 1)), d = blockTexel(i0 + ivec2(1, 1));
+    vec4 t4 = mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    vec4 v = t4 * 255.0;
+    v.a = t4.a * 128.0;   // frame buffer copies keep A/128
+    return v;
+}
+
 void main()
 {
     vec4 cf = (uIip != 0) ? vColor : vFlatColor;
@@ -134,7 +164,22 @@ void main()
     if (uTexMode != 0)
     {
         vec2 uv = (uFst != 0) ? vTex.xy : (vTex.xy / vTex.z) * uTexDims;
-        vec4 ct = fetchTexel(uv);
+        vec4 ct;
+        if (uNative != 0)
+        {
+            // Halving a region to average it (a lamp's visibility: 16x16 pixels
+            // down to one in four steps) only averages on the PS2's grid: at a
+            // scale each step would pick every other scaled pixel, and the last
+            // pixel be one point of the region. Every scaled pixel of a PS2 pixel
+            // takes the value at that pixel's own sample point (scaled pixel
+            // s * P samples at P), from whole PS2 texels.
+            vec2 frag = floor(gl_FragCoord.xy);
+            vec2 base = floor(frag / uScale) * uScale;
+            vec2 snapped = uv + dFdx(uv) * (base.x - frag.x) + dFdy(uv) * (base.y - frag.y);
+            ct = fetchNative(snapped);
+        }
+        else
+            ct = fetchTexel(uv);
         if (uTfx == 0)
         {
             c.rgb = floor(ct.rgb * cf.rgb / 128.0);
@@ -229,7 +274,7 @@ void main()
         GLuint program = 0, vao = 0, vbo = 0;
         GLint uTarget = -1, uScale = -1, uTexMode = -1, uTexture = -1, uTexSize = -1, uTexDims = -1, uSrcScale = -1,
               uFst = -1, uLinear = -1, uWrapU = -1, uWrapV = -1, uTfx = -1, uTcc = -1, uIip = -1, uFog = -1,
-              uFogColor = -1, uAtst = -1, uAref = -1, uAlphaPass = -1, uMip = -1, uAlphaBase = -1, uZQuant = -1;
+              uFogColor = -1, uAtst = -1, uAref = -1, uAlphaPass = -1, uMip = -1, uAlphaBase = -1, uZQuant = -1, uNative = -1;
         float maxAniso = 1.0f; // 1: anisotropic filtering unavailable
         std::unordered_map<uint32_t, Surface> surfaces;
         struct CachedTexture
@@ -265,6 +310,11 @@ void main()
         GLuint feedbackTexture = 0, feedbackFbo = 0;
         GLsizei feedbackW = 0, feedbackH = 0;
         GLuint copyProgram = 0, copyVao = 0; // region copies by drawing (0: blits)
+        // Regions of the snapshot (feedbackTexture) still equal to the surface
+        // they were copied from: not drawn over since.
+        GLuint snapshotFbo = 0;
+        std::vector<FeedbackRect> snapshotValid;
+        uint64_t statCopiesSkipped = 0;
         GLint copySource = -1;
         double statCopySeconds = 0.0;        // CPU time in region copies (PS2X_HIRES_STATS)
         double statWideSeconds = 0.0;        // CPU time in widenFlatDraws
@@ -314,8 +364,43 @@ void main()
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r.feedbackTexture, 0);
             r.feedbackW = w;
             r.feedbackH = h;
+            r.snapshotValid.clear();
+            r.snapshotFbo = 0;
         }
         return r.feedbackTexture;
+    }
+
+    FeedbackRect clampToSurface(const Surface &s, FeedbackRect a)
+    {
+        a.x0 = std::clamp(a.x0, 0, static_cast<int>(s.width));
+        a.x1 = std::clamp(a.x1, 0, static_cast<int>(s.width));
+        a.y0 = std::clamp(a.y0, 0, static_cast<int>(s.height));
+        a.y1 = std::clamp(a.y1, 0, static_cast<int>(s.height));
+        return a;
+    }
+
+    // The snapshot still holds these pixels as they are on the surface (copied,
+    // not drawn over since): the light boxes around a lamp all read its one
+    // visibility pixel, and only the first needs a copy.
+    bool snapshotHas(const Renderer &r, const Surface &s, const FeedbackRect &want)
+    {
+        if (r.snapshotFbo != s.fbo)
+            return false;
+        for (const FeedbackRect &v : r.snapshotValid)
+            if (want.x0 >= v.x0 && want.y0 >= v.y0 && want.x1 <= v.x1 && want.y1 <= v.y1)
+                return true;
+        return false;
+    }
+
+    // Something was drawn into [x0, x1) x [y0, y1) of the surface with this fbo.
+    void snapshotDrawn(Renderer &r, GLuint fbo, const FeedbackRect &w)
+    {
+        if (fbo != r.snapshotFbo || r.snapshotValid.empty())
+            return;
+        std::vector<FeedbackRect> &v = r.snapshotValid;
+        v.erase(std::remove_if(v.begin(), v.end(),
+                               [&](const FeedbackRect &a) { return a.x0 < w.x1 && w.x0 < a.x1 && a.y0 < w.y1 && w.y0 < a.y1; }),
+                v.end());
     }
 
     // Copies the region [x0, x1) x [y0, y1) (PS2 pixels) of the surface into
@@ -356,6 +441,14 @@ void main()
             glBlitFramebuffer(x0 * sc, y0 * sc, x1 * sc, y1 * sc, x0 * sc, y0 * sc, x1 * sc, y1 * sc, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         }
         ++g_updateStats.regionCopies;
+        if (r.snapshotFbo != s.fbo)
+        {
+            r.snapshotValid.clear();
+            r.snapshotFbo = s.fbo;
+        }
+        if (r.snapshotValid.size() >= 64u)
+            r.snapshotValid.erase(r.snapshotValid.begin());
+        r.snapshotValid.push_back(FeedbackRect{x0, y0, x1, y1});
         const double seconds = ps2xHostSeconds() - start;
         r.statCopySeconds += seconds;
         g_updateStats.copyMs += seconds * 1000.0;
@@ -423,6 +516,7 @@ void main()
         r.uMip = loc("uMip");
         r.uAlphaBase = loc("uAlphaBase");
         r.uZQuant = loc("uZQuant");
+        r.uNative = loc("uNative");
         {
             while (glGetError() != GL_NO_ERROR)
             {
@@ -511,6 +605,11 @@ void main()
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glGenFramebuffers(1, &s.fbo);
+        if (s.fbo == r.snapshotFbo)
+        {
+            r.snapshotValid.clear(); // a reused name: its snapshot regions are not this surface's
+            r.snapshotFbo = 0;
+        }
         glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.color, 0);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, s.depth, 0);
@@ -897,9 +996,26 @@ void main()
                 const char *text = std::getenv("PS2X_HIRES_TRACE");
                 return text ? std::atoi(text) : 0;
             }();
-            if (s_traceLeft > 0 && (st.sourceFbp >= 0 || (d.prim.tme && !st.texture)))
+            // PS2X_HIRES_TRACE_AT=seconds: start then, and list every primitive of short runs.
+            static const double s_traceAt = []()
+            {
+                const char *text = std::getenv("PS2X_HIRES_TRACE_AT");
+                return text ? std::atof(text) : 0.0;
+            }();
+            if (s_traceLeft > 0 && (st.sourceFbp >= 0 || (d.prim.tme && !st.texture)) &&
+                (s_traceAt <= 0.0 || ps2xHostSeconds() >= s_traceAt))
             {
                 --s_traceLeft;
+                if (s_traceAt > 0.0 && last - first <= 16)
+                    for (size_t k = first; k < last; ++k)
+                    {
+                        const gs_hires::Prim &pk = stream.prims[k];
+                        std::fprintf(stderr, "[hires]   prim %zu type %u:", k - first, pk.type);
+                        for (uint32_t vtx = 0; vtx < pk.count; ++vtx)
+                            std::fprintf(stderr, " (%.3f,%.3f z %.0f st %.3f,%.3f q %.3f a %u)", pk.v[vtx].x, pk.v[vtx].y, pk.v[vtx].z,
+                                         pk.v[vtx].s, pk.v[vtx].t, pk.v[vtx].q, pk.v[vtx].a);
+                        std::fprintf(stderr, "\n");
+                    }
                 const gs_hires::Prim &p0 = stream.prims[first];
                 std::fprintf(stderr,
                              "[hires] run fb=%u src=%d texMode=%d tex=%u/%u/%02x tfx=%u tcc=%u fst=%u lin=%u clamp=%llx "
@@ -962,6 +1078,41 @@ void main()
         }
         glUniform1i(r.uTexMode, texMode);
         glUniform1i(r.uMip, mip ? 1 : 0);
+        {
+            // A frame buffer copy read with bilinear filtering while shrinking it
+            // (1.5 texels or more per pixel both ways: a lamp's visibility halved
+            // 16 -> 8 -> 4 -> 2 -> 1) is sampled on the PS2's own grid, so the
+            // halvings average as on the PS2 (shader uNative). PS2X_HIRES_NATIVE_REDUCE=0: off.
+            static const bool s_nativeReduce = []()
+            {
+                const char *text = std::getenv("PS2X_HIRES_NATIVE_REDUCE");
+                return !(text && text[0] == '0');
+            }();
+            bool native = false;
+            if (s_nativeReduce && texMode == 2 && d.linearFilter)
+            {
+                const gs_hires::Prim &p0 = stream.prims[first];
+                float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f, u0 = 1e9f, u1 = -1e9f, v0 = 1e9f, v1 = -1e9f;
+                for (uint32_t k = 0; k < p0.count && k < 3u; ++k)
+                {
+                    const gs_hires::Vertex &v = p0.v[k];
+                    const float q = d.prim.fst ? 1.0f : (v.q != 0.0f ? v.q : 1.0f);
+                    const float u = d.prim.fst ? v.s : v.s / q * static_cast<float>(d.textureWidth);
+                    const float t = d.prim.fst ? v.t : v.t / q * static_cast<float>(d.textureHeight);
+                    x0 = std::min(x0, v.x);
+                    x1 = std::max(x1, v.x);
+                    y0 = std::min(y0, v.y);
+                    y1 = std::max(y1, v.y);
+                    u0 = std::min(u0, u);
+                    u1 = std::max(u1, u);
+                    v0 = std::min(v0, t);
+                    v1 = std::max(v1, t);
+                }
+                if (x1 > x0 && y1 > y0)
+                    native = (u1 - u0) >= 1.5f * (x1 - x0) && (v1 - v0) >= 1.5f * (y1 - y0);
+            }
+            glUniform1i(r.uNative, native ? 1 : 0);
+        }
 
         // Tests and masks.
         const uint64_t test = ctx.test;
@@ -1066,6 +1217,22 @@ void main()
         if (!feedback)
         {
             drawPasses();
+            if (target.fbo == r.snapshotFbo && !r.snapshotValid.empty())
+            {
+                // Drawn over: those snapshot regions are stale now.
+                float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+                for (size_t k = first; k < last; ++k)
+                    for (uint32_t vtx = 0; vtx < stream.prims[k].count; ++vtx)
+                    {
+                        x0 = std::min(x0, stream.prims[k].v[vtx].x);
+                        y0 = std::min(y0, stream.prims[k].v[vtx].y);
+                        x1 = std::max(x1, stream.prims[k].v[vtx].x);
+                        y1 = std::max(y1, stream.prims[k].v[vtx].y);
+                    }
+                snapshotDrawn(r, target.fbo,
+                              FeedbackRect{static_cast<int>(std::floor(x0)) - 1, static_cast<int>(std::floor(y0)) - 1,
+                                           static_cast<int>(std::ceil(x1)) + 1, static_cast<int>(std::ceil(y1)) + 1});
+            }
             return;
         }
         // Reads its own target. A primitive must see what earlier primitives
@@ -1169,9 +1336,14 @@ void main()
             r.statFeedbackPrims += j - i;
             if (!r.vertices.empty())
             {
-                feedbackRefresh(r, target, read.x0, read.y0, read.x1, read.y1);
+                if (snapshotHas(r, target, clampToSurface(target, read)))
+                    ++r.statCopiesSkipped; // still as on the surface: no copy
+                else
+                    feedbackRefresh(r, target, read.x0, read.y0, read.x1, read.y1);
                 bind();
                 drawPasses();
+                for (const Rect &w : written)
+                    snapshotDrawn(r, target.fbo, w);
             }
             i = j;
         }
@@ -1180,6 +1352,8 @@ void main()
     void applyUpload(Renderer &r, const gs_hires::Upload &u)
     {
         Surface &target = surfaceFor(r, u.fbp, u.fbw);
+        snapshotDrawn(r, target.fbo,
+                      FeedbackRect{static_cast<int>(u.x), static_cast<int>(u.y), static_cast<int>(u.x + u.w), static_cast<int>(u.y + u.h)});
         std::vector<uint32_t> pixels(u.rgba.size());
         for (size_t i = 0; i < pixels.size(); ++i)
         {
@@ -1625,9 +1799,10 @@ namespace gs_hires_gl
                     s_last = now;
                     // (Scrapyard: ~20-60 runs a frame of 2-3 primitives, at most 8;
                     // ordering a run's primitives by dependency saves no copy.)
-                    std::fprintf(stderr, "[hires] self-reading primitives %llu, region copies %llu (%llu runs, longest %llu), copies %.1f ms (%s)\n",
+                    std::fprintf(stderr, "[hires] self-reading primitives %llu, groups %llu (copies skipped %llu) (%llu runs, longest %llu), copies %.1f ms (%s)\n",
                                  static_cast<unsigned long long>(r.statFeedbackPrims),
                                  static_cast<unsigned long long>(r.statFeedbackGroups),
+                                 static_cast<unsigned long long>(r.statCopiesSkipped),
                                  static_cast<unsigned long long>(r.statFeedbackRuns),
                                  static_cast<unsigned long long>(r.statFeedbackMaxRun), r.statCopySeconds * 1000.0,
                                  r.copyProgram != 0 ? "drawn" : "blits");
@@ -1645,6 +1820,7 @@ namespace gs_hires_gl
                     r.statPasses = r.statFrames = r.statPrims = r.statRuns = r.statFlipGroups = r.statBufferChanges = 0;
                     r.statPassSeconds = r.statPassMax = 0.0;
                     r.statCopySeconds = 0.0;
+                    r.statCopiesSkipped = 0;
                     r.statWideSeconds = 0.0;
                     r.statWideFlats = r.statWideChecks = 0;
                     r.statFeedbackPrims = r.statFeedbackGroups = 0;
