@@ -1,6 +1,7 @@
 #include "runtime/gs/gs_hires.h"
 
 #include <algorithm>
+#include <chrono>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +10,8 @@
 
 int ps2xResolutionSetting(); // ps2_pad.cpp: controls.txt "resolution"
 bool ps2xSmoothTexturesSetting(); // ps2_pad.cpp: controls.txt "texture_filter"
+
+double ps2xHostSeconds(); // ps2_pad.cpp: seconds since the runner started
 
 namespace gs_hires
 {
@@ -157,6 +160,8 @@ namespace gs_hires
     void Recorder::pushDisplay(uint32_t fbp, uint32_t x, uint32_t y)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_stream->displays.empty() || m_stream->displays.back().beforePrim != m_stream->prims.size())
+            ++m_frames; // a flip may write several display registers: one frame
         m_stream->displays.push_back(Display{m_stream->prims.size(), fbp, x, y});
         m_displays.fetch_add(1u, std::memory_order_relaxed);
     }
@@ -188,13 +193,68 @@ namespace gs_hires
 
     std::unique_ptr<Stream> Recorder::take()
     {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        auto out = std::move(m_stream);
-        m_stream = std::make_unique<Stream>();
-        m_stream->states.reserve(out->states.capacity());
-        m_stream->prims.reserve(out->prims.capacity());
-        m_haveLast = false; // state indices start over in the new stream
+        std::unique_ptr<Stream> out;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            out = std::move(m_stream);
+            m_stream = std::make_unique<Stream>();
+            m_stream->states.reserve(out->states.capacity());
+            m_stream->prims.reserve(out->prims.capacity());
+            m_haveLast = false; // state indices start over in the new stream
+            m_frames = 0;
+            m_lastTake = ps2xHostSeconds();
+            m_windowBusy = true;
+        }
+        m_taken.notify_all();
         return out;
+    }
+
+    void Recorder::passDone()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_windowBusy = false;
+        m_lastTake = ps2xHostSeconds(); // alive: counts from the end of a long pass
+    }
+
+    void Recorder::windowClosed()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_windowClosed = true;
+            m_windowBusy = false;
+        }
+        m_taken.notify_all();
+    }
+
+    void Recorder::waitForWindow()
+    {
+        static const uint32_t s_ahead = []()
+        {
+            const char *text = std::getenv("PS2X_HIRES_AHEAD");
+            return text ? static_cast<uint32_t>(std::max(0, std::atoi(text))) : 1u;
+        }();
+        if (s_ahead == 0u)
+            return;
+        std::unique_lock<std::mutex> lock(m_mutex);
+        const auto caughtUp = [&]()
+        {
+            // Behind by s_ahead frames, and this display change starts another
+            // (primitives follow the last recorded one).
+            return m_frames < s_ahead || m_stream->displays.empty() ||
+                   m_stream->displays.back().beforePrim == m_stream->prims.size();
+        };
+        const auto windowAlive = [&]()
+        {
+            return !m_windowClosed && (m_windowBusy || (m_lastTake >= 0.0 && ps2xHostSeconds() - m_lastTake <= 1.0));
+        };
+        if (caughtUp() || !windowAlive())
+            return;
+        const auto start = std::chrono::steady_clock::now();
+        while (!caughtUp() && windowAlive() && std::chrono::steady_clock::now() - start < std::chrono::seconds(2))
+            m_taken.wait_for(lock, std::chrono::milliseconds(50));
+        m_windowWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - start).count()),
+                                 std::memory_order_relaxed);
     }
 
     Recorder &recorder()

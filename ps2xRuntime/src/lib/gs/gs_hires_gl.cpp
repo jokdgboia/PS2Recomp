@@ -28,6 +28,8 @@
 #include <cstring>
 #include <unordered_map>
 #include <vector>
+#include <thread>
+#include <chrono>
 
 double ps2xHostSeconds(); // ps2_pad.cpp: seconds since the runner started
 bool ps2xWidescreenShown(); // ps2_runtime.cpp: the game draws a 16:9 view, shown at 16:9 now (no movie)
@@ -80,6 +82,7 @@ uniform float uAref;
 uniform int uAlphaPass;      // 0 all, 1 passing the alpha test, 2 failing it
 uniform int uMip;            // mip levels + anisotropic filtering (smooth textures)
 uniform int uAlphaBase;      // alpha from the full-size texture (alpha-tested cut-outs)
+uniform float uZQuant;        // > 0: depth in whole Z-buffer steps, as the GS compares (16-bit Z)
 out vec4 outColor;
 
 vec2 wrapCoord(vec2 c)
@@ -171,6 +174,30 @@ void main()
     if (uAlphaPass == 1 && !pass) discard;
     if (uAlphaPass == 2 && pass) discard;
     outColor = vec4(c.rgb / 255.0, min(a / 128.0, 1.0));
+    // The GS truncates the interpolated Z to whole steps before the test and
+    // the write: a lamp's visibility square and the bulb within one step of
+    // it are equal there (visible), not a hair behind.
+    gl_FragDepth = uZQuant > 0.0 ? floor(gl_FragCoord.z * uZQuant + 0.01) / uZQuant : gl_FragCoord.z;
+}
+)";
+
+    // Region copies for self-reading draws (feedbackRefresh): one triangle over
+    // the whole target, clipped by the scissor to the region, each pixel
+    // fetched from the same place in the source.
+    const char *const kCopyVertexShader = R"(#version 330
+void main()
+{
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+
+    const char *const kCopyFragmentShader = R"(#version 330
+uniform sampler2D uSource;
+out vec4 outColor;
+void main()
+{
+    outColor = texelFetch(uSource, ivec2(gl_FragCoord.xy), 0);
 }
 )";
 
@@ -202,7 +229,7 @@ void main()
         GLuint program = 0, vao = 0, vbo = 0;
         GLint uTarget = -1, uScale = -1, uTexMode = -1, uTexture = -1, uTexSize = -1, uTexDims = -1, uSrcScale = -1,
               uFst = -1, uLinear = -1, uWrapU = -1, uWrapV = -1, uTfx = -1, uTcc = -1, uIip = -1, uFog = -1,
-              uFogColor = -1, uAtst = -1, uAref = -1, uAlphaPass = -1, uMip = -1, uAlphaBase = -1;
+              uFogColor = -1, uAtst = -1, uAref = -1, uAlphaPass = -1, uMip = -1, uAlphaBase = -1, uZQuant = -1;
         float maxAniso = 1.0f; // 1: anisotropic filtering unavailable
         std::unordered_map<uint32_t, Surface> surfaces;
         struct CachedTexture
@@ -237,6 +264,20 @@ void main()
         GLuint uploadTexture = 0, uploadFbo = 0;
         GLuint feedbackTexture = 0, feedbackFbo = 0;
         GLsizei feedbackW = 0, feedbackH = 0;
+        GLuint copyProgram = 0, copyVao = 0; // region copies by drawing (0: blits)
+        GLint copySource = -1;
+        double statCopySeconds = 0.0;        // CPU time in region copies (PS2X_HIRES_STATS)
+        double statWideSeconds = 0.0;        // CPU time in widenFlatDraws
+        double statPassSeconds = 0.0, statPassMax = 0.0; // whole update() passes
+        uint64_t statPasses = 0, statFrames = 0, statPrims = 0, statRuns = 0, statFlipGroups = 0, statBufferChanges = 0;
+        // GPU time of the replays (PS2X_HIRES_STATS): a few timer queries in turn.
+        GLuint gpuQueries[4] = {0, 0, 0, 0};
+        bool gpuQueryBusy[4] = {false, false, false, false};
+        int gpuQueryNext = 0;
+        double statGpuMs = 0.0, statGpuMaxMs = 0.0;
+        uint64_t statGpuPasses = 0;
+        uint32_t statLastFbp = 0xFFFFFFFFu;
+        uint64_t statWideFlats = 0, statWideChecks = 0;
         uint64_t unsupportedBlends = 0;
         bool haveDisplay = false;
         uint32_t displayFbp = 0, displayX = 0, displayY = 0;
@@ -288,12 +329,36 @@ void main()
         y1 = std::clamp(y1, 0, static_cast<int>(s.height));
         if (x1 <= x0 || y1 <= y0)
             return;
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, s.fbo);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, r.feedbackFbo);
-        glDisable(GL_SCISSOR_TEST);
+        const double start = ps2xHostSeconds();
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-        glBlitFramebuffer(x0 * sc, y0 * sc, x1 * sc, y1 * sc, x0 * sc, y0 * sc, x1 * sc, y1 * sc, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        if (r.copyProgram != 0)
+        {
+            // Drawn: the feedback texture has the target's size, so each pixel
+            // copies the one at the same place. The caller sets the program,
+            // scissor and blending again (bind() and drawRun's restore).
+            glBindFramebuffer(GL_FRAMEBUFFER, r.feedbackFbo);
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(x0 * sc, y0 * sc, (x1 - x0) * sc, (y1 - y0) * sc);
+            glDisable(GL_BLEND);
+            glDisable(GL_DEPTH_TEST);
+            glUseProgram(r.copyProgram);
+            glUniform1i(r.copySource, 0);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, s.color);
+            glBindVertexArray(r.copyVao);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
+        else
+        {
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, s.fbo);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, r.feedbackFbo);
+            glDisable(GL_SCISSOR_TEST);
+            glBlitFramebuffer(x0 * sc, y0 * sc, x1 * sc, y1 * sc, x0 * sc, y0 * sc, x1 * sc, y1 * sc, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        }
         ++g_updateStats.regionCopies;
+        const double seconds = ps2xHostSeconds() - start;
+        r.statCopySeconds += seconds;
+        g_updateStats.copyMs += seconds * 1000.0;
     }
 
     GLuint compile(GLenum kind, const char *source)
@@ -357,6 +422,7 @@ void main()
         r.uAlphaPass = loc("uAlphaPass");
         r.uMip = loc("uMip");
         r.uAlphaBase = loc("uAlphaBase");
+        r.uZQuant = loc("uZQuant");
         {
             while (glGetError() != GL_NO_ERROR)
             {
@@ -382,6 +448,36 @@ void main()
 
         glGenTextures(1, &r.uploadTexture);
         glGenFramebuffers(1, &r.uploadFbo);
+
+        // Region copies by drawing: on macOS every glBlitFramebuffer commits the
+        // command buffer and waits until it is submitted (hundreds a frame where
+        // many lamps shine). PS2X_HIRES_COPY=blit keeps the blits.
+        if (const char *text = std::getenv("PS2X_HIRES_COPY"); !(text && std::strcmp(text, "blit") == 0))
+        {
+            const GLuint cvs = compile(GL_VERTEX_SHADER, kCopyVertexShader);
+            const GLuint cfs = compile(GL_FRAGMENT_SHADER, kCopyFragmentShader);
+            if (cvs && cfs)
+            {
+                const GLuint program = glCreateProgram();
+                glAttachShader(program, cvs);
+                glAttachShader(program, cfs);
+                glLinkProgram(program);
+                GLint linked = 0;
+                glGetProgramiv(program, GL_LINK_STATUS, &linked);
+                if (linked)
+                {
+                    r.copyProgram = program;
+                    r.copySource = glGetUniformLocation(program, "uSource");
+                    glGenVertexArrays(1, &r.copyVao);
+                }
+                else
+                    glDeleteProgram(program);
+            }
+            if (cvs)
+                glDeleteShader(cvs);
+            if (cfs)
+                glDeleteShader(cfs);
+        }
         std::fprintf(stderr, "[hires] GPU redraw at %dx; smooth textures %s (anisotropic up to %.0fx)\n", gs_hires::scale(),
                      gs_hires::smoothTextures() ? "on" : "off", r.maxAniso);
         return true;
@@ -881,6 +977,15 @@ void main()
         static const GLenum kDepthFunc[4] = {GL_NEVER, GL_ALWAYS, GL_GEQUAL, GL_GREATER};
         glDepthFunc(zte ? kDepthFunc[ztst] : GL_ALWAYS);
         const bool zWrite = !ctx.zbuf.zmask && !(zte && ztst == 0u);
+        {
+            static const bool s_zQuant = []()
+            {
+                const char *text = std::getenv("PS2X_HIRES_ZQUANT"); // 0: compare exact depths (as before)
+                return !(text && text[0] == '0');
+            }();
+            const bool z16 = (ctx.zbuf.psm & 0x0Fu) >= 2u;
+            glUniform1f(r.uZQuant, s_zQuant && z16 ? 65535.0f : 0.0f);
+        }
         const uint32_t fbmsk = ctx.frame.fbmsk;
         const bool rgb24 = ctx.frame.psm == GS_PSM_CT24;
         const GLboolean writeR = (fbmsk & 0xFFu) != 0xFFu, writeG = (fbmsk & 0xFF00u) != 0xFF00u,
@@ -978,6 +1083,16 @@ void main()
             glEnable(GL_SCISSOR_TEST);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, textureId);
+            if (r.copyProgram != 0)
+            {
+                // The drawn copy changed these.
+                glScissor(static_cast<GLint>(ctx.scissor.x0 * target.scale), static_cast<GLint>(ctx.scissor.y0 * target.scale),
+                          static_cast<GLsizei>((ctx.scissor.x1 - ctx.scissor.x0 + 1u) * target.scale),
+                          static_cast<GLsizei>((ctx.scissor.y1 - ctx.scissor.y0 + 1u) * target.scale));
+                glEnable(GL_DEPTH_TEST);
+                setBlend(ctx.alpha, d.prim.abe);
+                glUseProgram(r.program);
+            }
         };
         using Rect = FeedbackRect;
         const auto readRect = [&](const gs_hires::Prim &p)
@@ -1276,6 +1391,7 @@ namespace
         struct Flat
         {
             size_t prim;
+            size_t frame;     // display changes before it in this stream: elements group within a frame
             uint32_t fbp;
             bool hud;
             bool underItself; // reads the pixels under itself
@@ -1284,8 +1400,11 @@ namespace
             size_t group;
         };
         std::vector<Flat> flats;
+        size_t frame = 0;
         for (size_t i = 0; i < n; ++i)
         {
+            while (frame < stream.displays.size() && stream.displays[frame].beforePrim <= i)
+                ++frame;
             const gs_hires::Prim &p = stream.prims[i];
             if (p.count < 2u || p.type == GS_PRIM_POINT)
                 continue;
@@ -1324,14 +1443,17 @@ namespace
                 if (!underItself)
                     continue; // a copy from elsewhere in the buffer
             }
-            flats.push_back({i, fbp, hud, underItself, width, x0, x1, y0, y1, flats.size()});
+            flats.push_back({i, frame, fbp, hud, underItself, width, x0, x1, y0, y1, flats.size()});
         }
         if (flats.empty())
             return;
 
-        // Elements: draws into the same buffer whose boxes touch (within a couple
-        // of pixels across, a few up and down: a slider's - and + just above its
-        // bar, lines of a list) form one group (swept in x order).
+        // Elements: draws of one frame into the same buffer whose boxes touch
+        // (within a couple of pixels across, a few up and down: a slider's - and
+        // + just above its bar, lines of a list) form one group (swept in x
+        // order, frame by frame: a window pass behind by many frames compared
+        // every frame's pieces with every other's, which grew with the square of
+        // the backlog until the picture froze).
         const auto root = [&](size_t a)
         {
             while (flats[a].group != a)
@@ -1339,26 +1461,57 @@ namespace
             return a;
         };
         constexpr float kTouch = 2.0f, kTouchY = 10.0f;
-        std::vector<size_t> order(flats.size());
-        for (size_t a = 0; a < order.size(); ++a)
-            order[a] = a;
-        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return flats[a].x0 < flats[b].x0; });
+        const auto touch = [&](const Flat &A, const Flat &B)
+        {
+            return A.frame == B.frame && A.fbp == B.fbp && B.x0 - kTouch <= A.x1 && A.x0 - kTouch <= B.x1 &&
+                   A.y0 - kTouchY <= B.y1 && B.y0 - kTouchY <= A.y1;
+        };
+        const auto join = [&](size_t a, size_t b)
+        {
+            const size_t ra = root(a), rb = root(b);
+            if (ra != rb)
+                flats[rb].group = ra;
+        };
+        r.statWideFlats += flats.size();
+        // The scene: each glow on its own (its own visibility box), the two
+        // triangles of a quad together, letters (the camcorder's text: small
+        // pieces of one state) together. Those are drawn one after the other,
+        // so only neighbours in drawing order are compared (linear, however
+        // many glows or particles a frame has).
+        size_t previousScene = SIZE_MAX;
+        for (size_t a = 0; a < flats.size(); ++a)
+        {
+            if (flats[a].hud)
+                continue;
+            if (previousScene != SIZE_MAX)
+            {
+                ++r.statWideChecks;
+                const Flat &A = flats[previousScene], &B = flats[a];
+                if (touch(A, B) &&
+                    (sameQuad(stream.prims[A.prim], stream.prims[B.prim]) ||
+                     (stream.prims[A.prim].state == stream.prims[B.prim].state && A.x1 - A.x0 < 24.0f && B.x1 - B.x0 < 24.0f)))
+                    join(previousScene, a);
+            }
+            previousScene = a;
+        }
+        // The HUD: every pair of a frame whose boxes touch, swept in x order.
+        std::vector<size_t> order;
+        for (size_t a = 0; a < flats.size(); ++a)
+            if (flats[a].hud)
+                order.push_back(a);
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b)
+                  { return flats[a].frame != flats[b].frame ? flats[a].frame < flats[b].frame : flats[a].x0 < flats[b].x0; });
         for (size_t oa = 0; oa < order.size(); ++oa)
         {
             const Flat &A = flats[order[oa]];
             for (size_t ob = oa + 1; ob < order.size(); ++ob)
             {
+                ++r.statWideChecks;
                 const Flat &B = flats[order[ob]];
-                if (B.x0 - kTouch > A.x1)
-                    break; // sorted by x0: no later box reaches A
-                if (A.fbp != B.fbp || A.y0 - kTouchY > B.y1 || B.y0 - kTouchY > A.y1)
-                    continue;
-                if (!A.hud && !sameQuad(stream.prims[A.prim], stream.prims[B.prim]) &&
-                    !(stream.prims[A.prim].state == stream.prims[B.prim].state && A.x1 - A.x0 < 24.0f && B.x1 - B.x0 < 24.0f))
-                    continue; // the scene: each glow on its own (its own visibility box); letters (camcorder text) together
-                const size_t ra = root(order[oa]), rb = root(order[ob]);
-                if (ra != rb)
-                    flats[rb].group = ra;
+                if (B.frame != A.frame || B.x0 - kTouch > A.x1)
+                    break; // sorted by frame, then x0: no later box reaches A
+                if (touch(A, B))
+                    join(order[oa], order[ob]);
             }
         }
         struct Box
@@ -1472,11 +1625,28 @@ namespace gs_hires_gl
                     s_last = now;
                     // (Scrapyard: ~20-60 runs a frame of 2-3 primitives, at most 8;
                     // ordering a run's primitives by dependency saves no copy.)
-                    std::fprintf(stderr, "[hires] self-reading primitives %llu, region copies %llu (%llu runs, longest %llu)\n",
+                    std::fprintf(stderr, "[hires] self-reading primitives %llu, region copies %llu (%llu runs, longest %llu), copies %.1f ms (%s)\n",
                                  static_cast<unsigned long long>(r.statFeedbackPrims),
                                  static_cast<unsigned long long>(r.statFeedbackGroups),
                                  static_cast<unsigned long long>(r.statFeedbackRuns),
-                                 static_cast<unsigned long long>(r.statFeedbackMaxRun));
+                                 static_cast<unsigned long long>(r.statFeedbackMaxRun), r.statCopySeconds * 1000.0,
+                                 r.copyProgram != 0 ? "drawn" : "blits");
+                    std::fprintf(stderr, "[hires] widescreen: %.1f ms, %llu flat pieces, %llu pair checks\n", r.statWideSeconds * 1000.0,
+                                 static_cast<unsigned long long>(r.statWideFlats), static_cast<unsigned long long>(r.statWideChecks));
+                    std::fprintf(stderr, "[hires] redraw: %llu passes, %llu display changes (%llu at new primitives, %llu new buffers), %llu prims in %llu draws, %.1f ms (longest pass %.1f ms)\n",
+                                 static_cast<unsigned long long>(r.statPasses), static_cast<unsigned long long>(r.statFrames),
+                                 static_cast<unsigned long long>(r.statFlipGroups), static_cast<unsigned long long>(r.statBufferChanges),
+                                 static_cast<unsigned long long>(r.statPrims), static_cast<unsigned long long>(r.statRuns),
+                                 r.statPassSeconds * 1000.0, r.statPassMax * 1000.0);
+                    std::fprintf(stderr, "[hires] gpu: %.1f ms over %llu timed passes (longest %.1f ms)\n", r.statGpuMs,
+                                 static_cast<unsigned long long>(r.statGpuPasses), r.statGpuMaxMs);
+                    r.statGpuMs = r.statGpuMaxMs = 0.0;
+                    r.statGpuPasses = 0;
+                    r.statPasses = r.statFrames = r.statPrims = r.statRuns = r.statFlipGroups = r.statBufferChanges = 0;
+                    r.statPassSeconds = r.statPassMax = 0.0;
+                    r.statCopySeconds = 0.0;
+                    r.statWideSeconds = 0.0;
+                    r.statWideFlats = r.statWideChecks = 0;
                     r.statFeedbackPrims = r.statFeedbackGroups = 0;
                     r.statFeedbackRuns = r.statFeedbackMaxRun = 0;
                 }
@@ -1484,8 +1654,31 @@ namespace gs_hires_gl
         std::unique_ptr<gs_hires::Stream> stream = gs_hires::recorder().take();
         if (!stream)
             return true;
+        {
+            // PS2X_HIRES_TEST_DELAY_MS=N (tests): N ms of extra redraw time per
+            // frame in the pass, like a scene the GPU redraw cannot keep up with.
+            static const int s_delayMs = []()
+            {
+                const char *text = std::getenv("PS2X_HIRES_TEST_DELAY_MS");
+                return text ? std::max(0, std::atoi(text)) : 0;
+            }();
+            int frames = 0;
+            for (size_t k = 0; k < stream->displays.size(); ++k)
+                if (k == 0 || stream->displays[k].beforePrim != stream->displays[k - 1].beforePrim)
+                    ++frames;
+            if (s_delayMs > 0 && frames > 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(s_delayMs * frames));
+        }
         if (ps2xWidescreenShown())
+        {
+            const double wideStart = ps2xHostSeconds();
+            const uint64_t piecesBefore = r.statWideFlats;
             widenFlatDraws(r, *stream);
+            const double wideSeconds = ps2xHostSeconds() - wideStart;
+            r.statWideSeconds += wideSeconds;
+            g_updateStats.wideMs = wideSeconds * 1000.0;
+            g_updateStats.widePieces = static_cast<uint32_t>(r.statWideFlats - piecesBefore);
+        }
 
         // Keep the window's GL state as raylib left it.
         GLint viewport[4];
@@ -1508,6 +1701,37 @@ namespace gs_hires_gl
         glGetIntegerv(GL_BLEND_EQUATION_RGB, &blendEqRgb);
         glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &blendEqA);
         glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+
+        static const bool s_gpuTimes = std::getenv("PS2X_HIRES_STATS") != nullptr;
+        int gpuQuery = -1;
+        if (s_gpuTimes)
+        {
+            if (r.gpuQueries[0] == 0)
+                glGenQueries(4, r.gpuQueries);
+            for (int k = 0; k < 4; ++k)
+            {
+                // Collect finished results.
+                if (!r.gpuQueryBusy[k])
+                    continue;
+                GLuint available = 0;
+                glGetQueryObjectuiv(r.gpuQueries[k], GL_QUERY_RESULT_AVAILABLE, &available);
+                if (!available)
+                    continue;
+                GLuint64 ns = 0;
+                glGetQueryObjectui64v(r.gpuQueries[k], GL_QUERY_RESULT, &ns);
+                r.gpuQueryBusy[k] = false;
+                const double ms = static_cast<double>(ns) / 1e6;
+                r.statGpuMs += ms;
+                r.statGpuMaxMs = std::max(r.statGpuMaxMs, ms);
+                ++r.statGpuPasses;
+            }
+            if (!r.gpuQueryBusy[r.gpuQueryNext])
+            {
+                gpuQuery = r.gpuQueryNext;
+                r.gpuQueryNext = (r.gpuQueryNext + 1) % 4;
+                glBeginQuery(GL_TIME_ELAPSED, r.gpuQueries[gpuQuery]);
+            }
+        }
 
         size_t upload = 0, display = 0;
         size_t i = 0;
@@ -1543,12 +1767,44 @@ namespace gs_hires_gl
             const gs_hires::State &st = stream->states[state];
             const uint8_t type = st.draw.prim.type;
             if (type != GS_PRIM_POINT)
+            {
                 drawRun(r, *stream, st, i, j);
+                ++r.statRuns;
+                ++g_updateStats.draws;
+            }
             g_updateStats.prims += static_cast<uint32_t>(j - i);
             i = j;
         }
 
+        if (gpuQuery >= 0)
+        {
+            glEndQuery(GL_TIME_ELAPSED);
+            r.gpuQueryBusy[gpuQuery] = true;
+        }
         dumpIfDue(r, *stream);
+        {
+            const double passSeconds = ps2xHostSeconds() - start;
+            ++r.statPasses;
+            r.statFrames += stream->displays.size();
+            for (size_t k = 0; k < stream->displays.size(); ++k)
+                if (k == 0 || stream->displays[k].beforePrim != stream->displays[k - 1].beforePrim)
+                {
+                    ++r.statFlipGroups;
+                    ++g_updateStats.frames;
+                }
+            {
+                // Display changes with the same buffer as the one before: not a flip.
+                for (const gs_hires::Display &d : stream->displays)
+                {
+                    if (d.fbp != r.statLastFbp)
+                        ++r.statBufferChanges;
+                    r.statLastFbp = d.fbp;
+                }
+            }
+            r.statPrims += n;
+            r.statPassSeconds += passSeconds;
+            r.statPassMax = std::max(r.statPassMax, passSeconds);
+        }
 
         glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(framebuffer));
         glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
@@ -1567,6 +1823,7 @@ namespace gs_hires_gl
         glDepthMask(GL_TRUE);
         glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
         g_updateStats.ms = (ps2xHostSeconds() - start) * 1000.0;
+        gs_hires::recorder().passDone();
         return true;
     }
 
