@@ -80,6 +80,10 @@ else()
         GIT_REPOSITORY "https://github.com/raysan5/raylib.git"
         GIT_TAG "5.5" # we will migrate to 4.2.0 later, trust me it will be better
         GIT_PROGRESS TRUE
+        # Open the window while macOS's display sleeps (GLFW then lists no
+        # monitor): test runs must not wake the display (a TV switches input).
+        PATCH_COMMAND ${CMAKE_COMMAND} -DPATCH=${CMAKE_CURRENT_SOURCE_DIR}/cmake/raylib-no-awake-screen.patch
+                      -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/apply_patch.cmake
     )
     FetchContent_MakeAvailable(raylib)
 

@@ -1,0 +1,33 @@
+diff --git a/src/platforms/rcore_desktop_glfw.c b/src/platforms/rcore_desktop_glfw.c
+index baf2967f..1951f75e 100644
+--- a/src/platforms/rcore_desktop_glfw.c
++++ b/src/platforms/rcore_desktop_glfw.c
+@@ -1522,9 +1522,11 @@ int InitPlatform(void)
+         else
+         {
+             // The monitor for the window-manager-created window can not be determined, so it can not be centered.
+-            glfwTerminate();
+-            TRACELOG(LOG_WARNING, "GLFW: Failed to determine Monitor to center Window");
+-            return -1;
++            // (PS2Recomp) GLFW lists no monitor while macOS's display sleeps: keep the window at its requested
++            // size, uncentered, instead of failing (runs must not wake the display).
++            TRACELOG(LOG_WARNING, "GLFW: Failed to determine Monitor to center Window (display asleep?), keeping it uncentered");
++            CORE.Window.display.width = CORE.Window.screen.width;
++            CORE.Window.display.height = CORE.Window.screen.height;
+         }
+ 
+         if (platform.handle)
+@@ -1607,7 +1609,12 @@ int InitPlatform(void)
+         int monitorY = 0;
+         int monitorWidth = 0;
+         int monitorHeight = 0;
+-        glfwGetMonitorWorkarea(monitor, &monitorX, &monitorY, &monitorWidth, &monitorHeight);
++        if (monitor) glfwGetMonitorWorkarea(monitor, &monitorX, &monitorY, &monitorWidth, &monitorHeight);
++        else
++        {
++            monitorWidth = (int)CORE.Window.render.width;
++            monitorHeight = (int)CORE.Window.render.height;
++        }
+ 
+         // Here CORE.Window.render.width/height should be used instead of CORE.Window.screen.width/height to center the window correctly when the high dpi flag is enabled.
+         int posX = monitorX + (monitorWidth - (int)CORE.Window.render.width)/2;
