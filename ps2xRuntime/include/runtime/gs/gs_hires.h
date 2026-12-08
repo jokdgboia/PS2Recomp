@@ -190,9 +190,11 @@ namespace gs_hires_gl
     // display change): texture id, its size in PS2 pixels, the scale and the
     // display origin. False if there is none yet.
     bool shownTexture(uint32_t &glTexture, uint32_t &width, uint32_t &height, int &scale, uint32_t &originX, uint32_t &originY);
-    // Widescreen: the shown frames have had no 3D world for a while (title card,
-    // loading screen, menu): show them at 4:3 like movies (nothing in them is
-    // narrowed). PS2X_FLAT_SCREEN_FRAMES=N frames (default 30, 0: never).
+    // Widescreen: the shown frames are a 2D screen (a title card, loading screen,
+    // menu: a layout of text or pictures and no 3D world for a few frames): show
+    // them at 4:3 like movies (nothing in them is narrowed). 3D switches back at
+    // once; TV static and black frames keep the mode. PS2X_FLAT_SCREEN_FRAMES=N
+    // frames of layout (default 4, 0: never).
     bool flatScreen();
     // The scaled copy of the frame buffer at FBP (debugging).
     bool frameTexture(uint32_t fbp, uint32_t &glTexture, uint32_t &width, uint32_t &height, int &scale);
