@@ -24,20 +24,20 @@ struct VU1Interpreter::AotState
         uint64_t generation = UINT64_MAX;
         Vu1AotFn fn = nullptr;
         uint32_t pairs = 0u;
-        bool flagless = false; // fn is the block's variant without MAC/status flags
+        bool lean = false; // fn is the block's lean variant (no status flags)
     };
     std::array<Entry, kMaxDecodedPairs> cache{};
 
-    // MAC/status flags: when no instruction in micro memory reads them
-    // (FSEQ/FSAND/FSOR/FMEQ/FMAND/FMOR), nothing can observe them, so blocks
-    // run their variant that leaves them out (values, clip flags, Q/P, stores
-    // and timing are the same). Decided once per micro memory generation;
-    // PS2X_VU1_FLAGS=1 keeps them everywhere.
+    // Status flags: when no instruction in micro memory reads them (FSEQ/FSAND/
+    // FSOR), blocks run their lean variant: no status bits, MAC flags only
+    // where they can be seen; values, clip flags, Q/P, stores, timing and the
+    // MAC flag and entries a block leaves are the same. Decided once per micro
+    // memory generation; PS2X_VU1_FLAGS=1 runs the full blocks everywhere.
     uint64_t flagsGeneration = UINT64_MAX;
-    bool flaglessImage = false;
+    bool leanImage = false;
 
     Vu1AotFn lookup(const uint8_t *code, uint32_t codeSize, uint64_t generation, uint32_t pc, uint32_t &pairs,
-                    bool &flagless);
+                    bool &lean);
 
     // Check mode (PS2X_VU1AOT_CHECK=N: every Nth block runs translated, is
     // undone, runs again in the interpreter, and the two results are compared).
@@ -88,10 +88,9 @@ struct VU1Interpreter::AotState
     static void save(const VU1Interpreter &vu, Snapshot &s);
     static void load(VU1Interpreter &vu, const Snapshot &s);
     // Appends a description of every difference to out; true when equal.
-    // flagless: a block ran without MAC/status flags; those registers, their
-    // pipeline entries and the commit schedule they set are left out (clip
-    // entries are compared).
-    static bool compare(const Snapshot &a, const Snapshot &b, std::string &out, bool flagless = false);
+    // lean: a block ran its lean variant; the status flag and the status bits
+    // of the flag pipeline entries are left out (everything else is compared).
+    static bool compare(const Snapshot &a, const Snapshot &b, std::string &out, bool lean = false);
 };
 
 #endif
