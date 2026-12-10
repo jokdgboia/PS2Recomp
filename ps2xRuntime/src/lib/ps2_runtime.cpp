@@ -42,6 +42,10 @@
 #include <unordered_map>
 #include <sstream>
 
+#if defined(PS2X_PGO_GENERATE)
+extern "C" int __llvm_profile_write_file(void);
+#endif
+
 namespace ps2_stubs
 {
     void resetSifState();
@@ -4392,6 +4396,19 @@ void PS2Runtime::run()
         }
         { // once per window frame: [run:tick], PS2X_WATCH, PS2X_STACKSCAN (not behind the verbose-log switch)
             tick++;
+#if defined(PS2X_PGO_GENERATE)
+            // Profile-guided build, instrumented: write the counts every 10 s
+            // (test runs end with SIGTERM, which skips the write at exit).
+            {
+                static double s_lastProfileWrite = 0.0;
+                const double now = ps2xHostSeconds();
+                if (now - s_lastProfileWrite >= 10.0)
+                {
+                    s_lastProfileWrite = now;
+                    __llvm_profile_write_file();
+                }
+            }
+#endif
             {
                 // PS2X_WATCH=0x549a18,0x549a20: print those guest words on 8 consecutive
                 // host frames every 120 (one sample per 2 s would alias with 2-frame cycles).
