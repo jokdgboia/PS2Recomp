@@ -35,7 +35,39 @@ struct Vu1AotBlockInfo
     uint32_t pairs; // instruction pairs in the block, delay slot included
     uint64_t hash;  // vu1AotHash of the block's pairs * 8 code bytes
     Vu1AotFn fn;
+    // The same block without MAC/status flags (null if it reads them), for
+    // micro memory where no instruction reads them (vu1AotImageReadsMacStatus).
+    Vu1AotFn fnFlagless;
 };
+
+// Lower opcodes that read the MAC or status flag (FSEQ, FSAND, FSOR, FMEQ,
+// FMAND, FMOR). FSSET writes the sticky bits only; clip-flag ops don't count.
+inline bool vu1AotReadsMacStatus(uint32_t lower)
+{
+    switch ((lower >> 25) & 0x7Fu)
+    {
+    case 0x14: case 0x16: case 0x17: case 0x18: case 0x1A: case 0x1B:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Whether any pair in micro memory reads the MAC or status flag (a lower word
+// under an I bit is an immediate, not an instruction). Data that happens to
+// decode as such an instruction only costs the flagless variants.
+inline bool vu1AotImageReadsMacStatus(const uint8_t *code, uint32_t size)
+{
+    for (uint32_t pc = 0; pc + 8u <= size; pc += 8u)
+    {
+        uint32_t lower, upper;
+        std::memcpy(&lower, code + pc, 4);
+        std::memcpy(&upper, code + pc + 4, 4);
+        if ((upper & 0x80000000u) == 0u && vu1AotReadsMacStatus(lower))
+            return true;
+    }
+    return false;
+}
 
 // FNV-1a 64 over the code bytes; tools/vu1_aot.py computes the same value.
 inline uint64_t vu1AotHash(const uint8_t *data, uint32_t size)
@@ -544,6 +576,60 @@ struct Vu1Aot
             sticky |= signFlag;
         }
         return true;
+#endif
+    }
+
+    // Flagless blocks: a result's stored value needs the exact path only for
+    // a denormal lane (the VU flushes it to a signed zero) or an infinite/NaN
+    // one (clamped). Zeros and +-FLT_MAX differ from the exact path in their
+    // flags alone: an underflow rounds toward zero to the exact result's
+    // signed zero, an overflow under round-toward-zero gives FLT_MAX.
+    template <uint8_t Dest>
+    static VU1AOT_INLINE bool plain4(F4 r)
+    {
+#if VU1AOT_NEON
+        const uint32x4_t b = vreinterpretq_u32_f32(r.v);
+        const uint32x4_t exponent = vandq_u32(b, vdupq_n_u32(0x7F800000u));
+        const uint32x4_t magnitude = vandq_u32(b, vdupq_n_u32(0x7FFFFFFFu));
+        const uint32x4_t denormal = vbicq_u32(vceqzq_u32(exponent), vceqzq_u32(magnitude));
+        const uint32x4_t special = vorrq_u32(denormal, vceqq_u32(exponent, vdupq_n_u32(0x7F800000u)));
+        const uint32x4_t dest = {(Dest & 8u) ? 0xFFFFFFFFu : 0u, (Dest & 4u) ? 0xFFFFFFFFu : 0u,
+                                 (Dest & 2u) ? 0xFFFFFFFFu : 0u, (Dest & 1u) ? 0xFFFFFFFFu : 0u};
+        return vmaxvq_u32(vandq_u32(special, dest)) == 0u;
+#else
+        for (uint32_t c = 0; c < 4u; ++c)
+        {
+            if ((Dest & (8u >> c)) == 0u)
+                continue;
+            const uint32_t b = bits(r.v[c]);
+            const uint32_t exponent = b & 0x7F800000u;
+            if ((exponent == 0u && (b & 0x7FFFFFFFu) != 0u) || exponent == 0x7F800000u)
+                return false;
+        }
+        return true;
+#endif
+    }
+
+    // sticky4's test without the sticky bits: every Dest lane's product is
+    // zero or inside [FLT_MIN, FLT_MAX) by its exponents (else the exact path,
+    // as in the flagged blocks).
+    template <uint8_t Dest>
+    static VU1AOT_INLINE bool prodRange4(F4 left, F4 right)
+    {
+#if VU1AOT_NEON
+        const uint32x4_t lb = vreinterpretq_u32_f32(left.v);
+        const uint32x4_t rb = vreinterpretq_u32_f32(right.v);
+        const int32x4_t le = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(lb, 23), vdupq_n_u32(0xFFu)));
+        const int32x4_t re = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(rb, 23), vdupq_n_u32(0xFFu)));
+        const uint32x4_t zero = vorrq_u32(vceqzq_s32(le), vceqzq_s32(re));
+        const int32x4_t sum = vsubq_s32(vaddq_s32(le, re), vdupq_n_s32(254));
+        const uint32x4_t inRange = vandq_u32(vcgeq_s32(sum, vdupq_n_s32(-126)), vcleq_s32(sum, vdupq_n_s32(125)));
+        const uint32x4_t dest = {(Dest & 8u) ? 0xFFFFFFFFu : 0u, (Dest & 4u) ? 0xFFFFFFFFu : 0u,
+                                 (Dest & 2u) ? 0xFFFFFFFFu : 0u, (Dest & 1u) ? 0xFFFFFFFFu : 0u};
+        return vminvq_u32(vorrq_u32(vorrq_u32(zero, inRange), vmvnq_u32(dest))) != 0u;
+#else
+        uint32_t sticky = 0u;
+        return sticky4<Dest>(left, right, sticky);
 #endif
     }
 

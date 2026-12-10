@@ -24,10 +24,20 @@ struct VU1Interpreter::AotState
         uint64_t generation = UINT64_MAX;
         Vu1AotFn fn = nullptr;
         uint32_t pairs = 0u;
+        bool flagless = false; // fn is the block's variant without MAC/status flags
     };
     std::array<Entry, kMaxDecodedPairs> cache{};
 
-    Vu1AotFn lookup(const uint8_t *code, uint32_t codeSize, uint64_t generation, uint32_t pc, uint32_t &pairs);
+    // MAC/status flags: when no instruction in micro memory reads them
+    // (FSEQ/FSAND/FSOR/FMEQ/FMAND/FMOR), nothing can observe them, so blocks
+    // run their variant that leaves them out (values, clip flags, Q/P, stores
+    // and timing are the same). Decided once per micro memory generation;
+    // PS2X_VU1_FLAGS=1 keeps them everywhere.
+    uint64_t flagsGeneration = UINT64_MAX;
+    bool flaglessImage = false;
+
+    Vu1AotFn lookup(const uint8_t *code, uint32_t codeSize, uint64_t generation, uint32_t pc, uint32_t &pairs,
+                    bool &flagless);
 
     // Check mode (PS2X_VU1AOT_CHECK=N: every Nth block runs translated, is
     // undone, runs again in the interpreter, and the two results are compared).
@@ -78,7 +88,10 @@ struct VU1Interpreter::AotState
     static void save(const VU1Interpreter &vu, Snapshot &s);
     static void load(VU1Interpreter &vu, const Snapshot &s);
     // Appends a description of every difference to out; true when equal.
-    static bool compare(const Snapshot &a, const Snapshot &b, std::string &out);
+    // flagless: a block ran without MAC/status flags; those registers, their
+    // pipeline entries and the commit schedule they set are left out (clip
+    // entries are compared).
+    static bool compare(const Snapshot &a, const Snapshot &b, std::string &out, bool flagless = false);
 };
 
 #endif

@@ -11,7 +11,7 @@ option(PS2X_ENABLE_RUNNER_PCH "Precompile the heavy runtime headers for ps2Entry
 option(PS2X_ENABLE_SCCACHE "Use sccache as compiler launcher when available" ON)
 
 option(PS2X_ENABLE_RUNTIME_LOGS "Enable PS2 runtime logs" ON)
-option(PS2X_ENABLE_AGRESSIVE_LOGS "Enable very verbose/agressive PS2 runtime logs" ON)
+option(PS2X_ENABLE_AGRESSIVE_LOGS "Enable very verbose/agressive PS2 runtime logs (debug counters in hot paths: off for play)" OFF)
 option(PS2X_ENABLE_IOP_RPC_TRACE "Log unhandled IOP/SIF RPC trace suggestions" ON)
 option(PS2X_STRICT_RETURN_DIAGNOSTICS "Route generated JR $ra returns through runtime branch diagnostics" OFF)
 option(PS2X_SHOW_WINDOWS_CONSOLE "Show a console window for ps2EntryRunner on Windows release builds" ON)
@@ -427,6 +427,35 @@ if(PS2X_ENABLE_AGRESSIVE_LOGS)
     )
 endif()
 
+# Performance build options.
+# PS2X_TARGET_CPU: compile for one CPU (-mcpu), e.g. apple-m4; empty: the
+# compiler's default arm64 target (runs on every Apple silicon Mac).
+# PS2X_PGO: profile-guided optimisation. "generate": an instrumented build that
+# writes LLVM_PROFILE_FILE as it runs (put %c in the name for continuous mode:
+# the counts survive the game being stopped); merge the files with
+# `xcrun llvm-profdata merge -o x.profdata *.profraw`. "use": optimise with
+# PS2X_PGO_PROFILE (a merged .profdata). Empty: off.
+set(PS2X_TARGET_CPU "" CACHE STRING "Compile for this CPU (-mcpu), e.g. apple-m4; empty for the default target")
+set(PS2X_PGO "" CACHE STRING "Profile-guided optimisation: generate, use or empty")
+set(PS2X_PGO_PROFILE "" CACHE FILEPATH "Merged profile (.profdata) for PS2X_PGO=use")
+function(ps2x_apply_perf_options target)
+    if(PS2X_TARGET_CPU AND NOT MSVC)
+        target_compile_options(${target} PRIVATE -mcpu=${PS2X_TARGET_CPU})
+    endif()
+    if(PS2X_PGO STREQUAL "generate")
+        target_compile_options(${target} PRIVATE -fprofile-instr-generate)
+        target_link_options(${target} PRIVATE -fprofile-instr-generate)
+    elseif(PS2X_PGO STREQUAL "use")
+        if(NOT EXISTS "${PS2X_PGO_PROFILE}")
+            message(FATAL_ERROR "PS2X_PGO=use needs PS2X_PGO_PROFILE (a merged .profdata)")
+        endif()
+        target_compile_options(${target} PRIVATE "-fprofile-instr-use=${PS2X_PGO_PROFILE}"
+                               -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-profile-instr-missing)
+        target_link_options(${target} PRIVATE "-fprofile-instr-use=${PS2X_PGO_PROFILE}")
+    endif()
+endfunction()
+ps2x_apply_perf_options(ps2_runtime)
+
 # Every guest function's enter/exit, flushed to ps2_log.txt: hundreds of MB a
 # minute once a game is running, and slow. Separate from the logs above.
 option(PS2X_ENABLE_FUNCTION_TRACE "Trace every recompiled function call to ps2_log.txt" OFF)
@@ -594,6 +623,11 @@ endif()
 if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
     EnableFastReleaseMode(ps2_runtime)
     EnableFastReleaseMode(ps2EntryRunner)
+endif()
+if(TARGET ps2EntryRunner)
+    ps2x_apply_perf_options(ps2EntryRunner)
+endif()
+if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
 
     if(WIN32 AND NOT PS2X_SHOW_WINDOWS_CONSOLE)
         if(MSVC)
