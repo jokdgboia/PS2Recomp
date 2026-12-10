@@ -2377,7 +2377,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     // Check mode: run the block translated (GIF output held back, stores
     // logged), undo it, run the same pairs in the interpreter, compare, and
     // keep the interpreter's result.
-    const auto checkedBlock = [&](Vu1AotFn fn, uint32_t blockPairs) -> uint32_t
+    const auto checkedBlock = [&](Vu1AotFn fn, uint32_t blockPairs, bool flagless) -> uint32_t
     {
         static AotState::Snapshot pre, afterAot, afterInterp;
         static std::vector<AotState::StoreUndo> logAot, logInterp;
@@ -2425,7 +2425,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         AotState::save(*this, afterInterp);
 
         std::string diff;
-        AotState::compare(afterAot, afterInterp, diff);
+        AotState::compare(afterAot, afterInterp, diff, flagless);
         if (aotStatus != interpStatus)
             diff += aotStatus == Vu1Aot::kEnded ? " status=ended/continue" : " status=continue/ended";
         if (step == kStepStop)
@@ -2485,7 +2485,8 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         if (aot && !m_state.branchPending && !m_state.ebit && !m_state.haltAfterDelaySlot && (m_state.pc & 7u) == 0u)
         {
             uint32_t blockPairs = 0u;
-            if (const Vu1AotFn fn = aot->lookup(vuCode, codeSize, codeGeneration, m_state.pc, blockPairs))
+            bool blockFlagless = false;
+            if (const Vu1AotFn fn = aot->lookup(vuCode, codeSize, codeGeneration, m_state.pc, blockPairs, blockFlagless))
             {
                 if (m_cycle >= m_nextCommitCycle)
                     commitReadyPipelines();
@@ -2494,7 +2495,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
                 if (checkEvery != 0u && ++s_checkCounter >= checkEvery)
                 {
                     s_checkCounter = 0u;
-                    status = checkedBlock(fn, blockPairs);
+                    status = checkedBlock(fn, blockPairs, blockFlagless);
                 }
                 else
                     status = fn(*this);

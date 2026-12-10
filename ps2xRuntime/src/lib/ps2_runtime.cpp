@@ -4390,7 +4390,7 @@ void PS2Runtime::run()
                 }
             }
         }
-        PS2_IF_AGRESSIVE_LOGS({
+        { // once per window frame: [run:tick], PS2X_WATCH, PS2X_STACKSCAN (not behind the verbose-log switch)
             tick++;
             {
                 // PS2X_WATCH=0x549a18,0x549a20: print those guest words on 8 consecutive
@@ -4585,7 +4585,7 @@ void PS2Runtime::run()
                                                << std::endl);
 
             }
-        });
+        }
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
         // Window loop phases, for [slowloop] (a pass over 50 ms: a visible stall).

@@ -10,6 +10,7 @@ double ps2xHostSeconds();
 bool ps2Path3TraceActive();
 extern uint64_t g_vif1ProgramStarts;
 #include <cstring>
+#include <vector>
 #include <iterator>
 
 enum VIFCmd : uint8_t
@@ -363,6 +364,125 @@ void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
 
 // Host time spent in VIF1 processing (VU1 microprograms included), outermost calls.
 std::atomic<uint64_t> g_vif1Ns{0};
+
+namespace
+{
+    // PS2X_VIF_UNPACK_CHECK=1: every unpack the fast path could take also
+    // runs the general loop, and the two results are compared (16 KB).
+    bool vifUnpackCheck()
+    {
+        static const bool on = std::getenv("PS2X_VIF_UNPACK_CHECK") != nullptr;
+        return on;
+    }
+    bool vifConstDiag()
+    {
+        static const bool on = std::getenv("PS2X_VIFCONST") != nullptr;
+        return on;
+    }
+
+    // One component of an unpacked vector: 32 bits as they are, 16 and 8 bits
+    // sign- or zero-extended (the general loop's extend16 / extend8).
+    template <uint32_t VL, bool Zero>
+    inline uint32_t unpackComponent(const uint8_t *s, uint32_t c)
+    {
+        if constexpr (VL == 0u)
+        {
+            uint32_t v;
+            std::memcpy(&v, s + c * 4u, 4);
+            return v;
+        }
+        else if constexpr (VL == 1u)
+        {
+            uint16_t raw;
+            std::memcpy(&raw, s + c * 2u, 2);
+            return Zero ? static_cast<uint32_t>(raw) : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw)));
+        }
+        else
+        {
+            const uint8_t raw = s[c];
+            return Zero ? static_cast<uint32_t>(raw) : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(raw)));
+        }
+    }
+
+    // UNPACK without MASK, with MODE 0 (plain write) and a source vector for
+    // every write (CL >= WL): the words the general loop in processVIF1Data
+    // writes, one tight loop per format. S broadcasts; V2/V3 leave the lanes
+    // past their components as they were; V4-5 splits 5/5/5/1 bits.
+    template <uint32_t VL, uint32_t N, bool Zero>
+    void unpackPlainLoop(uint8_t *vu, const uint8_t *src, uint32_t count, uint32_t vuAddr, uint32_t cl, uint32_t wl)
+    {
+        constexpr uint32_t bytes = VL == 0u ? N * 4u : VL == 1u ? N * 2u : VL == 2u ? N : 2u;
+        for (uint32_t w = 0; w < count; ++w)
+        {
+            const uint32_t destVec = (cl == wl ? vuAddr + w : vuAddr + (w / wl) * cl + (w % wl)) & 0x3FFu;
+            uint8_t *dst = vu + destVec * 16u;
+            const uint8_t *s = src + w * bytes;
+            if constexpr (VL == 0u && N == 4u)
+            {
+                std::memcpy(dst, s, 16);
+            }
+            else
+            {
+                uint32_t lanes[4];
+                std::memcpy(lanes, dst, 16);
+                if constexpr (VL == 3u)
+                {
+                    uint16_t packed;
+                    std::memcpy(&packed, s, 2);
+                    lanes[0] = packed & 0x1Fu;
+                    lanes[1] = (packed >> 5) & 0x1Fu;
+                    lanes[2] = (packed >> 10) & 0x1Fu;
+                    lanes[3] = (packed >> 15) & 0x01u;
+                }
+                else if constexpr (N == 1u)
+                {
+                    const uint32_t v = unpackComponent<VL, Zero>(s, 0u);
+                    lanes[0] = lanes[1] = lanes[2] = lanes[3] = v;
+                }
+                else
+                {
+                    for (uint32_t c = 0; c < N; ++c)
+                        lanes[c] = unpackComponent<VL, Zero>(s, c);
+                }
+                std::memcpy(dst, lanes, 16);
+            }
+        }
+    }
+
+    template <uint32_t VL, bool Zero>
+    void unpackPlainN(uint8_t *vu, const uint8_t *src, uint32_t count, uint32_t vuAddr, uint32_t cl, uint32_t wl, uint32_t vn)
+    {
+        switch (vn)
+        {
+        case 0: unpackPlainLoop<VL, 1u, Zero>(vu, src, count, vuAddr, cl, wl); break;
+        case 1: unpackPlainLoop<VL, 2u, Zero>(vu, src, count, vuAddr, cl, wl); break;
+        case 2: unpackPlainLoop<VL, 3u, Zero>(vu, src, count, vuAddr, cl, wl); break;
+        default: unpackPlainLoop<VL, 4u, Zero>(vu, src, count, vuAddr, cl, wl); break;
+        }
+    }
+
+    void unpackPlain(uint8_t *vu, const uint8_t *src, uint32_t count, uint32_t vuAddr, uint32_t cl, uint32_t wl,
+                     uint32_t vn, uint32_t vl, bool zeroExtend)
+    {
+        switch (vl)
+        {
+        case 0: unpackPlainN<0u, false>(vu, src, count, vuAddr, cl, wl, vn); break;
+        case 1:
+            if (zeroExtend)
+                unpackPlainN<1u, true>(vu, src, count, vuAddr, cl, wl, vn);
+            else
+                unpackPlainN<1u, false>(vu, src, count, vuAddr, cl, wl, vn);
+            break;
+        case 2:
+            if (zeroExtend)
+                unpackPlainN<2u, true>(vu, src, count, vuAddr, cl, wl, vn);
+            else
+                unpackPlainN<2u, false>(vu, src, count, vuAddr, cl, wl, vn);
+            break;
+        default: unpackPlainLoop<3u, 4u, false>(vu, src, count, vuAddr, cl, wl); break; // V4-5 only (vn == 3)
+        }
+    }
+}
 
 void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 {
@@ -803,9 +923,24 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 
             if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
             {
+                // The common case (no MASK, MODE 0, a source vector for every
+                // write, a decoded format) goes through unpackPlain; the loop
+                // below handles everything else. Check mode runs both.
+                const bool plain = !maskEnable && (vif1_regs.mode & 3u) == 0u && cl >= wl && (vl != 3u || vn == 3u) &&
+                                   !vifConstDiag();
+                const bool check = plain && vifUnpackCheck();
+                static std::vector<uint8_t> s_unpackExpected;
+                if (plain && !check)
+                    unpackPlain(m_vu1Data, data + pos, writeVectorCount, vuAddr, cl, wl, vn, vl, zeroExtend);
+                if (check)
+                {
+                    s_unpackExpected.assign(m_vu1Data, m_vu1Data + PS2_VU1_DATA_SIZE);
+                    unpackPlain(s_unpackExpected.data(), data + pos, writeVectorCount, vuAddr, cl, wl, vn, vl, zeroExtend);
+                }
+                const bool generalLoop = !plain || check;
                 const uint8_t *srcBase = data + pos;
                 uint32_t srcIndex = 0u;
-                for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)
+                for (uint32_t writeIndex = 0; generalLoop && writeIndex < writeVectorCount; ++writeIndex)
                 {
                     const uint32_t cyclePos = writeIndex % wl;
                     const bool sourceAvailable = (cl >= wl) || (cyclePos < cl);
@@ -1024,6 +1159,23 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                         }
                     }
                     std::memcpy(m_vu1Data + destOff, lanes, sizeof(lanes));
+                }
+                if (check)
+                {
+                    static uint64_t s_checked = 0u, s_bad = 0u;
+                    ++s_checked;
+                    if (std::memcmp(s_unpackExpected.data(), m_vu1Data, PS2_VU1_DATA_SIZE) != 0)
+                    {
+                        ++s_bad;
+                        uint32_t first = 0u;
+                        while (first < PS2_VU1_DATA_SIZE && s_unpackExpected[first] == m_vu1Data[first])
+                            ++first;
+                        std::fprintf(stderr, "[vif1:unpack-check] MISMATCH vn=%u vl=%u z=%u num=%u cl=%u wl=%u addr=0x%03x first byte 0x%04x\n",
+                                     vn, vl, zeroExtend ? 1u : 0u, writeVectorCount, cl, wl, vuAddr, first);
+                    }
+                    if ((s_checked & 0xFFFFu) == 0u)
+                        std::fprintf(stderr, "[vif1:unpack-check] %llu unpacks checked, %llu mismatches\n",
+                                     static_cast<unsigned long long>(s_checked), static_cast<unsigned long long>(s_bad));
                 }
             }
             pos += totalBytes;
