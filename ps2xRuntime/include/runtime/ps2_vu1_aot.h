@@ -35,35 +35,37 @@ struct Vu1AotBlockInfo
     uint32_t pairs; // instruction pairs in the block, delay slot included
     uint64_t hash;  // vu1AotHash of the block's pairs * 8 code bytes
     Vu1AotFn fn;
-    // The same block without MAC/status flags (null if it reads them), for
-    // micro memory where no instruction reads them (vu1AotImageReadsMacStatus).
-    Vu1AotFn fnFlagless;
+    // The same block without status flags and with MAC flags only where an
+    // FMEQ/FMAND/FMOR or the next block can see them (null if the block reads
+    // the status flag), for micro memory where nothing reads the status flag
+    // (vu1AotImageReadsStatus; tools/vu1_aot.py, "Lean variants").
+    Vu1AotFn fnLean;
 };
 
-// Lower opcodes that read the MAC or status flag (FSEQ, FSAND, FSOR, FMEQ,
-// FMAND, FMOR). FSSET writes the sticky bits only; clip-flag ops don't count.
-inline bool vu1AotReadsMacStatus(uint32_t lower)
+// Lower opcodes that read the status flag (FSEQ, FSAND, FSOR). FSSET writes
+// its sticky bits only.
+inline bool vu1AotReadsStatus(uint32_t lower)
 {
     switch ((lower >> 25) & 0x7Fu)
     {
-    case 0x14: case 0x16: case 0x17: case 0x18: case 0x1A: case 0x1B:
+    case 0x14: case 0x16: case 0x17:
         return true;
     default:
         return false;
     }
 }
 
-// Whether any pair in micro memory reads the MAC or status flag (a lower word
-// under an I bit is an immediate, not an instruction). Data that happens to
-// decode as such an instruction only costs the flagless variants.
-inline bool vu1AotImageReadsMacStatus(const uint8_t *code, uint32_t size)
+// Whether any pair in micro memory reads the status flag (a lower word under
+// an I bit is an immediate, not an instruction). Data that happens to decode
+// as such an instruction only costs the lean variants.
+inline bool vu1AotImageReadsStatus(const uint8_t *code, uint32_t size)
 {
     for (uint32_t pc = 0; pc + 8u <= size; pc += 8u)
     {
         uint32_t lower, upper;
         std::memcpy(&lower, code + pc, 4);
         std::memcpy(&upper, code + pc + 4, 4);
-        if ((upper & 0x80000000u) == 0u && vu1AotReadsMacStatus(lower))
+        if ((upper & 0x80000000u) == 0u && vu1AotReadsStatus(lower))
             return true;
     }
     return false;
@@ -579,7 +581,7 @@ struct Vu1Aot
 #endif
     }
 
-    // Flagless blocks: a result's stored value needs the exact path only for
+    // Value-only FMAC ops (lean blocks): a result's stored value needs the exact path only for
     // a denormal lane (the VU flushes it to a signed zero) or an infinite/NaN
     // one (clamped). Zeros and +-FLT_MAX differ from the exact path in their
     // flags alone: an underflow rounds toward zero to the exact result's

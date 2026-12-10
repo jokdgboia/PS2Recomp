@@ -59,18 +59,15 @@ namespace
         return nullptr;
     }
 
-    // PS2X_VU1_FLAGS=1: MAC/status flags in every block (the flagged variants).
-    // PS2X_VU1_FLAGS=0: experiment only, flagless wherever a block has the
-    // variant even if micro memory reads the flags (FMAND results can then be
-    // wrong): measures what the flag work costs.
-    int flagsMode()
+    // PS2X_VU1_FLAGS=1: the full blocks everywhere (all flags kept).
+    bool leanAllowed()
     {
-        static const int mode = []()
+        static const bool allowed = []()
         {
             const char *text = std::getenv("PS2X_VU1_FLAGS");
-            return text && text[0] == '1' ? 1 : text && text[0] == '0' ? 0 : -1;
+            return !(text && text[0] == '1');
         }();
-        return mode;
+        return allowed;
     }
 
     // PS2X_VU1CAPTURE=<dir>: every distinct 16 KB micro-memory image a VU1
@@ -164,12 +161,12 @@ void vu1AotCaptureJump(uint32_t target)
 }
 
 Vu1AotFn VU1Interpreter::AotState::lookup(const uint8_t *code, uint32_t codeSize, uint64_t generation,
-                                          uint32_t pc, uint32_t &pairs, bool &flagless)
+                                          uint32_t pc, uint32_t &pairs, bool &lean)
 {
     if (flagsGeneration != generation)
     {
         flagsGeneration = generation;
-        flaglessImage = flagsMode() == 0 || (flagsMode() == -1 && !vu1AotImageReadsMacStatus(code, codeSize));
+        leanImage = leanAllowed() && !vu1AotImageReadsStatus(code, codeSize);
     }
     Entry &entry = cache[(pc >> 3) & (kMaxDecodedPairs - 1u)];
     if (entry.generation != generation)
@@ -177,20 +174,20 @@ Vu1AotFn VU1Interpreter::AotState::lookup(const uint8_t *code, uint32_t codeSize
         entry.generation = generation;
         entry.fn = nullptr;
         entry.pairs = 0u;
-        entry.flagless = false;
+        entry.lean = false;
         const uint32_t n = vu1AotBlockPairs(code, codeSize, pc);
         if (n != 0u)
         {
             if (const Vu1AotBlockInfo *info = registryFind(pc, n, vu1AotHash(code + pc, n * 8u)))
             {
-                entry.flagless = flaglessImage && info->fnFlagless != nullptr;
-                entry.fn = entry.flagless ? info->fnFlagless : info->fn;
+                entry.lean = leanImage && info->fnLean != nullptr;
+                entry.fn = entry.lean ? info->fnLean : info->fn;
             }
             entry.pairs = n;
         }
     }
     pairs = entry.pairs;
-    flagless = entry.flagless;
+    lean = entry.lean;
     return entry.fn;
 }
 
@@ -313,7 +310,7 @@ namespace
     }
 }
 
-bool VU1Interpreter::AotState::compare(const Snapshot &a, const Snapshot &b, std::string &out, bool flagless)
+bool VU1Interpreter::AotState::compare(const Snapshot &a, const Snapshot &b, std::string &out, bool lean)
 {
     const size_t before = out.size();
     for (int r = 0; r < 32; ++r)
@@ -341,18 +338,16 @@ bool VU1Interpreter::AotState::compare(const Snapshot &a, const Snapshot &b, std
     };
     word("r", a.state.r, b.state.r);
     word("pc", a.state.pc, b.state.pc);
-    if (!flagless)
-        word("mac", a.state.mac, b.state.mac);
+    word("mac", a.state.mac, b.state.mac);
     word("clip", a.state.clip, b.state.clip);
-    if (!flagless)
+    if (!lean)
         word("status", a.state.status, b.state.status);
     word("cycles", a.state.cycles, b.state.cycles);
     word("ebit", a.state.ebit, b.state.ebit);
     word("haltAfterDelaySlot", a.state.haltAfterDelaySlot, b.state.haltAfterDelaySlot);
     word("branchPending", a.state.branchPending, b.state.branchPending);
     word("cycle", a.cycle, b.cycle);
-    if (!flagless) // FMAC flag entries pull the next commit forward; nothing else differs
-        word("nextCommit", a.nextCommitCycle, b.nextCommitCycle);
+    word("nextCommit", a.nextCommitCycle, b.nextCommitCycle);
     word("efuReady", a.efuResourceReady, b.efuResourceReady);
     word("workingClip", a.workingClip, b.workingClip);
     word("viBackupValid", a.viBranchBackupValid, b.viBranchBackupValid);
@@ -362,37 +357,15 @@ bool VU1Interpreter::AotState::compare(const Snapshot &a, const Snapshot &b, std
         word("viBackupValue", static_cast<uint32_t>(a.viBranchBackupValue), static_cast<uint32_t>(b.viBranchBackupValue));
     }
     word("stop", a.stopRequested, b.stopRequested);
-    if (flagless)
-    {
-        // Only the clip entries can be observed: compare those, in order.
-        const auto clipEntries = [](const Snapshot &x)
-        {
-            std::vector<FlagPipelineEntry> list;
-            for (uint32_t i = 0; i < x.flagCount; ++i)
-            {
-                const FlagPipelineEntry &e = x.flagPipeline[(x.flagHead + i) & (kMaxFlagEntries - 1u)];
-                if (e.writesClip)
-                    list.push_back(e);
-            }
-            return list;
-        };
-        const std::vector<FlagPipelineEntry> ca = clipEntries(a), cb = clipEntries(b);
-        word("clipEntries", ca.size(), cb.size());
-        for (size_t i = 0; i < std::min(ca.size(), cb.size()); ++i)
-            if (ca[i].readyCycle != cb[i].readyCycle || ca[i].clip != cb[i].clip)
-                note(out, " clipEntry[%zu]=(%llu cl%x)/(%llu cl%x)", i, (unsigned long long)ca[i].readyCycle, ca[i].clip,
-                     (unsigned long long)cb[i].readyCycle, cb[i].clip);
-    }
-    else
-        word("flagCount", a.flagCount, b.flagCount);
-    if (!flagless && a.flagCount == b.flagCount)
+    word("flagCount", a.flagCount, b.flagCount);
+    if (a.flagCount == b.flagCount)
     {
         for (uint32_t i = 0; i < a.flagCount; ++i)
         {
             const FlagPipelineEntry &x = a.flagPipeline[(a.flagHead + i) & (kMaxFlagEntries - 1u)];
             const FlagPipelineEntry &y = b.flagPipeline[(b.flagHead + i) & (kMaxFlagEntries - 1u)];
-            if (x.readyCycle != y.readyCycle || x.issueCycle != y.issueCycle || x.mac != y.mac || x.status != y.status ||
-                x.extraSticky != y.extraSticky || x.clip != y.clip || x.writesMac != y.writesMac ||
+            if (x.readyCycle != y.readyCycle || x.issueCycle != y.issueCycle || x.mac != y.mac ||
+                (!lean && (x.status != y.status || x.extraSticky != y.extraSticky)) || x.clip != y.clip || x.writesMac != y.writesMac ||
                 x.writesStatus != y.writesStatus || x.writesSticky != y.writesSticky || x.writesClip != y.writesClip)
                 note(out, " flag[%u]=(%llu mac%x st%x sk%x cl%x %d%d%d%d)/(%llu mac%x st%x sk%x cl%x %d%d%d%d)", i,
                      (unsigned long long)x.readyCycle, x.mac, x.status, x.extraSticky, x.clip, x.writesMac, x.writesStatus, x.writesSticky, x.writesClip,
