@@ -237,6 +237,7 @@ namespace gs_texture_pack
             // Window thread only: files/index.csv (texture file -> hashes, sizes).
             bool fileIndexRead = false;
             std::unordered_map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> fileHashes; // hash, bytes at 4x
+            std::unordered_set<uint64_t> fileHashSet; // every texture in the game files
             std::string preloadLevel; // LEVELS/<name>/ of the last preload
         };
 
@@ -377,6 +378,7 @@ namespace gs_texture_pack
                 const uint64_t side = std::min<uint64_t>(std::max(w, h) * 4u, 2048u);
                 const uint64_t bytes = std::max<uint64_t>(side * side * 4u * std::min(w, h) / std::max<uint64_t>(std::max(w, h), 1u), 4096u);
                 p.fileHashes[discKey(cols[5])].emplace_back(hash, bytes);
+                p.fileHashSet.insert(hash);
                 ++rows;
             }
             std::fclose(f);
@@ -542,8 +544,21 @@ namespace gs_texture_pack
         return pack().generation;
     }
 
+    int inGameFiles(uint64_t hash)
+    {
+        Pack &p = pack();
+        if (!p.fileIndexRead)
+            readFileIndex(p);
+        if (p.fileHashSet.empty())
+            return -1;
+        return p.fileHashSet.count(hash) ? 1 : 0;
+    }
+
     void noteDiscFile(std::string_view path)
     {
+        static const bool s_preload = envFlag("PS2X_TEXTURE_PRELOAD", true); // 0: decode only when drawn
+        if (!s_preload)
+            return;
         std::string key = discKey(path);
         if (key.size() < 4u || key.compare(key.size() - 4u, 4u, ".TXD") != 0)
             return;
