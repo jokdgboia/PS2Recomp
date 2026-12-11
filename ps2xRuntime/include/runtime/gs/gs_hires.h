@@ -220,4 +220,17 @@ namespace gs_hires_gl
         uint64_t frameUploadBytes = 0;
     };
     const UpdateStats &lastUpdate();
+
+    // Texture pack coverage so far: the different textures drawn in the sharp
+    // picture while the pack was shown, how many had a picture, and the first
+    // ones without. The window loop logs it every 30 s while it grows
+    // ("[textures] pack: ..."), so a test run shows what the pack misses.
+    struct PackCoverage
+    {
+        size_t drawn = 0;
+        size_t withPicture = 0;
+        size_t waited = 0; // first drawn as the original: the picture was still decoding
+        std::vector<uint64_t> without; // the first 32
+    };
+    PackCoverage packCoverage();
 }

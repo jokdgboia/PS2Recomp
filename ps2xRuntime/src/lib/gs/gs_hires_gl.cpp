@@ -26,7 +26,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <thread>
 #include <chrono>
@@ -347,6 +349,11 @@ void main()
     };
 
     gs_hires_gl::UpdateStats g_updateStats; // the current / last update()
+
+    // packCoverage(): textures drawn with the pack shown, with and without a picture.
+    std::mutex g_packCoverageMutex;
+    std::unordered_set<uint64_t> g_packWith, g_packWithout, g_packWaited;
+    std::vector<uint64_t> g_packWithoutFirst;
 
     Renderer &renderer()
     {
@@ -700,10 +707,21 @@ void main()
         if (!gs_texture_pack::lookup(texture.hash, ready, rgba, width, height))
         {
             r.hd[texture.hash] = Renderer::HdTexture{0, 1.0f, 1.0f, 0, r.updates}; // none: don't ask again
+            std::lock_guard<std::mutex> lock(g_packCoverageMutex);
+            if (g_packWithout.insert(texture.hash).second && g_packWithoutFirst.size() < 32u)
+                g_packWithoutFirst.push_back(texture.hash);
             return nullptr;
         }
+        {
+            std::lock_guard<std::mutex> lock(g_packCoverageMutex);
+            g_packWith.insert(texture.hash);
+        }
         if (!ready)
+        {
+            std::lock_guard<std::mutex> lock(g_packCoverageMutex);
+            g_packWaited.insert(texture.hash);
             return nullptr; // loading
+        }
         if (r.hd.size() > 4000u)
             for (auto e = r.hd.begin(); e != r.hd.end();)
             {
@@ -2089,6 +2107,22 @@ namespace gs_hires_gl
     const UpdateStats &lastUpdate()
     {
         return g_updateStats;
+    }
+
+    PackCoverage packCoverage()
+    {
+        std::lock_guard<std::mutex> lock(g_packCoverageMutex);
+        PackCoverage c;
+        c.withPicture = g_packWith.size();
+        c.waited = g_packWaited.size();
+        size_t without = 0;
+        for (const uint64_t h : g_packWithout)
+            without += g_packWith.count(h) ? 0u : 1u; // a picture added later (Y) counts as found
+        c.drawn = c.withPicture + without;
+        for (const uint64_t h : g_packWithoutFirst)
+            if (!g_packWith.count(h))
+                c.without.push_back(h);
+        return c;
     }
 
     bool flatScreen()
