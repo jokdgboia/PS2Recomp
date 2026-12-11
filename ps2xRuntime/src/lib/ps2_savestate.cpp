@@ -18,12 +18,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#include <sys/stat.h>
 
 double ps2xHostSeconds();                       // ps2_pad.cpp
 ps2x::iop::IopSubsystem *ps2xIopSubsystem();     // ps2_runtime.cpp
@@ -177,11 +180,87 @@ namespace
         g_noticeUntil = ps2xHostSeconds() + 3.0;
     }
 
-    std::filesystem::path statePath()
+    // Four slots, kept between sessions in PS2X_SAVESTATE_DIR (../savestates
+    // from the game folder): slot 1 is quick.ps2state (the file the first
+    // version wrote), the others slotN.ps2state. Next to each, slotN.txt says
+    // when it was saved. F6 picks the slot; the choice is kept in slot.txt.
+    constexpr int kSlots = 4;
+    std::atomic<int> g_slot{0};
+
+    std::filesystem::path stateDir()
     {
         const char *dir = std::getenv("PS2X_SAVESTATE_DIR");
-        std::filesystem::path base = dir && dir[0] ? std::filesystem::path(dir) : std::filesystem::path("../savestates");
-        return base / "quick.ps2state";
+        return dir && dir[0] ? std::filesystem::path(dir) : std::filesystem::path("../savestates");
+    }
+
+    std::filesystem::path statePath(int slot)
+    {
+        return stateDir() / (slot == 1 ? std::string("quick.ps2state") : "slot" + std::to_string(slot) + ".ps2state");
+    }
+
+    std::filesystem::path infoPath(int slot)
+    {
+        return stateDir() / ("slot" + std::to_string(slot) + ".txt");
+    }
+
+    int currentSlot()
+    {
+        int slot = g_slot.load();
+        if (slot >= 1)
+            return slot;
+        slot = 1;
+        if (const char *env = std::getenv("PS2X_SAVESTATE_SLOT"))
+            slot = std::atoi(env);
+        else if (std::ifstream in(stateDir() / "slot.txt"); in)
+            in >> slot;
+        slot = slot >= 1 && slot <= kSlots ? slot : 1;
+        g_slot.store(slot);
+        return slot;
+    }
+
+    // "today 18:20", "yesterday 21:05", "8 Dec 19:40": when the slot was saved
+    // (its slotN.txt, else the state file's time), or "" if it is empty.
+    std::string slotWhen(int slot)
+    {
+        std::error_code ec;
+        if (!std::filesystem::exists(statePath(slot), ec))
+            return std::string();
+        std::time_t when = 0;
+        if (std::ifstream in(infoPath(slot)); in)
+        {
+            std::string key;
+            long long value = 0;
+            while (in >> key >> value)
+                if (key == "saved")
+                    when = static_cast<std::time_t>(value);
+        }
+        if (when == 0)
+        {
+            struct stat st{};
+            if (::stat(statePath(slot).c_str(), &st) == 0)
+                when = st.st_mtime;
+        }
+        std::tm at{}, today{};
+        const std::time_t now = std::time(nullptr);
+        localtime_r(&when, &at);
+        localtime_r(&now, &today);
+        char clock[16];
+        std::strftime(clock, sizeof(clock), "%H:%M", &at);
+        const int days = (today.tm_year - at.tm_year) * 366 + (today.tm_yday - at.tm_yday);
+        if (days == 0)
+            return std::string("today ") + clock;
+        if (days == 1)
+            return std::string("yesterday ") + clock;
+        char date[32];
+        std::strftime(date, sizeof(date), "%e %b %H:%M", &at);
+        std::string text = date;
+        return text.substr(text.find_first_not_of(' '));
+    }
+
+    std::string slotLine(int slot)
+    {
+        const std::string when = slotWhen(slot);
+        return "Slot " + std::to_string(slot) + (when.empty() ? std::string(": empty") : ": saved " + when);
     }
 
     constexpr uint32_t kStateVersion = 1u;
@@ -190,7 +269,7 @@ namespace
     {
         if (ps2xMpegPlaying())
         {
-            why = "a movie is playing";
+            why = "a movie is playing (skip it, then press the key again)";
             return false;
         }
         if (!runtime.eeScheduler().canSaveState(why))
@@ -271,6 +350,18 @@ namespace
     }
 }
 
+// F6: the next slot (1-4, then 1 again), shown with when it was saved.
+void ps2xNextSaveStateSlot()
+{
+    const int slot = currentSlot() % kSlots + 1;
+    g_slot.store(slot);
+    std::error_code ec;
+    std::filesystem::create_directories(stateDir(), ec);
+    if (std::ofstream out(stateDir() / "slot.txt", std::ios::trunc); out)
+        out << slot << "\n";
+    notice(slotLine(slot) + (slotWhen(slot).empty() ? ". F5 saves here." : ". F9 loads it, F5 saves over it."));
+}
+
 // The window's notice line, if one is showing.
 bool ps2xSaveStateNotice(std::string &text)
 {
@@ -303,7 +394,8 @@ void ps2xServiceSaveStateRequest(PS2Runtime &runtime)
     }
     g_saveStateRequest.store(0, std::memory_order_release);
     g_requestSince = 0.0;
-    const std::filesystem::path path = statePath();
+    const int slot = currentSlot();
+    const std::filesystem::path path = statePath(slot);
     if (request == 1)
     {
         try
@@ -312,13 +404,20 @@ void ps2xServiceSaveStateRequest(PS2Runtime &runtime)
             const std::vector<uint8_t> bytes = takeState(runtime);
             std::error_code ec;
             std::filesystem::create_directories(path.parent_path(), ec);
-            std::ofstream out(path, std::ios::binary | std::ios::trunc);
-            out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-            if (!out)
-                throw ps2x::savestate::Error("savestate: cannot write " + path.string());
+            // Written next to the slot first: a failed write leaves the old state.
+            const std::filesystem::path temp = path.string() + ".new";
+            {
+                std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+                out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                if (!out)
+                    throw ps2x::savestate::Error("savestate: cannot write " + temp.string());
+            }
+            std::filesystem::rename(temp, path);
+            if (std::ofstream info(infoPath(slot), std::ios::trunc); info)
+                info << "saved " << static_cast<long long>(std::time(nullptr)) << "\n";
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
             char text[160];
-            std::snprintf(text, sizeof(text), "State saved (%.0f MB, %.0f ms). F9 loads it.", bytes.size() / 1048576.0, ms);
+            std::snprintf(text, sizeof(text), "Saved in slot %d (%.0f ms). F9 loads it.", slot, ms);
             notice(text);
         }
         catch (const std::exception &error)
@@ -333,7 +432,7 @@ void ps2xServiceSaveStateRequest(PS2Runtime &runtime)
         std::ifstream in(path, std::ios::binary);
         if (!in)
         {
-            notice("No saved state yet (F5 saves one)");
+            notice(slotLine(slot) + ". F5 saves here, F6 picks another slot.");
             return;
         }
         bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
@@ -344,7 +443,7 @@ void ps2xServiceSaveStateRequest(PS2Runtime &runtime)
         backup = takeState(runtime);
         putState(runtime, bytes);
         g_saveStateLoads.fetch_add(1u, std::memory_order_acq_rel);
-        notice("State loaded");
+        notice("Loaded slot " + std::to_string(slot) + " (saved " + slotWhen(slot) + ")");
     }
     catch (const std::exception &error)
     {
@@ -356,6 +455,9 @@ void ps2xServiceSaveStateRequest(PS2Runtime &runtime)
         catch (const std::exception &)
         {
         }
-        notice(std::string("Could not load: ") + error.what());
+        // putState checks every section: a state from another build of the
+        // engine stops there, and the game goes on from where it was.
+        notice("Could not load slot " + std::to_string(slot) + " (" + error.what() +
+               "); the game goes on from where it was");
     }
 }

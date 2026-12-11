@@ -52,7 +52,7 @@ namespace
         ActMoveUp, ActMoveDown, ActMoveLeft, ActMoveRight,
         ActLookUp, ActLookDown, ActLookLeft, ActLookRight,
         ActSaveState, ActLoadState, ActPicture, ActFullscreen, ActSwitchResolution,
-        ActSwitchTextureFilter, ActSwitchTexturePack,
+        ActSwitchTextureFilter, ActSwitchTexturePack, ActSaveSlot,
         ActCount
     };
 
@@ -76,6 +76,7 @@ namespace
             {"save_state", {KEY_F5}}, {"load_state", {KEY_F9}}, {"picture", {KEY_G}}, {"fullscreen", {KEY_F11}},
             {"switch_resolution", {KEY_H}},
             {"switch_texture_filter", {KEY_T}}, {"switch_texture_pack", {KEY_Y}},
+            {"save_slot", {KEY_F6}},
         };
         return s_info;
     }
@@ -300,7 +301,7 @@ namespace
 }
 
 // Window hotkeys for the runtime (ps2_runtime.cpp): "save_state", "load_state",
-// "picture", "fullscreen".
+// "save_slot", "picture", "fullscreen".
 bool ps2xHotkeyPressed(const char *name)
 {
     const std::vector<ActionInfo> &info = actionInfo();
