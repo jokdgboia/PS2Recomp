@@ -815,6 +815,7 @@ extern std::atomic<int> g_padLastReadThread;                        // Stubs/Pad
 extern std::atomic<int> g_saveStateRequest;                        // ps2_savestate.cpp: 1 save, 2 load
 extern std::atomic<uint32_t> g_saveStateLoads;                     // ps2_savestate.cpp: states loaded so far
 bool ps2xSaveStateNotice(std::string &text);                       // ps2_savestate.cpp
+void ps2xNextSaveStateSlot();                                     // ps2_savestate.cpp (F6)
 extern std::atomic<uint64_t> g_vif1Ns;                             // ps2_vif1_interpreter.cpp
 extern std::atomic<uint64_t> g_dmaWorkerWaitNs;                    // ps2_memory.cpp
 namespace ps2x::iop::detail
@@ -4885,6 +4886,8 @@ void PS2Runtime::run()
             g_saveStateRequest.store(1, std::memory_order_release);
         if (ps2xHotkeyPressed("load_state"))
             g_saveStateRequest.store(2, std::memory_order_release);
+        if (ps2xHotkeyPressed("save_slot"))
+            ps2xNextSaveStateSlot();
         // Fullscreen: the bound key (F11 by default) or Cmd+F, the Mac's own
         // shortcut. A borderless window over the whole screen (no display mode
         // change); the mouse pointer hides while it is on.
