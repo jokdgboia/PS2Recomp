@@ -38,6 +38,10 @@ namespace gs_texture_pack
     // first frames instead of popping in (at most 1 GB waits decoded).
     void noteDiscFile(std::string_view path);
 
+    // Window thread: is this texture in the game's files (files/index.csv)?
+    // 1 yes, 0 no (a movie frame, an effect the game draws itself), -1 no index.
+    int inGameFiles(uint64_t hash);
+
     // Window thread (the one drawing with OpenGL).
     // The pack: replace/ has pictures and texture_pack is not "no".
     bool available();

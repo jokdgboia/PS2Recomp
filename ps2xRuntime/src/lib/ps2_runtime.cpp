@@ -4795,9 +4795,9 @@ void PS2Runtime::run()
                     {
                         s_lastPackLine = now;
                         const gs_hires_gl::PackCoverage c = gs_hires_gl::packCoverage();
-                        if (c.drawn != s_lastDrawn)
+                        if (c.drawn + c.waited != s_lastDrawn)
                         {
-                            s_lastDrawn = c.drawn;
+                            s_lastDrawn = c.drawn + c.waited;
                             std::string without;
                             for (size_t i = 0; i < c.without.size() && i < 16u; ++i)
                             {
@@ -4805,9 +4805,11 @@ void PS2Runtime::run()
                                 std::snprintf(hex, sizeof(hex), " %016llx", static_cast<unsigned long long>(c.without[i]));
                                 without += hex;
                             }
-                            std::cerr << "[textures] pack: " << c.drawn << " different textures drawn, " << c.withPicture
-                                      << " with a picture (" << c.waited << " first drawn before theirs was decoded)"
-                                      << (without.empty() ? std::string() : "; without:" + without)
+                            std::cerr << "[textures] pack: " << c.drawn << " textures from the game files drawn, "
+                                      << c.withPicture << " with a picture (" << c.waited
+                                      << " first drawn before theirs was decoded); " << c.others
+                                      << " others (movie frames, effects)"
+                                      << (without.empty() ? std::string() : "; without a picture:" + without)
                                       << std::endl;
                         }
                     }

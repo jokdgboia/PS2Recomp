@@ -352,7 +352,7 @@ void main()
 
     // packCoverage(): textures drawn with the pack shown, with and without a picture.
     std::mutex g_packCoverageMutex;
-    std::unordered_set<uint64_t> g_packWith, g_packWithout, g_packWaited;
+    std::unordered_set<uint64_t> g_packWith, g_packWithout, g_packWaited, g_packOthers;
     std::vector<uint64_t> g_packWithoutFirst;
 
     Renderer &renderer()
@@ -707,8 +707,11 @@ void main()
         if (!gs_texture_pack::lookup(texture.hash, ready, rgba, width, height))
         {
             r.hd[texture.hash] = Renderer::HdTexture{0, 1.0f, 1.0f, 0, r.updates}; // none: don't ask again
+            const bool fromFiles = gs_texture_pack::inGameFiles(texture.hash) != 0;
             std::lock_guard<std::mutex> lock(g_packCoverageMutex);
-            if (g_packWithout.insert(texture.hash).second && g_packWithoutFirst.size() < 32u)
+            if (!fromFiles)
+                g_packOthers.insert(texture.hash);
+            else if (g_packWithout.insert(texture.hash).second && g_packWithoutFirst.size() < 32u)
                 g_packWithoutFirst.push_back(texture.hash);
             return nullptr;
         }
@@ -2115,6 +2118,7 @@ namespace gs_hires_gl
         PackCoverage c;
         c.withPicture = g_packWith.size();
         c.waited = g_packWaited.size();
+        c.others = g_packOthers.size();
         size_t without = 0;
         for (const uint64_t h : g_packWithout)
             without += g_packWith.count(h) ? 0u : 1u; // a picture added later (Y) counts as found

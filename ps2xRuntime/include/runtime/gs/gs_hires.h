@@ -227,9 +227,10 @@ namespace gs_hires_gl
     // ("[textures] pack: ..."), so a test run shows what the pack misses.
     struct PackCoverage
     {
-        size_t drawn = 0;
+        size_t drawn = 0;       // textures from the game files (all, without files/index.csv)
         size_t withPicture = 0;
-        size_t waited = 0; // first drawn as the original: the picture was still decoding
+        size_t waited = 0;      // first drawn as the original: the picture was still decoding
+        size_t others = 0;      // not in the game files: movie frames, effects the game draws
         std::vector<uint64_t> without; // the first 32
     };
     PackCoverage packCoverage();
