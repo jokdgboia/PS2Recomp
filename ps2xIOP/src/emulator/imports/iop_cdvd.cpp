@@ -9,6 +9,7 @@
 #include "ps2x/iop/ps2_path.h"
 
 #include <algorithm>
+#include <unordered_set>
 #include <array>
 #include <cctype>
 #include <cstring>
@@ -734,6 +735,97 @@ namespace ps2x::iop::detail
             return memory.writeRam(resultAddress, result.data(), result.size());
         }
 
+        void buildImageFiles()
+        {
+            imageFilesBuilt = true;
+            if (imageHandle == 0u)
+                return;
+            auto readBytes = [&](uint64_t offset, uint8_t *out, size_t size)
+            {
+                size_t got = 0u;
+                return host.readHostFile(imageHandle, offset, out, size, got) && got == size;
+            };
+            std::array<uint8_t, kSectorSize> pvd{};
+            if (!readBytes(16u * kSectorSize, pvd.data(), pvd.size()) || pvd[0] != 1u ||
+                std::memcmp(pvd.data() + 1u, "CD001", 5u) != 0)
+                return;
+            auto le32 = [](const uint8_t *p)
+            { return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+                     (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24); };
+            struct Dir { uint32_t lsn, size; std::string prefix; int depth; };
+            std::vector<Dir> todo{{le32(pvd.data() + 156u + 2u), le32(pvd.data() + 156u + 10u), std::string(), 0}};
+            std::unordered_set<uint32_t> seen;
+            while (!todo.empty())
+            {
+                const Dir dir = todo.back();
+                todo.pop_back();
+                if (dir.depth > 16 || dir.size > (4u << 20) || !seen.insert(dir.lsn).second)
+                    continue;
+                std::vector<uint8_t> bytes((dir.size + kSectorSize - 1u) / kSectorSize * kSectorSize);
+                if (bytes.empty() || !readBytes(static_cast<uint64_t>(dir.lsn) * kSectorSize, bytes.data(), bytes.size()))
+                    continue;
+                for (size_t off = 0u; off < dir.size;)
+                {
+                    const uint32_t len = bytes[off];
+                    if (len == 0u)
+                    {
+                        off = (off / kSectorSize + 1u) * kSectorSize; // records do not cross sectors
+                        continue;
+                    }
+                    if (off + len > bytes.size() || len < 34u)
+                        break;
+                    const uint8_t *rec = bytes.data() + off;
+                    const uint32_t nameLen = rec[32];
+                    off += len;
+                    if (nameLen == 0u || 33u + nameLen > len || (nameLen == 1u && rec[33] <= 1u))
+                        continue; // "." and ".."
+                    std::string name(reinterpret_cast<const char *>(rec + 33), nameLen);
+                    const size_t semi = name.find(';');
+                    if (semi != std::string::npos)
+                        name.resize(semi);
+                    if (!name.empty() && name.back() == '.')
+                        name.pop_back();
+                    if (rec[25] & 2u)
+                        todo.push_back(Dir{le32(rec + 2), le32(rec + 10), dir.prefix + name + "/", dir.depth + 1});
+                    else
+                        imageFiles.push_back(DiscFile{le32(rec + 2), (le32(rec + 10) + kSectorSize - 1u) / kSectorSize,
+                                                      dir.prefix + name});
+                }
+            }
+            std::sort(imageFiles.begin(), imageFiles.end(),
+                      [](const DiscFile &a, const DiscFile &b) { return a.lsn < b.lsn; });
+        }
+
+        // Tell the host when reads move to another file (IopHost::noteDiscFile).
+        void noteDiscRead(uint32_t lsn, bool fromImage)
+        {
+            std::string path;
+            if (fromImage)
+            {
+                if (!imageFilesBuilt)
+                    buildImageFiles();
+                auto it = std::upper_bound(imageFiles.begin(), imageFiles.end(), lsn,
+                                           [](uint32_t value, const DiscFile &f) { return value < f.lsn; });
+                if (it == imageFiles.begin())
+                    return;
+                --it;
+                if (lsn >= it->lsn + std::max<uint32_t>(it->sectors, 1u))
+                    return;
+                path = it->path;
+            }
+            else
+            {
+                const IsoNode *node = fileForSector(lsn);
+                if (!node || nodes.empty())
+                    return;
+                path = node->hostPath.lexically_relative(nodes.front().hostPath).generic_string();
+            }
+            if (path.empty() || path == lastDiscFile)
+                return;
+            lastDiscFile = path;
+            host.noteDiscFile(path);
+        }
+
         IsoNode *fileForSector(uint32_t lsn)
         {
             for (IsoNode &node : nodes)
@@ -835,6 +927,8 @@ namespace ps2x::iop::detail
                 }
             }
 
+            if (read)
+                noteDiscRead(lsn, true);
             if (!read && buildVirtualIso())
             {
                 read = true;
@@ -853,6 +947,8 @@ namespace ps2x::iop::detail
                 lastError = kCdvdErrorRead;
                 return false;
             }
+            if (imagePath.empty())
+                noteDiscRead(lsn, false);
             lastError = kCdvdErrorNone;
             return true;
         }
@@ -875,6 +971,17 @@ namespace ps2x::iop::detail
         uint32_t volumeSectors = 0u;
         std::vector<IsoNode> nodes;
         std::unordered_map<uint32_t, std::array<uint8_t, kSectorSize>> metadataSectors;
+        // The disc image's files by position (its ISO 9660 directory, read on
+        // the first read), so each read can be named for IopHost::noteDiscFile.
+        struct DiscFile
+        {
+            uint32_t lsn = 0u;
+            uint32_t sectors = 0u;
+            std::string path;
+        };
+        std::vector<DiscFile> imageFiles;
+        bool imageFilesBuilt = false;
+        std::string lastDiscFile;
     };
 
     IopCdvd::IopCdvd(IopHost &host, IopMemory &memory, IopKernel &kernel)

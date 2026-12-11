@@ -109,6 +109,12 @@ namespace ps2x::iop
                                   size_t &bytesRead) = 0;
         virtual void closeHostFile(uint64_t handle) = 0;
 
+        // A disc read began in another file than the previous read: the file's
+        // path on the disc, "LEVELS/MALL/MODELS.TXD". Lets the host get ready
+        // for what the game is loading (the texture pack decodes a level's
+        // pictures during its loading screen). Called on the IOP thread.
+        virtual void noteDiscFile(std::string_view path) { (void)path; }
+
         virtual int32_t memoryCard(const MemoryCardRequest &request) = 0;
 
         virtual bool hasGuestFunction(uint32_t address) const = 0;

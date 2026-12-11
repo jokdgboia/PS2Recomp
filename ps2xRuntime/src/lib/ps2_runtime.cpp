@@ -4787,6 +4787,31 @@ void PS2Runtime::run()
                           << "M level=" << std::setprecision(0)
                           << (peak ? 20.0 * std::log10(static_cast<double>(peak) / 32767.0) : -99.0) << "dB quiet="
                           << quietFrames / 48u << "ms" << std::defaultfloat << std::endl;
+                // [textures]: what the texture pack covers, every 30 s while it grows.
+                {
+                    static double s_lastPackLine = 0.0;
+                    static size_t s_lastDrawn = 0u;
+                    if (now - s_lastPackLine >= 30.0)
+                    {
+                        s_lastPackLine = now;
+                        const gs_hires_gl::PackCoverage c = gs_hires_gl::packCoverage();
+                        if (c.drawn != s_lastDrawn)
+                        {
+                            s_lastDrawn = c.drawn;
+                            std::string without;
+                            for (size_t i = 0; i < c.without.size() && i < 16u; ++i)
+                            {
+                                char hex[20];
+                                std::snprintf(hex, sizeof(hex), " %016llx", static_cast<unsigned long long>(c.without[i]));
+                                without += hex;
+                            }
+                            std::cerr << "[textures] pack: " << c.drawn << " different textures drawn, " << c.withPicture
+                                      << " with a picture (" << c.waited << " first drawn before theirs was decoded)"
+                                      << (without.empty() ? std::string() : "; without:" + without)
+                                      << std::endl;
+                        }
+                    }
+                }
                 // A hitch: full speed but few game frames and little 3D work (the
                 // game busy elsewhere, e.g. Manhunt's execution camera search).
                 // Profile the guest calls for 3 s, at most four times a session.

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // Texture dumps and replacement packs for the GPU redraw (runtime/gs/gs_hires.h).
@@ -29,6 +30,13 @@ namespace gs_texture_pack
     // other one-frame pictures are left out.
     bool dumping();
     void noteUse(const std::shared_ptr<const gs_hires::Texture> &texture, uint64_t frame);
+
+    // Any thread (the IOP's disc reads): the game began reading this disc file
+    // ("LEVELS/MALL/MODELS.TXD"). For a texture file listed in files/index.csv
+    // (tools/textures.py extract), the pictures of its textures are decoded in
+    // the background before they are drawn, so a level shows them from its
+    // first frames instead of popping in (at most 1 GB waits decoded).
+    void noteDiscFile(std::string_view path);
 
     // Window thread (the one drawing with OpenGL).
     // The pack: replace/ has pictures and texture_pack is not "no".

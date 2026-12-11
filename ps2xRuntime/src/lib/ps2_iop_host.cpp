@@ -8,6 +8,7 @@
 #include "runtime/ps2_memory.h"
 #include "Kernel/Stubs/MemoryCard.h"
 #include "Kernel/Syscalls/Common.h"
+#include "runtime/gs/gs_texture_pack.h"
 
 #include <algorithm>
 #include <cstring>
@@ -387,6 +388,12 @@ bool PS2IopHostAdapter::readHostFile(uint64_t handle,
         return false;
     }
     return true;
+}
+
+void PS2IopHostAdapter::noteDiscFile(std::string_view path)
+{
+    // A level's texture file: its pack pictures are decoded during the loading screen.
+    gs_texture_pack::noteDiscFile(path);
 }
 
 void PS2IopHostAdapter::closeHostFile(uint64_t handle)

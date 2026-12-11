@@ -210,6 +210,7 @@ namespace gs_texture_pack
             } state = Loading;
             std::vector<uint32_t> rgba;
             uint32_t width = 0, height = 0;
+            bool preload = false; // asked for by noteDiscFile, not by a draw (yet)
         };
 
         struct Pack
@@ -224,10 +225,23 @@ namespace gs_texture_pack
             std::condition_variable wake;
             std::deque<std::pair<uint64_t, std::string>> queue;
             std::unordered_map<uint64_t, Loaded> loaded;
-            std::thread thread;
+            std::vector<std::thread> threads;
             bool stop = false;
             bool started = false;
+            // Level preloads: texture files the game started reading (any thread),
+            // and the pictures decoded for them and not drawn yet.
+            std::deque<std::string> preloadRequests;
+            std::atomic<bool> preloadPending{false};
+            std::unordered_set<uint64_t> preloaded;
+            uint64_t preloadBytes = 0;
+            // Window thread only: files/index.csv (texture file -> hashes, sizes).
+            bool fileIndexRead = false;
+            std::unordered_map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> fileHashes; // hash, bytes at 4x
+            std::string preloadLevel; // LEVELS/<name>/ of the last preload
         };
+
+        // Decoded preloads waiting for their first draw: at most this much memory.
+        constexpr uint64_t kPreloadBudget = 1024ull << 20;
 
         Pack &pack()
         {
@@ -279,7 +293,11 @@ namespace gs_texture_pack
         void startLoader(Pack &p)
         {
             p.started = true;
-            p.thread = std::thread([&p]()
+            // Several decoders: a new level brings hundreds of pictures (PNG
+            // decoding is most of the cost), and the drawn ones go first.
+            const unsigned threads = std::clamp(std::thread::hardware_concurrency() / 3u, 2u, 4u);
+            for (unsigned t = 0; t < threads; ++t)
+            p.threads.emplace_back([&p]()
                                    {
                 for (;;)
                 {
@@ -304,10 +322,133 @@ namespace gs_texture_pack
                         slot.rgba = std::move(result.rgba);
                         slot.width = result.width;
                         slot.height = result.height;
+                        if (slot.preload)
+                            p.preloadBytes += slot.rgba.size() * 4u;
                     }
                     else
                         slot.state = Loaded::Failed;
                 } });
+        }
+
+        std::string discKey(std::string_view path)
+        {
+            std::string key(path);
+            for (char &c : key)
+                c = c == '\\' ? '/' : static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            const size_t semi = key.find(';');
+            if (semi != std::string::npos)
+                key.resize(semi);
+            while (!key.empty() && key.front() == '/')
+                key.erase(key.begin());
+            return key;
+        }
+
+        // files/index.csv from tools/textures.py extract: hash,width,height,
+        // max_alpha,format,file,name.
+        void readFileIndex(Pack &p)
+        {
+            p.fileIndexRead = true;
+            const fs::path path = fs::path(folder()) / "files" / "index.csv";
+            FILE *f = std::fopen(path.string().c_str(), "r");
+            if (!f)
+                return;
+            char line[1024];
+            size_t rows = 0;
+            while (std::fgets(line, sizeof(line), f))
+            {
+                std::vector<std::string> cols;
+                std::string cur;
+                for (const char *c = line; *c && *c != '\n' && *c != '\r'; ++c)
+                {
+                    if (*c == ',' && cols.size() < 6u)
+                    {
+                        cols.push_back(cur);
+                        cur.clear();
+                    }
+                    else
+                        cur += *c;
+                }
+                cols.push_back(cur);
+                uint64_t hash = 0;
+                if (cols.size() < 6u || !hashFromName(cols[0], hash))
+                    continue;
+                const uint64_t w = std::strtoull(cols[1].c_str(), nullptr, 10);
+                const uint64_t h = std::strtoull(cols[2].c_str(), nullptr, 10);
+                const uint64_t side = std::min<uint64_t>(std::max(w, h) * 4u, 2048u);
+                const uint64_t bytes = std::max<uint64_t>(side * side * 4u * std::min(w, h) / std::max<uint64_t>(std::max(w, h), 1u), 4096u);
+                p.fileHashes[discKey(cols[5])].emplace_back(hash, bytes);
+                ++rows;
+            }
+            std::fclose(f);
+            if (rows)
+                std::fprintf(stderr, "[textures] %zu textures in %zu game files known (files/index.csv): levels are preloaded\n",
+                             rows, p.fileHashes.size());
+        }
+
+        // Window thread: queue the pictures of the texture files the game began reading.
+        void processPreloads(Pack &p)
+        {
+            if (!p.preloadPending.exchange(false))
+                return;
+            std::deque<std::string> requests;
+            {
+                std::lock_guard<std::mutex> lock(p.mutex);
+                requests.swap(p.preloadRequests);
+            }
+            if (!p.fileIndexRead)
+                readFileIndex(p);
+            for (const std::string &file : requests)
+            {
+                const auto it = p.fileHashes.find(file);
+                if (it == p.fileHashes.end())
+                    continue;
+                std::lock_guard<std::mutex> lock(p.mutex);
+                if (file.rfind("LEVELS/", 0) == 0)
+                {
+                    const std::string level = file.substr(0, file.find('/', 7u) + 1u);
+                    if (level != p.preloadLevel)
+                    {
+                        // Another level: pictures decoded for the last one and never drawn go.
+                        for (auto h = p.preloaded.begin(); h != p.preloaded.end();)
+                        {
+                            const auto l = p.loaded.find(*h);
+                            if (l != p.loaded.end() && l->second.state == Loaded::Ready && l->second.preload)
+                            {
+                                p.preloadBytes -= std::min<uint64_t>(p.preloadBytes, l->second.rgba.size() * 4u);
+                                p.loaded.erase(l);
+                                h = p.preloaded.erase(h);
+                            }
+                            else
+                                ++h;
+                        }
+                        p.preloadLevel = level;
+                    }
+                }
+                if (!p.started)
+                    startLoader(p);
+                size_t queued = 0;
+                uint64_t planned = p.preloadBytes;
+                for (const auto &[hash, bytes] : it->second)
+                {
+                    const auto picture = p.index.find(hash);
+                    if (picture == p.index.end() || p.loaded.count(hash))
+                        continue;
+                    if (planned + bytes > kPreloadBudget)
+                        break;
+                    planned += bytes;
+                    Loaded &slot = p.loaded[hash];
+                    slot.state = Loaded::Loading;
+                    slot.preload = true;
+                    p.preloaded.insert(hash);
+                    p.queue.emplace_back(hash, picture->second);
+                    ++queued;
+                }
+                if (queued)
+                {
+                    p.wake.notify_all();
+                    std::fprintf(stderr, "[textures] %s read: decoding %zu of its pictures ahead\n", file.c_str(), queued);
+                }
+            }
         }
     }
 
@@ -390,6 +531,8 @@ namespace gs_texture_pack
             ++p.generation;
             std::lock_guard<std::mutex> lock(p.mutex);
             p.loaded.clear();
+            p.preloaded.clear();
+            p.preloadBytes = 0;
         }
         p.shown = on && !p.index.empty() ? 1 : 0;
     }
@@ -399,12 +542,28 @@ namespace gs_texture_pack
         return pack().generation;
     }
 
+    void noteDiscFile(std::string_view path)
+    {
+        std::string key = discKey(path);
+        if (key.size() < 4u || key.compare(key.size() - 4u, 4u, ".TXD") != 0)
+            return;
+        Pack &p = pack();
+        std::lock_guard<std::mutex> lock(p.mutex);
+        if (!p.preloadRequests.empty() && p.preloadRequests.back() == key)
+            return;
+        if (p.preloadRequests.size() >= 32u)
+            p.preloadRequests.pop_front();
+        p.preloadRequests.push_back(std::move(key));
+        p.preloadPending.store(true);
+    }
+
     bool lookup(uint64_t hash, bool &ready, std::vector<uint32_t> &rgba, uint32_t &width, uint32_t &height)
     {
         ready = false;
         if (!shown())
             return false;
         Pack &p = pack();
+        processPreloads(p);
         const auto file = p.index.find(hash);
         if (file == p.index.end())
             return false;
@@ -415,7 +574,7 @@ namespace gs_texture_pack
             if (!p.started)
                 startLoader(p);
             p.loaded[hash].state = Loaded::Loading;
-            p.queue.emplace_back(hash, file->second);
+            p.queue.emplace_front(hash, file->second); // drawn now: before any preloads
             p.wake.notify_one();
             return true;
         }
@@ -423,6 +582,11 @@ namespace gs_texture_pack
             return true;
         if (it->second.state == Loaded::Failed)
             return false;
+        if (it->second.preload)
+        {
+            p.preloadBytes -= std::min<uint64_t>(p.preloadBytes, it->second.rgba.size() * 4u);
+            p.preloaded.erase(hash);
+        }
         rgba = std::move(it->second.rgba);
         width = it->second.width;
         height = it->second.height;
@@ -447,7 +611,8 @@ namespace gs_texture_pack
             p.stop = true;
         }
         p.wake.notify_all();
-        if (p.thread.joinable())
-            p.thread.join();
+        for (std::thread &t : p.threads)
+            if (t.joinable())
+                t.join();
     }
 }
