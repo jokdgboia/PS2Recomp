@@ -27,6 +27,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
+#include <array>
+
+void ps2xSetPerfCounterSaturates(bool on); // EeScheduler.cpp
 
 double ps2xHostSeconds(); // ps2_pad.cpp
 void ps2xSetWidescreen(bool on); // ps2_runtime.cpp: the window shows 16:9, the GPU redraw fixes the HUD
@@ -494,8 +498,154 @@ namespace
                      used, static_cast<int32_t>(budget), read32(rdram, script + kScriptIp));
     }
 
+    // PS2X_MANHUNT_INTROLOG=seconds: from then on log the character records the
+    // camcorder intro's sequencer works on (0x19cb70: manager a0, slot a1; record
+    // a0 + 0x9B28 + slot * 0x2C: +0x00 the entity, +0x0C its event codes (16-bit;
+    // 0x18 calls the camera step 0x19bf70), +0x24 how many), each time a record
+    // changes, with the entity's name (+0x54). For the black world after a late
+    // movie skip: compare a good and a bad run.
+    constexpr uint32_t kIntroSequencer = 0x19cb70u;
+    PS2Runtime::RecompiledFunction g_originalIntroSequencer = nullptr;
+
+    void introSequencer(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const double s_after = []()
+        {
+            const char *text = std::getenv("PS2X_MANHUNT_INTROLOG");
+            return text ? std::strtod(text, nullptr) : -1.0;
+        }();
+        const uint32_t base = argument(ctx, 4);
+        const uint32_t slot = argument(ctx, 5);
+        static bool s_first = true;
+        if (s_first)
+        {
+            s_first = false;
+            std::fprintf(stderr, "[intro] first call t=%.3f base=0x%x slot=%u (logging from %.1f s)\n",
+                         ps2xHostSeconds(), base, slot, s_after);
+        }
+        if (s_after >= 0.0 && ps2xHostSeconds() >= s_after && slot < 256u)
+        {
+            static std::unordered_map<uint64_t, std::array<uint32_t, 11>> s_last;
+            static uint32_t s_lines = 0u;
+            const uint32_t record = base + 0x9B28u + slot * 0x2Cu;
+            std::array<uint32_t, 11> words{};
+            for (uint32_t i = 0; i < words.size(); ++i)
+                words[i] = read32(rdram, record + 4u * i);
+            std::array<uint32_t, 11> &last = s_last[(static_cast<uint64_t>(base) << 32) | slot];
+            if (words != last && s_lines < 2000u)
+            {
+                last = words;
+                ++s_lines;
+                char name[24] = "?";
+                const uint32_t entity = words[0];
+                const uint32_t namePtr = entity && entity < PS2_RAM_SIZE - 0x60u ? read32(rdram, entity + 0x54u) : 0u;
+                if (namePtr != 0u && namePtr < PS2_RAM_SIZE - sizeof(name))
+                {
+                    std::memcpy(name, rdram + namePtr, sizeof(name) - 1u);
+                    name[sizeof(name) - 1u] = '\0';
+                }
+                std::fprintf(stderr, "[intro] t=%.3f base=0x%x slot=%u %s:", ps2xHostSeconds(), base, slot, name);
+                for (uint32_t w : words)
+                    std::fprintf(stderr, " %08x", w);
+                std::fprintf(stderr, "\n");
+            }
+        }
+        g_originalIntroSequencer(rdram, ctx, runtime);
+    }
+
+    // With PS2X_MANHUNT_INTROLOG also: every call that queues an event for a
+    // character (0x1a2bf0: manager a0, slot a1, event code a2, value f12; it
+    // queues nothing while the manager's word +0x6E24 is 0, for an inactive
+    // record (+0x9B2C) or a code from 0x61 up), with the caller.
+    constexpr uint32_t kIntroQueueEvent = 0x1a2bf0u;
+    // 0x1a7030(code a1, value f12): queue an event for the slot in 0x57431C
+    // (the manager 0x5672C0); nothing when that slot is negative.
+    constexpr uint32_t kIntroRequest = 0x1a7030u;
+    PS2Runtime::RecompiledFunction g_originalIntroRequest = nullptr;
+
+    void introRequest(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const double s_after = []()
+        {
+            const char *text = std::getenv("PS2X_MANHUNT_INTROLOG");
+            return text ? std::strtod(text, nullptr) : -1.0;
+        }();
+        static uint32_t s_lines = 0u;
+        if (s_after >= 0.0 && ps2xHostSeconds() >= s_after && s_lines < 3000u)
+        {
+            ++s_lines;
+            std::fprintf(stderr, "[introreq] t=%.3f code=0x%x value=%g slot=%d from=0x%x\n", ps2xHostSeconds(),
+                         argument(ctx, 5) & 0xFFFFu, ctx->f[12], static_cast<int32_t>(read32(rdram, 0x57431Cu)),
+                         argument(ctx, 31));
+        }
+        g_originalIntroRequest(rdram, ctx, runtime);
+    }
+    PS2Runtime::RecompiledFunction g_originalIntroQueueEvent = nullptr;
+
+    void introQueueEvent(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static const double s_after = []()
+        {
+            const char *text = std::getenv("PS2X_MANHUNT_INTROLOG");
+            return text ? std::strtod(text, nullptr) : -1.0;
+        }();
+        static uint32_t s_lines = 0u;
+        if (s_after >= 0.0 && ps2xHostSeconds() >= s_after && s_lines < 3000u)
+        {
+            ++s_lines;
+            const uint32_t base = argument(ctx, 4);
+            const uint32_t slot = argument(ctx, 5);
+            const uint32_t active = slot < 200u ? read32(rdram, base + 0x9B2Cu + slot * 0x2Cu) : 0u;
+            std::fprintf(stderr, "[introq] t=%.3f slot=%u code=0x%x value=%g on=%u active=%u from=0x%x\n",
+                         ps2xHostSeconds(), slot, argument(ctx, 6) & 0xFFFFu, ctx->f[12], read32(rdram, base + 0x6E24u),
+                         active, argument(ctx, 31));
+        }
+        g_originalIntroQueueEvent(rdram, ctx, runtime);
+    }
+
+    // With PS2X_MANHUNT_INTROLOG also: the game's millisecond timer (0x2517b0:
+    // performance counter 0 / 294912 + the base at gp-0x4B40) when the level start
+    // reads it, and every restart of the counter (0x346cf0).
+    constexpr uint32_t kTimerRead = 0x2517b0u;
+    constexpr uint32_t kCounterStart = 0x346cf0u;
+    PS2Runtime::RecompiledFunction g_originalTimerRead = nullptr;
+    PS2Runtime::RecompiledFunction g_originalCounterStart = nullptr;
+
+    void timerRead(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t from = argument(ctx, 31);
+        g_originalTimerRead(rdram, ctx, runtime);
+        if (from == 0x23de14u || from == 0x23dedcu)
+            std::fprintf(stderr, "[introtimer] t=%.3f from=0x%x counter=0x%08x base=%d ms -> %d ms\n", ps2xHostSeconds(), from,
+                         ctx->cop0_perf, static_cast<int32_t>(read32(rdram, 0x54dc70u - 0x4B40u)),
+                         static_cast<int32_t>(argument(ctx, 2)));
+    }
+
+    void counterStart(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static uint32_t s_lines = 0u;
+        if (s_lines++ < 400u)
+            std::fprintf(stderr, "[introtimer] t=%.3f counter restart from=0x%x (counter was 0x%08x)\n", ps2xHostSeconds(),
+                         argument(ctx, 31), ctx->cop0_perf);
+        g_originalCounterStart(rdram, ctx, runtime);
+    }
+
     void applyManhunt(PS2Runtime &runtime)
     {
+        {
+            // The game's millisecond timer divides performance counter 0 as a
+            // signed number and restarts it every frame, but not during a movie
+            // and the level load behind it. Past 2^31 cycles (7.3 s) the clock
+            // went negative and the intro's timed camera events never came: the
+            // black world after a movie skip 4-6 s in, and the Mall's start after
+            // the zoo. The counter now holds at 0x7FFFFFFF (PS2X_MANHUNT_PERFSAT=0: off).
+            const char *sat = std::getenv("PS2X_MANHUNT_PERFSAT");
+            if (!(sat && sat[0] == '0'))
+            {
+                ps2xSetPerfCounterSaturates(true);
+                std::fprintf(stderr, "[manhunt] the timer's performance counter holds at 2^31 cycles instead of turning negative\n");
+            }
+        }
         {
             const char *wide = std::getenv("PS2X_MANHUNT_WIDESCREEN");
             if (!(wide && wide[0] == '0'))
@@ -527,6 +677,25 @@ namespace
                 g_originalScriptSlice = runtime.lookupFunction(kScriptSlice);
                 if (g_originalScriptSlice)
                     runtime.registerFunction(kScriptSlice, &scriptSlice);
+            }
+            if (std::getenv("PS2X_MANHUNT_INTROLOG"))
+            {
+                g_originalIntroSequencer = runtime.lookupFunction(kIntroSequencer);
+                if (g_originalIntroSequencer)
+                    runtime.registerFunction(kIntroSequencer, &introSequencer);
+                std::fprintf(stderr, "[manhunt] intro sequencer log %s\n", g_originalIntroSequencer ? "on" : "unavailable");
+                g_originalIntroQueueEvent = runtime.lookupFunction(kIntroQueueEvent);
+                if (g_originalIntroQueueEvent)
+                    runtime.registerFunction(kIntroQueueEvent, &introQueueEvent);
+                g_originalIntroRequest = runtime.lookupFunction(kIntroRequest);
+                if (g_originalIntroRequest)
+                    runtime.registerFunction(kIntroRequest, &introRequest);
+                g_originalTimerRead = runtime.lookupFunction(kTimerRead);
+                if (g_originalTimerRead)
+                    runtime.registerFunction(kTimerRead, &timerRead);
+                g_originalCounterStart = runtime.lookupFunction(kCounterStart);
+                if (g_originalCounterStart)
+                    runtime.registerFunction(kCounterStart, &counterStart);
             }
         }
         {
