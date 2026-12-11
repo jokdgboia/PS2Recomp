@@ -116,18 +116,34 @@ namespace
     R5900Context *s_perfContext = nullptr;
     uint64_t s_perfOffset = 0u;
     uint32_t s_perfLastValue = 0u;
+    // ps2xSetPerfCounterSaturates: hold the counter at 0x7FFFFFFF instead of
+    // letting it run into bit 31 (the overflow flag). Manhunt's millisecond timer
+    // reads it as a signed number and restarts it every frame, but not during a
+    // movie and the level load behind it: past 2^31 cycles (7.3 s) its clock went
+    // negative, the intro's timed camera events waited for a time ~4.3 million s
+    // away and the intro stopped at its first camera cut (black world after a
+    // late movie skip; the Mall's start after the zoo). Opt-in per game.
+    std::atomic<bool> s_perfSaturates{false};
+
+    uint32_t perfValue(uint64_t eeCycle) noexcept
+    {
+        const uint64_t value = eeCycle - s_perfOffset;
+        if (s_perfSaturates.load(std::memory_order_relaxed) && value > 0x7FFFFFFFull)
+            return 0x7FFFFFFFu;
+        return static_cast<uint32_t>(value);
+    }
 
     void syncPerfCounter(R5900Context &context, uint64_t eeCycle) noexcept
     {
         if (context.cop0_perf != s_perfLastValue)
             s_perfOffset = eeCycle - context.cop0_perf; // the game wrote it
-        s_perfLastValue = static_cast<uint32_t>(eeCycle - s_perfOffset);
+        s_perfLastValue = perfValue(eeCycle);
         context.cop0_perf = s_perfLastValue;
     }
 
     void beginPerfContext(R5900Context &context, uint64_t eeCycle) noexcept
     {
-        s_perfLastValue = static_cast<uint32_t>(eeCycle - s_perfOffset);
+        s_perfLastValue = perfValue(eeCycle);
         context.cop0_perf = s_perfLastValue;
         s_perfContext = &context;
     }
@@ -3312,4 +3328,11 @@ void EeScheduler::loadState(Reader &r)
     s_diSince = 0.0;
     m_checkpointPending.store(true, std::memory_order_release);
     publishSnapshot();
+}
+
+// Game overrides (Manhunt): performance counter 0 holds at 0x7FFFFFFF rather
+// than running into its overflow bit (see s_perfSaturates).
+void ps2xSetPerfCounterSaturates(bool on)
+{
+    s_perfSaturates.store(on, std::memory_order_relaxed);
 }
