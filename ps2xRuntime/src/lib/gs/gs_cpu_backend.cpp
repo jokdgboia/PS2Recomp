@@ -2115,6 +2115,12 @@ void GSCpuBackend::DrawPrimitive(const GSPrimitiveBatch &batch)
                                  i, vx.x - static_cast<float>(ctx.xyoffset.ofx) / 16.0f, vx.y - static_cast<float>(ctx.xyoffset.ofy) / 16.0f, static_cast<double>(vx.z), vx.s, vx.t, vx.q, vx.u >> 4, vx.v >> 4,
                                  vx.r, vx.g, vx.b, vx.a, vx.fog);
                 }
+                // The probed pixel once this primitive is drawn.
+                if (s_probe.x >= 0)
+                    std::fprintf(stderr, "[probe]   pixel after: 0x%08x\n",
+                                 ReadVramUnlocked(ctx.frame.psm, GSInternal::framePageBaseToBlock(ctx.frame.fbp),
+                                                  std::max<uint32_t>(ctx.frame.fbw, 1u), static_cast<uint32_t>(s_probe.x),
+                                                  static_cast<uint32_t>(s_probe.y)));
             }
         }
     }
