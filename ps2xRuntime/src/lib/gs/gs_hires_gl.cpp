@@ -107,10 +107,22 @@ vec4 fetchTexel(vec2 uv)     // uv in PS2 texels
         vec2 c = (uv - 0.5 + 0.5 / uSrcScale) / uTexSize;
         if (uMip != 0)
         {
-            // Mip level and anisotropy from the derivatives of the unwrapped
-            // coordinate (fract() would make a seam of the smallest level).
-            vec2 dx = dFdx(c), dy = dFdy(c);
+            // Mip level and anisotropy from the derivatives of the coordinate:
+            // unwrapped along a repeating axis (fract() would make a seam of
+            // the smallest level), clamped along a clamping one. Where a
+            // clamping axis is outside the picture the GS reads its edge
+            // texels, so the full-size level does: blood decals are projected
+            // onto walls with coordinates far outside a small picture, and
+            // the smallest level (the whole picture averaged, red) covered
+            // those walls with big red triangles where the edge is clear.
             vec2 w = (uWrapU == 0 && uWrapV == 0) ? c : wrapCoord(c);
+            vec2 g = vec2(uWrapU == 1 ? w.x : c.x, uWrapV == 1 ? w.y : c.y);
+            vec2 dx = dFdx(g), dy = dFdy(g);
+            if (g != c)
+            {
+                dx = vec2(0.0);
+                dy = vec2(0.0);
+            }
             t = textureGrad(uTexture, w, dx, dy);
             if (uAlphaBase != 0)
                 t.a = textureLod(uTexture, w, 0.0).a; // cut-outs keep their full-size outline
@@ -933,7 +945,7 @@ void main()
         glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
     }
 
-    void drawRun(Renderer &r, const gs_hires::Stream &stream, const gs_hires::State &st, size_t first, size_t last)
+    void drawRunInner(Renderer &r, const gs_hires::Stream &stream, const gs_hires::State &st, size_t first, size_t last)
     {
         const GSDrawState &d = st.draw;
         const GSContext &ctx = d.context;
@@ -1376,6 +1388,126 @@ void main()
                     snapshotDrawn(r, target.fbo, w);
             }
             i = j;
+        }
+    }
+
+    // PS2X_HIRES_PROBE=x,y,seconds[,count]: the GPU side of PS2X_PROBE. After
+    // that many seconds, log the next count (default 60) draw runs with a
+    // primitive over frame buffer pixel (x, y): the texture they use, the first
+    // such primitive, and the scaled pixel before and after the run. Each
+    // texture is saved once as hprobe_tex_<hash>_<w>x<h>.rgba (raw RGBA, alpha
+    // as the GS keeps it) in the working directory. Diagnostic.
+    void drawRun(Renderer &r, const gs_hires::Stream &stream, const gs_hires::State &st, size_t first, size_t last)
+    {
+        struct Probe
+        {
+            bool on = false;
+            int x = 0, y = 0;
+            double after = 0.0;
+            unsigned count = 60u;
+            int type = -1; // PS2X_HIRES_PROBE_TYPE=n: only runs of that primitive type
+        };
+        static const Probe s_probe = []()
+        {
+            Probe p;
+            if (const char *text = std::getenv("PS2X_HIRES_PROBE"))
+            {
+                const int fields = std::sscanf(text, "%d,%d,%lf,%u", &p.x, &p.y, &p.after, &p.count);
+                p.on = fields >= 3;
+                if (fields < 4)
+                    p.count = 60u;
+            }
+            if (const char *text = std::getenv("PS2X_HIRES_PROBE_TYPE"))
+                p.type = std::atoi(text);
+            return p;
+        }();
+        static unsigned s_probed = 0u;
+        if (!s_probe.on || s_probed >= s_probe.count || ps2xHostSeconds() < s_probe.after ||
+            (s_probe.type >= 0 && static_cast<int>(st.draw.prim.type) != s_probe.type))
+        {
+            drawRunInner(r, stream, st, first, last);
+            return;
+        }
+        const float px = static_cast<float>(s_probe.x) + 0.5f, py = static_cast<float>(s_probe.y) + 0.5f;
+        size_t hit = last;
+        uint32_t hits = 0u;
+        for (size_t i = first; i < last; ++i)
+        {
+            const gs_hires::Prim &p = stream.prims[i];
+            bool covers = false;
+            if (p.count >= 3u)
+            {
+                const auto edge = [&](const gs_hires::Vertex &a, const gs_hires::Vertex &b)
+                { return (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x); };
+                const float e0 = edge(p.v[0], p.v[1]), e1 = edge(p.v[1], p.v[2]), e2 = edge(p.v[2], p.v[0]);
+                covers = (e0 >= 0.0f && e1 >= 0.0f && e2 >= 0.0f) || (e0 <= 0.0f && e1 <= 0.0f && e2 <= 0.0f);
+            }
+            else if (p.count == 2u)
+                covers = px >= std::min(p.v[0].x, p.v[1].x) && px <= std::max(p.v[0].x, p.v[1].x) &&
+                         py >= std::min(p.v[0].y, p.v[1].y) && py <= std::max(p.v[0].y, p.v[1].y);
+            if (covers)
+            {
+                if (hit == last)
+                    hit = i;
+                ++hits;
+            }
+        }
+        if (hits == 0u)
+        {
+            drawRunInner(r, stream, st, first, last);
+            return;
+        }
+        ++s_probed;
+        const GSDrawState &d = st.draw;
+        const GSContext &ctx = d.context;
+        const auto readPixel = [&](uint8_t out[4])
+        {
+            out[0] = out[1] = out[2] = out[3] = 0u;
+            auto it = r.surfaces.find(ctx.frame.fbp);
+            if (it == r.surfaces.end() || it->second.fbo == 0)
+                return;
+            const Surface &s = it->second;
+            GLint previous = 0;
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, s.fbo);
+            glReadPixels(s_probe.x * s.scale + s.scale / 2, s_probe.y * s.scale + s.scale / 2, 1, 1, GL_RGBA,
+                         GL_UNSIGNED_BYTE, out);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(previous));
+        };
+        uint8_t before[4], after[4];
+        readPixel(before);
+        drawRunInner(r, stream, st, first, last);
+        readPixel(after);
+        const gs_hires::Texture *tex = st.texture.get();
+        std::fprintf(stderr,
+                     "[hprobe] t=%.2f type=%u tme=%u abe=%u fst=%u lin=%u fge=%u fb=%u/%02x msk=%08x z=%u/%02x/%s "
+                     "tex=(tbp=%u tbw=%u psm=0x%x tw=%u th=%u tfx=%u tcc=%u cbp=%u) src=%d decoded=%s %ux%u hash=%016llx minA=%u "
+                     "clamp=%llx alpha=%llx test=%llx prims=%zu covering=%u before=(%u,%u,%u,%u) after=(%u,%u,%u,%u)\n",
+                     ps2xHostSeconds(), static_cast<unsigned>(d.prim.type), d.prim.tme ? 1u : 0u, d.prim.abe ? 1u : 0u,
+                     d.prim.fst ? 1u : 0u, d.linearFilter ? 1u : 0u, d.prim.fge ? 1u : 0u, ctx.frame.fbp, ctx.frame.psm,
+                     ctx.frame.fbmsk, ctx.zbuf.zbp, ctx.zbuf.psm, ctx.zbuf.zmask ? "ro" : "rw", ctx.tex0.tbp0, ctx.tex0.tbw,
+                     ctx.tex0.psm, ctx.tex0.tw, ctx.tex0.th, ctx.tex0.tfx, ctx.tex0.tcc, ctx.tex0.cbp, st.sourceFbp,
+                     tex ? "yes" : "no", tex ? tex->width : 0u, tex ? tex->height : 0u,
+                     static_cast<unsigned long long>(tex ? tex->hash : 0u), tex ? tex->minAlpha : 0u,
+                     static_cast<unsigned long long>(ctx.clamp), static_cast<unsigned long long>(ctx.alpha),
+                     static_cast<unsigned long long>(ctx.test), last - first, hits, before[0], before[1], before[2], before[3],
+                     after[0], after[1], after[2], after[3]);
+        const gs_hires::Prim &p = stream.prims[hit];
+        for (uint32_t k = 0; k < p.count && k < 3u; ++k)
+            std::fprintf(stderr, "[hprobe]   v%u xy=(%.3f,%.3f) z=%.0f stq=(%.6g,%.6g,%.6g) rgba=(%u,%u,%u,%u) fog=%u\n", k,
+                         p.v[k].x, p.v[k].y, p.v[k].z, p.v[k].s, p.v[k].t, p.v[k].q, p.v[k].r, p.v[k].g, p.v[k].b, p.v[k].a,
+                         p.v[k].fog);
+        static std::unordered_set<uint64_t> s_saved;
+        if (tex && s_saved.size() < 32u && s_saved.insert(tex->hash).second)
+        {
+            char name[96];
+            std::snprintf(name, sizeof(name), "hprobe_tex_%016llx_%ux%u.rgba", static_cast<unsigned long long>(tex->hash),
+                          tex->width, tex->height);
+            if (FILE *f = std::fopen(name, "wb"))
+            {
+                std::fwrite(tex->rgba.data(), sizeof(uint32_t), tex->rgba.size(), f);
+                std::fclose(f);
+            }
         }
     }
 
