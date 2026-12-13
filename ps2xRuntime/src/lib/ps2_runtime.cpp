@@ -1235,6 +1235,20 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     s_lastWidth = width;
     s_lastHeight = height;
 
+    // While the GPU's scaled picture is shown the software GS draws next to
+    // nothing (gs_hires::gpuOnly) and the window does not show this texture.
+    // Updating it anyway made the window thread wait for the GPU to finish the
+    // queued redraw (15-50 ms in heavy scenes at 5x), and the GPU then sat idle
+    // while the next redraw was built: at 80% busy the game fell to 18 fps.
+    // (Test shots of the PS2-sized picture run with PS2X_GPU_ONLY=0.)
+    if (gs_hires::gpuOnly())
+    {
+        outWidth = width;
+        outHeight = height;
+        s_hasUploadedFrame = true;
+        return;
+    }
+
     std::fill(s_uploadBuffer.begin(), s_uploadBuffer.end(), 0u);
     if (!framePixels->empty() && width != 0u && height != 0u)
     {

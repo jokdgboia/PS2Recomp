@@ -46,6 +46,7 @@ layout(location = 2) in vec3 aTex;    // s, t, q (texels with q = 1 for UV)
 layout(location = 3) in float aFog;   // 0..255
 uniform vec2 uTarget;                 // frame buffer size in PS2 pixels
 uniform float uScale;
+uniform float uZBias;                 // a 16-bit depth buffer: rounding there truncates as the GS does
 out vec4 vColor;
 out vec3 vTex;
 out float vFog;
@@ -54,7 +55,7 @@ void main()
 {
     // The GS samples a pixel at its corner: half a (scaled) pixel later.
     vec2 p = aPos.xy + vec2(0.5 / uScale);
-    gl_Position = vec4(p / uTarget * 2.0 - 1.0, aPos.z * 2.0 - 1.0, 1.0);
+    gl_Position = vec4(p / uTarget * 2.0 - 1.0, (aPos.z + uZBias) * 2.0 - 1.0, 1.0);
     vColor = aColor;
     vFlatColor = aColor;
     vTex = aTex;
@@ -235,7 +236,9 @@ void main()
     outColor = vec4(c.rgb / 255.0, min(a / 128.0, 1.0));
     // The GS truncates the interpolated Z to whole steps before the test and
     // the write: a lamp's visibility square and the bulb within one step of
-    // it are equal there (visible), not a hair behind.
+    // it are equal there (visible), not a hair behind. Only where 16-bit depth
+    // buffers cannot do it (initRenderer's check): writing the depth here turns
+    // off the GPU's hidden-surface removal for every draw.
     gl_FragDepth = uZQuant > 0.0 ? floor(gl_FragCoord.z * uZQuant + 0.01) / uZQuant : gl_FragCoord.z;
 }
 )";
@@ -253,10 +256,12 @@ void main()
 
     const char *const kCopyFragmentShader = R"(#version 330
 uniform sampler2D uSource;
+uniform ivec2 uOffset; // the target pixel of the source's first texel
+uniform int uDivide;   // target pixels per source texel (1, or the scale for uploads)
 out vec4 outColor;
 void main()
 {
-    outColor = texelFetch(uSource, ivec2(gl_FragCoord.xy), 0);
+    outColor = texelFetch(uSource, (ivec2(gl_FragCoord.xy) - uOffset) / uDivide, 0);
 }
 )";
 
@@ -272,6 +277,7 @@ void main()
         GLuint fbo = 0, color = 0, depth = 0;
         uint32_t width = 0, height = 0; // PS2 pixels
         int scale = 1;
+        bool depth16 = false; // 16-bit depth (useDepth16), else 32-bit float
     };
 
     struct GlVertex
@@ -286,10 +292,18 @@ void main()
     {
         bool tried = false, ready = false;
         GLuint program = 0, vao = 0, vbo = 0;
+        GLuint programNoDiscard = 0; // the same shader without discard (draws without an alpha test), 0: none
         GLint uTarget = -1, uScale = -1, uTexMode = -1, uTexture = -1, uTexSize = -1, uTexDims = -1, uSrcScale = -1,
               uFst = -1, uLinear = -1, uWrapU = -1, uWrapV = -1, uTfx = -1, uTcc = -1, uIip = -1, uFog = -1,
-              uFogColor = -1, uAtst = -1, uAref = -1, uAlphaPass = -1, uMip = -1, uAlphaBase = -1, uZQuant = -1, uNative = -1;
+              uFogColor = -1, uAtst = -1, uAref = -1, uAlphaPass = -1, uMip = -1, uAlphaBase = -1, uZQuant = -1, uNative = -1,
+              uZBias = -1;
         float maxAniso = 1.0f; // 1: anisotropic filtering unavailable
+        // 16-bit Z (the GS's whole steps) by 16-bit depth buffers instead of a
+        // depth write in the shader (checkDepth16): the depth shift that makes
+        // the GPU's conversion truncate like the GS, in 0..1 depth units.
+        bool depth16 = false;
+        float zBias16 = 0.0f;
+        bool warnedMixedZ = false;
         std::unordered_map<uint32_t, Surface> surfaces;
         struct CachedTexture
         {
@@ -329,7 +343,7 @@ void main()
         GLuint snapshotFbo = 0;
         std::vector<FeedbackRect> snapshotValid;
         uint64_t statCopiesSkipped = 0;
-        GLint copySource = -1;
+        GLint copySource = -1, copyOffset = -1, copyDivide = -1;
         double statCopySeconds = 0.0;        // CPU time in region copies (PS2X_HIRES_STATS)
         double statWideSeconds = 0.0;        // CPU time in widenFlatDraws
         double statPassSeconds = 0.0, statPassMax = 0.0; // whole update() passes
@@ -342,6 +356,20 @@ void main()
         uint64_t statGpuPasses = 0;
         uint32_t statLastFbp = 0xFFFFFFFFu;
         uint64_t statWideFlats = 0, statWideChecks = 0;
+        // Changes of the frame buffer drawn into (bindDraw): each ends a render
+        // pass. Cheap on the M4 as measured (a region copy, two of them, cost
+        // ~0.03 ms of GPU time at 5x), but worth counting where a scene is slow.
+        GLuint lastDrawFbo = 0xFFFFFFFFu;
+        uint64_t statTargetSwitches = 0;
+        // PS2X_HIRES_PASS_TRACE=seconds: the targets of one update() pass in
+        // order, with the draw runs and primitives each got (bindDraw, drawRun).
+        bool tracePass = false;
+        struct TraceStep
+        {
+            GLuint fbo;
+            uint32_t runs, prims;
+        };
+        std::vector<TraceStep> passTrace;
         uint64_t unsupportedBlends = 0;
         bool haveDisplay = false;
         uint32_t displayFbp = 0, displayX = 0, displayY = 0;
@@ -373,6 +401,20 @@ void main()
         return s_renderer;
     }
 
+    // Binds the frame buffer to draw into (GL_FRAMEBUFFER or GL_DRAW_FRAMEBUFFER),
+    // counting changes of it for PS2X_HIRES_STATS.
+    void bindDraw(Renderer &r, GLenum which, GLuint fbo)
+    {
+        glBindFramebuffer(which, fbo);
+        if (fbo != r.lastDrawFbo)
+        {
+            r.lastDrawFbo = fbo;
+            ++r.statTargetSwitches;
+            if (r.tracePass)
+                r.passTrace.push_back(Renderer::TraceStep{fbo, 0u, 0u});
+        }
+    }
+
     // A draw that reads the frame buffer it writes sees the pixels as they are
     // before it (as on the GS): each primitive of such a run reads a snapshot
     // of the region it samples, refreshed just before it is drawn.
@@ -388,7 +430,7 @@ void main()
             }
             glBindTexture(GL_TEXTURE_2D, r.feedbackTexture);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-            glBindFramebuffer(GL_FRAMEBUFFER, r.feedbackFbo);
+            bindDraw(r, GL_FRAMEBUFFER, r.feedbackFbo);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r.feedbackTexture, 0);
             r.feedbackW = w;
             r.feedbackH = h;
@@ -449,13 +491,15 @@ void main()
             // Drawn: the feedback texture has the target's size, so each pixel
             // copies the one at the same place. The caller sets the program,
             // scissor and blending again (bind() and drawRun's restore).
-            glBindFramebuffer(GL_FRAMEBUFFER, r.feedbackFbo);
+            bindDraw(r, GL_FRAMEBUFFER, r.feedbackFbo);
             glEnable(GL_SCISSOR_TEST);
             glScissor(x0 * sc, y0 * sc, (x1 - x0) * sc, (y1 - y0) * sc);
             glDisable(GL_BLEND);
             glDisable(GL_DEPTH_TEST);
             glUseProgram(r.copyProgram);
             glUniform1i(r.copySource, 0);
+            glUniform2i(r.copyOffset, 0, 0);
+            glUniform1i(r.copyDivide, 1);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, s.color);
             glBindVertexArray(r.copyVao);
@@ -464,7 +508,7 @@ void main()
         else
         {
             glBindFramebuffer(GL_READ_FRAMEBUFFER, s.fbo);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, r.feedbackFbo);
+            bindDraw(r, GL_DRAW_FRAMEBUFFER, r.feedbackFbo);
             glDisable(GL_SCISSOR_TEST);
             glBlitFramebuffer(x0 * sc, y0 * sc, x1 * sc, y1 * sc, x0 * sc, y0 * sc, x1 * sc, y1 * sc, GL_COLOR_BUFFER_BIT, GL_NEAREST);
         }
@@ -500,10 +544,187 @@ void main()
         return shader;
     }
 
+    // PS2X_HIRES_ZQUANT=0: compare exact depths (before the lamp fix).
+    bool zQuantOn()
+    {
+        static const bool s_on = []()
+        {
+            const char *text = std::getenv("PS2X_HIRES_ZQUANT");
+            return !(text && text[0] == '0');
+        }();
+        return s_on;
+    }
+
+    // Can 16-bit depth buffers compare in the GS's whole Z steps? The GS
+    // truncates Z to the buffer's steps before the test; a shader writing the
+    // depth did it, but that turns off the GPU's hidden-surface removal (every
+    // covered pixel shaded: 75% against 53% GPU at 5x in the rainy train yard).
+    // A 16-bit buffer quantizes in the hardware if the GPU converts a fragment's
+    // depth to the buffer's 16 bits before the test. Checked on a 1x1 target:
+    // depths within one step must compare equal, and whether the conversion
+    // rounds or truncates gives the shift (r.zBias16) that makes it truncate.
+    // Anything unexpected keeps the depth write in the shader.
+    void checkDepth16(Renderer &r)
+    {
+        static const char *const kTestVertex = R"(#version 330
+uniform float uZ;
+void main()
+{
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    gl_Position = vec4(p * 2.0 - 1.0, uZ * 2.0 - 1.0, 1.0);
+}
+)";
+        static const char *const kTestFragment = R"(#version 330
+out vec4 outColor;
+void main()
+{
+    outColor = vec4(1.0);
+}
+)";
+        GLint viewport[4], program = 0, vao = 0, drawFbo = 0, readFbo = 0, depthFunc = 0, texture = 0;
+        GLboolean depthTest = glIsEnabled(GL_DEPTH_TEST), scissor = glIsEnabled(GL_SCISSOR_TEST), blend = glIsEnabled(GL_BLEND),
+                  depthMask = GL_TRUE;
+        GLfloat clearColor[4], clearDepth = 1.0f;
+        glGetIntegerv(GL_VIEWPORT, viewport);
+        glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
+        glGetIntegerv(GL_DEPTH_FUNC, &depthFunc);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+        glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
+        glGetFloatv(GL_COLOR_CLEAR_VALUE, clearColor);
+        glGetFloatv(GL_DEPTH_CLEAR_VALUE, &clearDepth);
+
+        const char *outcome = "the shader writes the depth";
+        const GLuint vs = compile(GL_VERTEX_SHADER, kTestVertex), fs = compile(GL_FRAGMENT_SHADER, kTestFragment);
+        GLuint testProgram = 0, testVao = 0, color = 0, depth = 0, fbo = 0;
+        if (vs && fs)
+        {
+            testProgram = glCreateProgram();
+            glAttachShader(testProgram, vs);
+            glAttachShader(testProgram, fs);
+            glLinkProgram(testProgram);
+            GLint linked = 0;
+            glGetProgramiv(testProgram, GL_LINK_STATUS, &linked);
+            if (!linked)
+            {
+                glDeleteProgram(testProgram);
+                testProgram = 0;
+            }
+        }
+        if (vs)
+            glDeleteShader(vs);
+        if (fs)
+            glDeleteShader(fs);
+        if (testProgram != 0)
+        {
+            glGenVertexArrays(1, &testVao);
+            glGenTextures(1, &color);
+            glBindTexture(GL_TEXTURE_2D, color);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glGenTextures(1, &depth);
+            glBindTexture(GL_TEXTURE_2D, depth);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT16, 1, 1, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glGenFramebuffers(1, &fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
+            if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+            {
+                glViewport(0, 0, 1, 1);
+                glDisable(GL_SCISSOR_TEST);
+                glDisable(GL_BLEND);
+                glEnable(GL_DEPTH_TEST);
+                glUseProgram(testProgram);
+                glBindVertexArray(testVao);
+                const GLint uZ = glGetUniformLocation(testProgram, "uZ");
+                // Store `base` (in steps), then draw `probe` with `func`: drawn?
+                const auto passes = [&](double base, double probe, GLenum func)
+                {
+                    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                    glDepthMask(GL_TRUE);
+                    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+                    glClearDepth(0.0);
+                    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                    glDepthFunc(GL_ALWAYS);
+                    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+                    glUniform1f(uZ, static_cast<float>(base / 65535.0));
+                    glDrawArrays(GL_TRIANGLES, 0, 3);
+                    glDepthFunc(func);
+                    glDepthMask(GL_FALSE);
+                    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                    glUniform1f(uZ, static_cast<float>(probe / 65535.0));
+                    glDrawArrays(GL_TRIANGLES, 0, 3);
+                    uint8_t pixel[4] = {0, 0, 0, 0};
+                    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+                    return pixel[0] != 0;
+                };
+                // How a stored depth converts: 1000.75 steps reads back as 1001 or 1000.
+                passes(1000.75, 1000.75, GL_ALWAYS);
+                uint16_t stored = 0;
+                glReadPixels(0, 0, 1, 1, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, &stored);
+                const bool rounds = stored == 1001u, truncates = stored == 1000u;
+                // Two depths in the same step: equal (>= passes, > fails), and a
+                // probe below the stored depth must not lose to it.
+                const double lo = rounds ? 1000.6 : 1000.2, hi = rounds ? 1001.4 : 1000.9;
+                if ((rounds || truncates) && passes(1000.75, lo, GL_GEQUAL) &&
+                    !passes(1000.75, hi, GL_GREATER) && passes(1000.75, hi, GL_GEQUAL))
+                {
+                    r.depth16 = true;
+                    // floor(z + 0.01), as the shader did: round(z - 0.49) or trunc(z + 0.01).
+                    r.zBias16 = static_cast<float>((rounds ? 0.01 - 0.5 : 0.01) / 65535.0);
+                    outcome = rounds ? "16-bit depth buffers (the GPU rounds; shifted half a step)"
+                                     : "16-bit depth buffers (the GPU truncates)";
+                }
+                else
+                    std::fprintf(stderr, "[hires] 16-bit depth check: stored %u, unexpected comparisons\n", stored);
+            }
+            glDeleteFramebuffers(1, &fbo);
+            glDeleteTextures(1, &color);
+            glDeleteTextures(1, &depth);
+            glDeleteVertexArrays(1, &testVao);
+            glDeleteProgram(testProgram);
+        }
+        std::fprintf(stderr, "[hires] 16-bit Z in whole steps: %s\n", outcome);
+
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(drawFbo));
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(readFbo));
+        r.lastDrawFbo = 0xFFFFFFFFu;
+        glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+        glUseProgram(static_cast<GLuint>(program));
+        glBindVertexArray(static_cast<GLuint>(vao));
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture));
+        if (depthTest) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+        if (scissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+        if (blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+        glDepthFunc(static_cast<GLenum>(depthFunc));
+        glDepthMask(depthMask);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glClearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
+        glClearDepth(clearDepth);
+    }
+
     bool initRenderer(Renderer &r)
     {
+        if (zQuantOn())
+            checkDepth16(r);
         const GLuint vs = compile(GL_VERTEX_SHADER, kVertexShader);
-        const GLuint fs = compile(GL_FRAGMENT_SHADER, kFragmentShader);
+        // The depth write only where 16-bit buffers cannot quantize (checkDepth16).
+        std::string fragment = kFragmentShader;
+        const auto dropLines = [&fragment](const char *needle)
+        {
+            for (size_t at; (at = fragment.find(needle)) != std::string::npos;)
+            {
+                const size_t start = fragment.rfind('\n', at) + 1;
+                fragment.erase(start, fragment.find('\n', at) + 1 - start);
+            }
+        };
+        if (r.depth16 || !zQuantOn())
+            dropLines("gl_FragDepth =");
+        const GLuint fs = compile(GL_FRAGMENT_SHADER, fragment.c_str());
         if (!vs || !fs)
             return false;
         r.program = glCreateProgram();
@@ -541,6 +762,72 @@ void main()
         r.uAtst = loc("uAtst");
         r.uAref = loc("uAref");
         r.uAlphaPass = loc("uAlphaPass");
+        r.uZBias = loc("uZBias");
+        {
+            // The same shader without discard, for draws without an alpha test
+            // (most): a shader that may discard keeps the GPU from removing
+            // hidden pixels before shading them (53% against 44% GPU at 5x in
+            // the train yard). The draws set uniforms by r.program's locations,
+            // so the twin's must be the same: it keeps the test's inputs alive
+            // (kill is never true there; its draws have uAlphaPass 0).
+            std::string plain = fragment;
+            const std::string discard1 = "    if (uAlphaPass == 1 && !pass) discard;\n";
+            const std::string discard2 = "    if (uAlphaPass == 2 && pass) discard;\n";
+            const std::string colour = "    outColor = vec4(c.rgb / 255.0, min(a / 128.0, 1.0));\n";
+            const size_t at1 = plain.find(discard1), at2 = plain.find(discard2), atColour = plain.find(colour);
+            GLuint twin = 0;
+            if (at1 != std::string::npos && at2 == at1 + discard1.size() && atColour == at2 + discard2.size())
+            {
+                plain.replace(at1, discard1.size() + discard2.size() + colour.size(),
+                              "    bool kill = (uAlphaPass == 1 && !pass) || (uAlphaPass == 2 && pass);\n" + colour +
+                                  "    if (kill) outColor = vec4(0.0);\n");
+                const GLuint tvs = compile(GL_VERTEX_SHADER, kVertexShader), tfs = compile(GL_FRAGMENT_SHADER, plain.c_str());
+                if (tvs && tfs)
+                {
+                    twin = glCreateProgram();
+                    glAttachShader(twin, tvs);
+                    glAttachShader(twin, tfs);
+                    glLinkProgram(twin);
+                    GLint linked = 0;
+                    glGetProgramiv(twin, GL_LINK_STATUS, &linked);
+                    if (!linked)
+                    {
+                        glDeleteProgram(twin);
+                        twin = 0;
+                    }
+                }
+                if (tvs)
+                    glDeleteShader(tvs);
+                if (tfs)
+                    glDeleteShader(tfs);
+            }
+            const char *why = twin ? nullptr : "did not build";
+            if (twin)
+            {
+                GLint count = 0, twinCount = 0;
+                glGetProgramiv(r.program, GL_ACTIVE_UNIFORMS, &count);
+                glGetProgramiv(twin, GL_ACTIVE_UNIFORMS, &twinCount);
+                if (count != twinCount)
+                    why = "other uniforms";
+                for (GLint i = 0; i < count && !why; ++i)
+                {
+                    char name[128];
+                    GLint size = 0;
+                    GLenum type = 0;
+                    glGetActiveUniform(r.program, static_cast<GLuint>(i), sizeof(name), nullptr, &size, &type, name);
+                    if (glGetUniformLocation(r.program, name) != glGetUniformLocation(twin, name))
+                        why = "uniforms elsewhere";
+                }
+            }
+            if (why)
+            {
+                if (twin)
+                    glDeleteProgram(twin);
+                std::fprintf(stderr, "[hires] shader without discard: %s; one shader for all draws\n", why);
+            }
+            else
+                r.programNoDiscard = twin;
+        }
         r.uMip = loc("uMip");
         r.uAlphaBase = loc("uAlphaBase");
         r.uZQuant = loc("uZQuant");
@@ -590,6 +877,8 @@ void main()
                 {
                     r.copyProgram = program;
                     r.copySource = glGetUniformLocation(program, "uSource");
+                    r.copyOffset = glGetUniformLocation(program, "uOffset");
+                    r.copyDivide = glGetUniformLocation(program, "uDivide");
                     glGenVertexArrays(1, &r.copyVao);
                 }
                 else
@@ -603,6 +892,26 @@ void main()
         std::fprintf(stderr, "[hires] GPU redraw at %dx; smooth textures %s (anisotropic up to %.0fx)\n", gs_hires::scale(),
                      gs_hires::smoothTextures() ? "on" : "off", r.maxAniso);
         return true;
+    }
+
+    // The surface's depth as a 16-bit buffer (checkDepth16), cleared like a new
+    // surface's: at its first draw with 16-bit Z, before which its depth holds
+    // nothing of that format. Its frame buffer is bound.
+    void useDepth16(Surface &s)
+    {
+        const GLsizei w = static_cast<GLsizei>(s.width * s.scale), h = static_cast<GLsizei>(s.height * s.scale);
+        glDeleteTextures(1, &s.depth);
+        glGenTextures(1, &s.depth);
+        glBindTexture(GL_TEXTURE_2D, s.depth);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT16, w, h, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, s.depth, 0);
+        glDisable(GL_SCISSOR_TEST);
+        glDepthMask(GL_TRUE);
+        glClearDepth(0.0);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        s.depth16 = true;
     }
 
     Surface &surfaceFor(Renderer &r, uint32_t fbp, uint32_t width)
@@ -619,6 +928,7 @@ void main()
         s.width = width;
         s.height = std::max<uint32_t>(width, 512u);
         s.scale = gs_hires::scale();
+        s.depth16 = false;
         const GLsizei w = static_cast<GLsizei>(s.width * s.scale), h = static_cast<GLsizei>(s.height * s.scale);
         glGenTextures(1, &s.color);
         glBindTexture(GL_TEXTURE_2D, s.color);
@@ -638,7 +948,7 @@ void main()
             r.snapshotValid.clear(); // a reused name: its snapshot regions are not this surface's
             r.snapshotFbo = 0;
         }
-        glBindFramebuffer(GL_FRAMEBUFFER, s.fbo);
+        bindDraw(r, GL_FRAMEBUFFER, s.fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s.color, 0);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, s.depth, 0);
         glViewport(0, 0, w, h);
@@ -1073,14 +1383,69 @@ void main()
 
         // Flat shading: the last vertex's colour (the shader takes the
         // provoking vertex, set to the last one).
-        glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
+        bindDraw(r, GL_FRAMEBUFFER, target.fbo);
+        if (r.depth16)
+        {
+            const bool zte = ((ctx.test >> 16) & 1u) != 0u;
+            const uint32_t ztst = static_cast<uint32_t>((ctx.test >> 17) & 3u);
+            const bool usesDepth = (zte && ztst != 1u) || (!ctx.zbuf.zmask && !(zte && ztst == 0u));
+            const bool z16 = (ctx.zbuf.psm & 0x0Fu) >= 2u;
+            if (usesDepth && z16 && !target.depth16)
+                useDepth16(target);
+            else if (usesDepth && !z16 && target.depth16 && !r.warnedMixedZ)
+            {
+                r.warnedMixedZ = true;
+                std::fprintf(stderr, "[hires] a %s-bit Z draw into fbp %u, whose depth is 16-bit: compared in 16 bits\n",
+                             (ctx.zbuf.psm & 0x0Fu) == 0u ? "32" : "24", ctx.frame.fbp);
+            }
+        }
+        if (r.tracePass && !r.passTrace.empty())
+        {
+            ++r.passTrace.back().runs;
+            r.passTrace.back().prims += static_cast<uint32_t>(last - first);
+        }
         glViewport(0, 0, static_cast<GLsizei>(target.width * target.scale), static_cast<GLsizei>(target.height * target.scale));
         glEnable(GL_SCISSOR_TEST);
         glScissor(static_cast<GLint>(ctx.scissor.x0 * target.scale), static_cast<GLint>(ctx.scissor.y0 * target.scale),
                   static_cast<GLsizei>((ctx.scissor.x1 - ctx.scissor.x0 + 1u) * target.scale),
                   static_cast<GLsizei>((ctx.scissor.y1 - ctx.scissor.y0 + 1u) * target.scale));
 
-        glUseProgram(r.program);
+        // The alpha test splits a draw into the pixels that pass and those
+        // that fail (drawn per AFAIL). When the lowest possible alpha of the
+        // draw already passes (opaque textures, the usual case), one pass
+        // without the test is the same.
+        const bool ateEarly = (ctx.test & 1u) != 0u;
+        const uint32_t atstEarly = static_cast<uint32_t>((ctx.test >> 1) & 7u);
+        bool testNeeded = ateEarly && atstEarly != 1u;
+        if (testNeeded && (atstEarly == 5u || atstEarly == 6u))
+        {
+            uint32_t minAv = 255u;
+            for (size_t i = first; i < last; ++i)
+                for (uint32_t k = 0; k < stream.prims[i].count; ++k)
+                    minAv = std::min<uint32_t>(minAv, stream.prims[i].v[k].a);
+            uint32_t minA = minAv; // untextured, or the texture's alpha unused
+            if (texMode != 0 && ctx.tex0.tcc != 0u)
+            {
+                uint32_t minAt = (texMode == 1 && st.texture) ? st.texture->minAlpha : 0u;
+                if (hd)
+                    minAt = std::min<uint32_t>(minAt, hd->minAlpha);
+                if (ctx.tex0.tfx == 0u)
+                    minA = (minAt * minAv) >> 7;
+                else if (ctx.tex0.tfx == 2u)
+                    minA = std::min<uint32_t>(255u, minAt + minAv);
+                else
+                    minA = minAt;
+            }
+            const uint32_t aref = static_cast<uint32_t>((ctx.test >> 4) & 0xFFu);
+            if ((atstEarly == 5u && minA >= aref) || (atstEarly == 6u && minA > aref))
+                testNeeded = false;
+        }
+
+        // Without the test, the program that cannot discard: a shader that may
+        // discard keeps the GPU from removing hidden pixels before shading them.
+        const GLuint runProgram = (!testNeeded && r.programNoDiscard != 0) ? r.programNoDiscard : r.program;
+
+        glUseProgram(runProgram);
         glUniform2f(r.uTarget, static_cast<float>(target.width), static_cast<float>(target.height));
         glUniform1f(r.uScale, static_cast<float>(target.scale));
         glUniform1i(r.uIip, d.prim.iip ? 1 : 0);
@@ -1171,13 +1536,9 @@ void main()
         glDepthFunc(zte ? kDepthFunc[ztst] : GL_ALWAYS);
         const bool zWrite = !ctx.zbuf.zmask && !(zte && ztst == 0u);
         {
-            static const bool s_zQuant = []()
-            {
-                const char *text = std::getenv("PS2X_HIRES_ZQUANT"); // 0: compare exact depths (as before)
-                return !(text && text[0] == '0');
-            }();
             const bool z16 = (ctx.zbuf.psm & 0x0Fu) >= 2u;
-            glUniform1f(r.uZQuant, s_zQuant && z16 ? 65535.0f : 0.0f);
+            glUniform1f(r.uZQuant, !r.depth16 && zQuantOn() && z16 ? 65535.0f : 0.0f);
+            glUniform1f(r.uZBias, r.depth16 && z16 && target.depth16 ? r.zBias16 : 0.0f);
         }
         const uint32_t fbmsk = ctx.frame.fbmsk;
         const bool rgb24 = ctx.frame.psm == GS_PSM_CT24;
@@ -1186,35 +1547,6 @@ void main()
 
         if (!setBlend(ctx.alpha, d.prim.abe))
             ++r.unsupportedBlends;
-
-        // The alpha test splits a draw into the pixels that pass and those
-        // that fail (drawn per AFAIL). When the lowest possible alpha of the
-        // draw already passes (opaque textures, the usual case), one pass
-        // without the test is the same.
-        bool testNeeded = ate && atst != 1u;
-        if (testNeeded && (atst == 5u || atst == 6u))
-        {
-            uint32_t minAv = 255u;
-            for (size_t i = first; i < last; ++i)
-                for (uint32_t k = 0; k < stream.prims[i].count; ++k)
-                    minAv = std::min<uint32_t>(minAv, stream.prims[i].v[k].a);
-            uint32_t minA = minAv; // untextured, or the texture's alpha unused
-            if (texMode != 0 && ctx.tex0.tcc != 0u)
-            {
-                uint32_t minAt = (texMode == 1 && st.texture) ? st.texture->minAlpha : 0u;
-                if (hd)
-                    minAt = std::min<uint32_t>(minAt, hd->minAlpha);
-                if (ctx.tex0.tfx == 0u)
-                    minA = (minAt * minAv) >> 7;
-                else if (ctx.tex0.tfx == 2u)
-                    minA = std::min<uint32_t>(255u, minAt + minAv);
-                else
-                    minA = minAt;
-            }
-            const uint32_t aref = static_cast<uint32_t>((test >> 4) & 0xFFu);
-            if ((atst == 5u && minA >= aref) || (atst == 6u && minA > aref))
-                testNeeded = false;
-        }
 
         // A test that drops failing pixels (AFAIL KEEP): averaged alpha would
         // thin cut-outs (fences, foliage) out with distance; keep the
@@ -1288,7 +1620,7 @@ void main()
         // groups are drawn before the next copy is taken.
         const auto bind = [&]()
         {
-            glBindFramebuffer(GL_FRAMEBUFFER, target.fbo);
+            bindDraw(r, GL_FRAMEBUFFER, target.fbo);
             glEnable(GL_SCISSOR_TEST);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, textureId);
@@ -1300,7 +1632,7 @@ void main()
                           static_cast<GLsizei>((ctx.scissor.y1 - ctx.scissor.y0 + 1u) * target.scale));
                 glEnable(GL_DEPTH_TEST);
                 setBlend(ctx.alpha, d.prim.abe);
-                glUseProgram(r.program);
+                glUseProgram(runProgram);
             }
         };
         using Rect = FeedbackRect;
@@ -1528,9 +1860,37 @@ void main()
                      GL_UNSIGNED_BYTE, pixels.data());
         ++g_updateStats.frameUploads;
         g_updateStats.frameUploadBytes += static_cast<uint64_t>(u.w) * u.h * 4u;
+        const GLint sc = target.scale;
+        if (r.copyProgram != 0)
+        {
+            // Drawn, not blitted: on macOS a blit commits the command buffer and
+            // waits for the GPU, which then sits idle while the rest of the frame
+            // is built (the train yard uploads twice a frame). Each target pixel
+            // takes the uploaded pixel it lies in (nearest, as the blit did); the
+            // next draw run sets its own program, blending and depth state.
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            bindDraw(r, GL_FRAMEBUFFER, target.fbo);
+            glViewport(0, 0, static_cast<GLsizei>(target.width * sc), static_cast<GLsizei>(target.height * sc));
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(static_cast<GLint>(u.x) * sc, static_cast<GLint>(u.y) * sc, static_cast<GLsizei>(u.w) * sc,
+                      static_cast<GLsizei>(u.h) * sc);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glDisable(GL_BLEND);
+            glDisable(GL_DEPTH_TEST);
+            glUseProgram(r.copyProgram);
+            glUniform1i(r.copySource, 0);
+            glUniform2i(r.copyOffset, static_cast<GLint>(u.x) * sc, static_cast<GLint>(u.y) * sc);
+            glUniform1i(r.copyDivide, sc);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, r.uploadTexture);
+            glBindVertexArray(r.copyVao);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            return;
+        }
         glBindFramebuffer(GL_READ_FRAMEBUFFER, r.uploadFbo);
         glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r.uploadTexture, 0);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.fbo);
+        bindDraw(r, GL_DRAW_FRAMEBUFFER, target.fbo);
         glDisable(GL_SCISSOR_TEST);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         const GLint s = target.scale;
@@ -1539,7 +1899,7 @@ void main()
                           static_cast<GLint>(u.x + u.w) * s, static_cast<GLint>(u.y + u.h) * s,
                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+        bindDraw(r, GL_DRAW_FRAMEBUFFER, 0);
     }
 }
 
@@ -2049,8 +2409,10 @@ namespace gs_hires_gl
                                  static_cast<unsigned long long>(r.statFlipGroups), static_cast<unsigned long long>(r.statBufferChanges),
                                  static_cast<unsigned long long>(r.statPrims), static_cast<unsigned long long>(r.statRuns),
                                  r.statPassSeconds * 1000.0, r.statPassMax * 1000.0);
-                    std::fprintf(stderr, "[hires] gpu: %.1f ms over %llu timed passes (longest %.1f ms)\n", r.statGpuMs,
-                                 static_cast<unsigned long long>(r.statGpuPasses), r.statGpuMaxMs);
+                    std::fprintf(stderr, "[hires] gpu: %.1f ms over %llu timed passes (longest %.1f ms), %llu target switches\n",
+                                 r.statGpuMs, static_cast<unsigned long long>(r.statGpuPasses), r.statGpuMaxMs,
+                                 static_cast<unsigned long long>(r.statTargetSwitches));
+                    r.statTargetSwitches = 0;
                     r.statGpuMs = r.statGpuMaxMs = 0.0;
                     r.statGpuPasses = 0;
                     r.statPasses = r.statFrames = r.statPrims = r.statRuns = r.statFlipGroups = r.statBufferChanges = 0;
@@ -2066,6 +2428,21 @@ namespace gs_hires_gl
         std::unique_ptr<gs_hires::Stream> stream = gs_hires::recorder().take();
         if (!stream)
             return true;
+        {
+            static const double s_traceAt = []()
+            {
+                const char *text = std::getenv("PS2X_HIRES_PASS_TRACE");
+                return text ? std::strtod(text, nullptr) : -1.0;
+            }();
+            static bool s_traced = false;
+            r.tracePass = !s_traced && s_traceAt >= 0.0 && ps2xHostSeconds() >= s_traceAt && !stream->prims.empty();
+            if (r.tracePass)
+            {
+                s_traced = true;
+                r.passTrace.clear();
+                r.lastDrawFbo = 0xFFFFFFFFu; // the first target counts too
+            }
+        }
         {
             // PS2X_HIRES_TEST_DELAY_MS=N (tests): N ms of extra redraw time per
             // frame in the pass, like a scene the GPU redraw cannot keep up with.
@@ -2103,8 +2480,11 @@ namespace gs_hires_gl
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
         glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
         const GLboolean blend = glIsEnabled(GL_BLEND), depth = glIsEnabled(GL_DEPTH_TEST), scissor = glIsEnabled(GL_SCISSOR_TEST),
-                        cull = glIsEnabled(GL_CULL_FACE);
+                        cull = glIsEnabled(GL_CULL_FACE), depthClamp = glIsEnabled(GL_DEPTH_CLAMP);
         glDisable(GL_CULL_FACE); // the GS draws both windings (raylib culls back faces)
+        // Depths shifted for a 16-bit buffer (uZBias) may leave 0..1 at the far
+        // end: clamp them there instead of clipping the primitive.
+        glEnable(GL_DEPTH_CLAMP);
         GLint blendSrcRgb, blendDstRgb, blendSrcA, blendDstA, blendEqRgb, blendEqA;
         glGetIntegerv(GL_BLEND_SRC_RGB, &blendSrcRgb);
         glGetIntegerv(GL_BLEND_DST_RGB, &blendDstRgb);
@@ -2217,8 +2597,38 @@ namespace gs_hires_gl
             r.statPassSeconds += passSeconds;
             r.statPassMax = std::max(r.statPassMax, passSeconds);
         }
+        if (r.tracePass)
+        {
+            r.tracePass = false;
+            std::fprintf(stderr, "[hires] pass trace at %.1f s: %zu targets in order (fbp WxH at the scale: runs/prims)\n",
+                         ps2xHostSeconds(), r.passTrace.size());
+            std::string line;
+            for (const Renderer::TraceStep &step : r.passTrace)
+            {
+                char text[96];
+                if (step.fbo == r.feedbackFbo)
+                    std::snprintf(text, sizeof(text), " copy");
+                else
+                {
+                    std::snprintf(text, sizeof(text), " fbo%u", step.fbo);
+                    for (const auto &entry : r.surfaces)
+                        if (entry.second.fbo == step.fbo)
+                            std::snprintf(text, sizeof(text), " fbp%u %ux%u: %u/%u", entry.first,
+                                          entry.second.width * entry.second.scale, entry.second.height * entry.second.scale,
+                                          step.runs, step.prims);
+                }
+                line += text;
+                if (line.size() > 160)
+                {
+                    std::fprintf(stderr, "[hires]  %s\n", line.c_str());
+                    line.clear();
+                }
+            }
+            if (!line.empty())
+                std::fprintf(stderr, "[hires]  %s\n", line.c_str());
+        }
 
-        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(framebuffer));
+        bindDraw(r, GL_FRAMEBUFFER, static_cast<GLuint>(framebuffer));
         glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
         glUseProgram(static_cast<GLuint>(program));
         glBindVertexArray(static_cast<GLuint>(vao));
@@ -2228,6 +2638,7 @@ namespace gs_hires_gl
         if (depth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
         if (scissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
         if (cull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+        if (depthClamp) glEnable(GL_DEPTH_CLAMP); else glDisable(GL_DEPTH_CLAMP);
         glBlendFuncSeparate(static_cast<GLenum>(blendSrcRgb), static_cast<GLenum>(blendDstRgb),
                             static_cast<GLenum>(blendSrcA), static_cast<GLenum>(blendDstA));
         glBlendEquationSeparate(static_cast<GLenum>(blendEqRgb), static_cast<GLenum>(blendEqA));
