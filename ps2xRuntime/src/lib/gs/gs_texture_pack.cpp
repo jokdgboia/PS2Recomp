@@ -544,6 +544,26 @@ namespace gs_texture_pack
         return pack().generation;
     }
 
+    namespace
+    {
+        // addAlias: drawn hash -> the hash of the texture in the game's files.
+        std::mutex g_aliasMutex;
+        std::unordered_map<uint64_t, uint64_t> g_aliases;
+
+        uint64_t fileHashOf(uint64_t hash)
+        {
+            std::lock_guard<std::mutex> lock(g_aliasMutex);
+            const auto it = g_aliases.find(hash);
+            return it == g_aliases.end() ? hash : it->second;
+        }
+    }
+
+    void addAlias(uint64_t drawnHash, uint64_t fileHash)
+    {
+        std::lock_guard<std::mutex> lock(g_aliasMutex);
+        g_aliases[drawnHash] = fileHash;
+    }
+
     int inGameFiles(uint64_t hash)
     {
         Pack &p = pack();
@@ -551,7 +571,7 @@ namespace gs_texture_pack
             readFileIndex(p);
         if (p.fileHashSet.empty())
             return -1;
-        return p.fileHashSet.count(hash) ? 1 : 0;
+        return p.fileHashSet.count(fileHashOf(hash)) ? 1 : 0;
     }
 
     void noteDiscFile(std::string_view path)
@@ -577,6 +597,7 @@ namespace gs_texture_pack
         ready = false;
         if (!shown())
             return false;
+        hash = fileHashOf(hash);
         Pack &p = pack();
         processPreloads(p);
         const auto file = p.index.find(hash);
