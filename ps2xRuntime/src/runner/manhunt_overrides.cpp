@@ -20,6 +20,8 @@
 
 #include "game_overrides.h"
 #include "ps2_runtime.h"
+#include "runtime/gs/gs_hires.h"
+#include "runtime/gs/gs_texture_pack.h"
 #include "runtime/ps2_private_arena.h"
 #include "runtime/ps2_idle_loops.h"
 
@@ -29,6 +31,8 @@
 #include <cstring>
 #include <unordered_map>
 #include <array>
+#include <algorithm>
+#include <vector>
 
 void ps2xSetPerfCounterSaturates(bool on); // EeScheduler.cpp
 
@@ -177,6 +181,88 @@ namespace
             }
         }
         g_originalUnlock(rdram, ctx, runtime);
+    }
+
+    // Textures too big for the texture cache. The 20 Bonus Features pictures
+    // (GLOBAL/PICS/BONUS/BPICn_E.TXD) and the maps of five levels (PICMAP.TXD:
+    // asylum, attic, both derelict levels, mansion) are 512x512x32: 1 MB of GS
+    // memory, more than the whole texture cache (pages 392-511, 960 KB). They
+    // could never be uploaded and were drawn untextured: the picture viewer's
+    // full-screen quad came out as its flat grey tint. When the game looks such
+    // a texture up by name, before its first draw, it is turned into 16-bit
+    // colour in place (PSMCT16: the same 512x512, 512 KB), and the texture pack
+    // keeps giving it the pictures of the file's 32-bit texture.
+    // PS2X_MANHUNT_BIGTEX=0 turns this off.
+    constexpr uint32_t kFindNamedTexture = 0x42b778u;  // RwTexDictionaryFindNamedTexture(dict, name)
+    constexpr uint32_t kTexCacheSizeWords = 0x526c1cu; // the texture cache's size in GS words
+    constexpr uint32_t kTextureName = 0x10u;           // RwTexture: name[32]
+    constexpr uint32_t kRasterStride = 0x18u;
+    constexpr uint32_t kRasterFormat = 0x23u;          // byte: rwRASTERFORMAT >> 8 (5 = 8888, 1 = 1555)
+    constexpr uint32_t kRasterOriginalStride = 0x30u;
+    constexpr uint32_t kExtSysMemSize = 0x28u;         // bytes of pixels in main memory
+    PS2Runtime::RecompiledFunction g_originalFindNamedTexture = nullptr;
+
+    void fitInTextureCache(uint8_t *rdram, uint32_t texture)
+    {
+        const uint32_t raster = read32(rdram, texture);
+        if (raster == 0u)
+            return;
+        const uint32_t ext = raster + read32(rdram, kRasterPluginOffsetAddr);
+        const uint32_t gsWords = read32(rdram, ext + kExtSize);
+        const uint32_t cacheWords = read32(rdram, kTexCacheSizeWords);
+        if (gsWords <= cacheWords || gsWords / 2u > cacheWords)
+            return; // fits, or would not even at 16 bits
+        // Only plain 32-bit textures with their pixels in main memory.
+        const uint32_t width = read32(rdram, raster + kRasterWidth);
+        const uint32_t height = read32(rdram, raster + kRasterHeight);
+        const uint32_t pixels = read32(rdram, raster + kRasterPixels);
+        const uint32_t tex0 = read32(rdram, ext + kExtTex0Lo);
+        const size_t count = static_cast<size_t>(width) * height;
+        if (read32(rdram, raster + kRasterDepth) != 32u || (rdram[(raster + kRasterType) & 0x1FFFFFFu] & 0x7u) != 4u ||
+            rdram[(raster + kRasterFormat) & 0x1FFFFFFu] != 0x05u || ((tex0 >> 20) & 0x3Fu) != 0u || pixels == 0u ||
+            count == 0u || count > (1u << 20) || read32(rdram, raster + kRasterStride) != width * 4u ||
+            read32(rdram, ext + kExtSysMemSize) != count * 4u || (pixels & 0x1FFFFFFu) + count * 4u > 0x2000000u)
+            return;
+        uint8_t *bytes = rdram + (pixels & 0x1FFFFFFu);
+        std::vector<uint32_t> original(count), drawn(count);
+        std::memcpy(original.data(), bytes, count * 4u);
+        for (size_t i = 0; i < count; ++i)
+        {
+            const uint32_t c = original[i];
+            const uint32_t r = std::min(31u, ((c & 0xFFu) + 4u) >> 3);
+            const uint32_t g = std::min(31u, (((c >> 8) & 0xFFu) + 4u) >> 3);
+            const uint32_t b = std::min(31u, (((c >> 16) & 0xFFu) + 4u) >> 3);
+            const uint32_t a = (c >> 24) >= 0x40u ? 1u : 0u; // the GS's 0x80 = opaque
+            const uint16_t v = static_cast<uint16_t>(r | (g << 5) | (b << 10) | (a << 15));
+            std::memcpy(bytes + i * 2u, &v, 2u);
+            // As the GS reads it back (TEXA: TA0 0, TA1 0x80): the texture pack's view.
+            drawn[i] = (r << 3) | (g << 11) | (b << 19) | (a ? 0x80000000u : 0u);
+        }
+        write32(rdram, raster + kRasterDepth, 16u);
+        write32(rdram, raster + kRasterStride, width * 2u);
+        write32(rdram, raster + kRasterOriginalStride, width * 2u);
+        rdram[(raster + kRasterFormat) & 0x1FFFFFFu] = 0x01u;
+        write32(rdram, ext + kExtTex0Lo, tex0 | (0x02u << 20)); // PSMCT16
+        write32(rdram, ext + kExtSysMemSize, static_cast<uint32_t>(count * 2u));
+        write32(rdram, ext + kExtSize, gsWords / 2u);
+        gs_texture_pack::addAlias(gs_hires::contentHash(width, height, drawn.data(), count),
+                                  gs_hires::contentHash(width, height, original.data(), count));
+        static uint32_t s_lines = 0u;
+        if (s_lines++ < 40u)
+        {
+            char name[33] = {};
+            std::memcpy(name, rdram + ((texture + kTextureName) & 0x1FFFFFFu), 32u);
+            std::fprintf(stderr, "[manhunt] texture %s (%ux%u, %u KB) is bigger than the texture cache (%u KB): drawn in 16-bit colour\n",
+                         name, width, height, gsWords / 256u, cacheWords / 256u);
+        }
+    }
+
+    void findNamedTexture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_originalFindNamedTexture(rdram, ctx, runtime);
+        const uint32_t texture = argument(ctx, 2);
+        if (texture != 0u)
+            fitInTextureCache(rdram, texture);
     }
 
     // RenderWare's DMA flush (0x4328d0) waits at 0x4329a8 for the frame's
@@ -730,6 +816,18 @@ namespace
             {
                 ps2xRegisterIdleLoop(kRwFlushWaitLoop, &rwFlushStillWaiting);
                 std::fprintf(stderr, "[manhunt] RenderWare flush wait at 0x%x skips to the next event\n", kRwFlushWaitLoop);
+            }
+        }
+        {
+            const char *bigTextures = std::getenv("PS2X_MANHUNT_BIGTEX");
+            if (!(bigTextures && bigTextures[0] == '0'))
+            {
+                g_originalFindNamedTexture = runtime.lookupFunction(kFindNamedTexture);
+                if (g_originalFindNamedTexture)
+                {
+                    runtime.registerFunction(kFindNamedTexture, &findNamedTexture);
+                    std::fprintf(stderr, "[manhunt] textures too big for the texture cache are drawn in 16-bit colour (bonus pictures, five level maps)\n");
+                }
             }
         }
         const char *vram = std::getenv("PS2X_MANHUNT_VRAM");
