@@ -3,6 +3,10 @@
 
 class PS2Runtime;
 
+// The debug panel (F1) is open: the window repaints every pass while it is.
+bool ps2xDebugPanelVisible();
+void ps2xSetDebugPanelVisible(bool visible);
+
 class PS2DebugPanel
 {
 public:
@@ -11,8 +15,12 @@ public:
     void draw(PS2Runtime &runtime);
 
     bool isVisible() const { return m_visible; }
-    void setVisible(bool visible) { m_visible = visible; }
-    void toggleVisible() { m_visible = !m_visible; }
+    void setVisible(bool visible)
+    {
+        m_visible = visible;
+        ps2xSetDebugPanelVisible(visible);
+    }
+    void toggleVisible() { setVisible(!m_visible); }
 
 private:
     bool m_initialized = false;

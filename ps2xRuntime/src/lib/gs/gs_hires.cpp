@@ -166,6 +166,51 @@ namespace gs_hires
         m_displays.fetch_add(1u, std::memory_order_relaxed);
     }
 
+    namespace
+    {
+        // RGBA8 lanes spread to 16 bits each, so four texels add up without carries.
+        inline uint64_t spreadTexel(uint32_t v)
+        {
+            return (static_cast<uint64_t>(v) & 0x00FF00FFull) | ((static_cast<uint64_t>(v) & 0xFF00FF00ull) << 24);
+        }
+    }
+
+    void mipLevelsBelow(const uint32_t *level0, uint32_t width, uint32_t height, std::vector<uint32_t> &out)
+    {
+        out.clear();
+        size_t total = 0;
+        for (uint32_t w = width, h = height; w > 1u || h > 1u;)
+        {
+            w = std::max(1u, w / 2u);
+            h = std::max(1u, h / 2u);
+            total += static_cast<size_t>(w) * h;
+        }
+        out.resize(total);
+        const uint32_t *src = level0;
+        uint32_t *dst = out.data();
+        for (uint32_t w = width, h = height; w > 1u || h > 1u;)
+        {
+            const uint32_t nw = std::max(1u, w / 2u), nh = std::max(1u, h / 2u);
+            for (uint32_t y = 0; y < nh; ++y)
+            {
+                const uint32_t *row0 = src + static_cast<size_t>(std::min(2u * y, h - 1u)) * w;
+                const uint32_t *row1 = src + static_cast<size_t>(std::min(2u * y + 1u, h - 1u)) * w;
+                for (uint32_t x = 0; x < nw; ++x)
+                {
+                    const uint32_t x0 = std::min(2u * x, w - 1u), x1 = std::min(2u * x + 1u, w - 1u);
+                    const uint64_t sum = spreadTexel(row0[x0]) + spreadTexel(row0[x1]) + spreadTexel(row1[x0]) +
+                                         spreadTexel(row1[x1]) + 0x0002000200020002ull;
+                    dst[static_cast<size_t>(y) * nw + x] =
+                        static_cast<uint32_t>((sum >> 2) & 0x00FF00FFull) | static_cast<uint32_t>((sum >> 26) & 0xFF00FF00ull);
+                }
+            }
+            src = dst;
+            dst += static_cast<size_t>(nw) * nh;
+            w = nw;
+            h = nh;
+        }
+    }
+
     uint64_t contentHash(uint32_t width, uint32_t height, const uint32_t *rgba, size_t count)
     {
         // Never change this: dumped textures and replacement packs are named

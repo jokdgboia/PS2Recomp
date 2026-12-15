@@ -320,8 +320,11 @@ void main()
             float scaleX = 1.0f, scaleY = 1.0f; // picture size / texture size
             uint8_t minAlpha = 0;
             uint64_t lastUse = 0;
+            bool drawn = false; // counted in the coverage (a picture put on the GPU ahead is not, until drawn)
         };
-        std::unordered_map<uint64_t, HdTexture> hd;
+        std::unordered_map<uint64_t, HdTexture> hd; // by the file's hash (gs_texture_pack::fileHash)
+        uint64_t hdAhead = 0; // pictures put on the GPU before their first draw
+        uint64_t lastPictureSweep = ~0ull;
         uint64_t hdGeneration = 0;
         uint64_t hdUploaded = 0;
         // Bytes of pack pictures still to upload this window update (a new
@@ -361,6 +364,18 @@ void main()
         // ~0.03 ms of GPU time at 5x), but worth counting where a scene is slow.
         GLuint lastDrawFbo = 0xFFFFFFFFu;
         uint64_t statTargetSwitches = 0;
+        // PS2X_HIRES_GPU_TARGETS=1 (with PS2X_HIRES_STATS): GPU time per render
+        // target, a timer query from each switch to the next, every 2 s.
+        struct TargetQuery
+        {
+            GLuint query = 0;
+            uint64_t key = 0; // the fbo, or with PS2X_HIRES_GPU_CATEGORIES fbo << 16 | the kind of draw
+            bool busy = false;
+        };
+        std::vector<TargetQuery> targetQueries;
+        int activeTargetQuery = -1;
+        uint64_t currentCategory = ~0ull;
+        std::unordered_map<uint64_t, std::pair<double, uint32_t>> targetGpu; // key -> ms, passes
         // PS2X_HIRES_PASS_TRACE=seconds: the targets of one update() pass in
         // order, with the draw runs and primitives each got (bindDraw, drawRun).
         bool tracePass = false;
@@ -391,8 +406,35 @@ void main()
     gs_hires_gl::UpdateStats g_updateStats; // the current / last update()
 
     // packCoverage(): textures drawn with the pack shown, with and without a picture.
+    // Counts changes of the picture on screen: a flip to another buffer, or a
+    // draw into the shown one (window thread; drawn streams into other buffers
+    // do not change what the window shows).
+    uint64_t g_pictureGeneration = 0;
     std::mutex g_packCoverageMutex;
     std::unordered_set<uint64_t> g_packWith, g_packWithout, g_packWaited, g_packOthers;
+    // Textures drawn as the original while their picture exists (still decoding,
+    // or waiting for the frame's upload budget): when that first happened, how
+    // many there were once the picture came, and the longest wait (a visible pop).
+    std::unordered_map<uint64_t, double> g_packWaitStart; // window thread
+    size_t g_packPopped = 0;
+    double g_packLongestWait = 0.0;
+
+    void notePackWait(uint64_t hash)
+    {
+        g_packWaitStart.emplace(hash, ps2xHostSeconds());
+    }
+
+    void notePackShown(uint64_t hash)
+    {
+        const auto it = g_packWaitStart.find(hash);
+        if (it == g_packWaitStart.end())
+            return;
+        const double waited = ps2xHostSeconds() - it->second;
+        g_packWaitStart.erase(it);
+        std::lock_guard<std::mutex> lock(g_packCoverageMutex);
+        ++g_packPopped;
+        g_packLongestWait = std::max(g_packLongestWait, waited);
+    }
     std::vector<uint64_t> g_packWithoutFirst;
 
     Renderer &renderer()
@@ -403,6 +445,65 @@ void main()
 
     // Binds the frame buffer to draw into (GL_FRAMEBUFFER or GL_DRAW_FRAMEBUFFER),
     // counting changes of it for PS2X_HIRES_STATS.
+    bool gpuTargetsOn()
+    {
+        static const bool s_on = std::getenv("PS2X_HIRES_GPU_TARGETS") != nullptr && std::getenv("PS2X_HIRES_STATS") != nullptr;
+        return s_on;
+    }
+
+    void endTargetQuery(Renderer &r)
+    {
+        if (r.activeTargetQuery < 0)
+            return;
+        glEndQuery(GL_TIME_ELAPSED);
+        r.activeTargetQuery = -1;
+    }
+
+    bool gpuCategoriesOn()
+    {
+        static const bool s_on = gpuTargetsOn() && std::getenv("PS2X_HIRES_GPU_CATEGORIES") != nullptr;
+        return s_on;
+    }
+
+    void beginTargetQuery(Renderer &r, uint64_t key)
+    {
+        if (r.targetQueries.empty())
+        {
+            r.targetQueries.resize(4096);
+            for (auto &q : r.targetQueries)
+                glGenQueries(1, &q.query);
+        }
+        for (size_t k = 0; k < r.targetQueries.size(); ++k)
+            if (!r.targetQueries[k].busy)
+            {
+                r.targetQueries[k].busy = true;
+                r.targetQueries[k].key = key;
+                glBeginQuery(GL_TIME_ELAPSED, r.targetQueries[k].query);
+                r.activeTargetQuery = static_cast<int>(k);
+                return;
+            }
+    }
+
+    void collectTargetQueries(Renderer &r)
+    {
+        for (size_t k = 0; k < r.targetQueries.size(); ++k)
+        {
+            Renderer::TargetQuery &q = r.targetQueries[k];
+            if (!q.busy || static_cast<int>(k) == r.activeTargetQuery)
+                continue;
+            GLuint available = 0;
+            glGetQueryObjectuiv(q.query, GL_QUERY_RESULT_AVAILABLE, &available);
+            if (!available)
+                continue;
+            GLuint64 ns = 0;
+            glGetQueryObjectui64v(q.query, GL_QUERY_RESULT, &ns);
+            auto &entry = r.targetGpu[q.key];
+            entry.first += static_cast<double>(ns) / 1e6;
+            ++entry.second;
+            q.busy = false;
+        }
+    }
+
     void bindDraw(Renderer &r, GLenum which, GLuint fbo)
     {
         glBindFramebuffer(which, fbo);
@@ -410,6 +511,12 @@ void main()
         {
             r.lastDrawFbo = fbo;
             ++r.statTargetSwitches;
+            if (gpuTargetsOn())
+            {
+                endTargetQuery(r);
+                beginTargetQuery(r, gpuCategoriesOn() ? (static_cast<uint64_t>(fbo) << 16 | 0xFFFFu) : fbo);
+                r.currentCategory = ~0ull;
+            }
             if (r.tracePass)
                 r.passTrace.push_back(Renderer::TraceStep{fbo, 0u, 0u});
         }
@@ -919,6 +1026,16 @@ void main()
         Surface &s = r.surfaces[fbp];
         if (s.fbo != 0 && s.width == width)
             return s;
+        const double createStart = ps2xHostSeconds();
+        struct Timed
+        {
+            double start;
+            ~Timed()
+            {
+                ++g_updateStats.newSurfaces;
+                g_updateStats.surfaceMs += (ps2xHostSeconds() - start) * 1000.0;
+            }
+        } timed{createStart};
         if (s.fbo != 0)
         {
             glDeleteFramebuffers(1, &s.fbo);
@@ -937,6 +1054,8 @@ void main()
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        // Depth with the target (attaching one later, at the first draw that
+        // needs it, made the driver stall: 55 ms at the Mall's first frame).
         glGenTextures(1, &s.depth);
         glBindTexture(GL_TEXTURE_2D, s.depth);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, w, h, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
@@ -961,6 +1080,52 @@ void main()
         return s;
     }
 
+    // A texture's storage for all its mip levels down to 1x1, allocated at once;
+    // the levels are then filled with fillLevels. Giving glTexImage2D the pixels
+    // level after level made the driver reallocate: 11-12 ms for a 2048x2048
+    // picture against ~1.5 ms this way (and glGenerateMipmap took 8-16 ms).
+    void allocateLevels(uint32_t width, uint32_t height)
+    {
+        GLint level = 0;
+        for (uint32_t w = width, h = height;; ++level)
+        {
+            glTexImage2D(GL_TEXTURE_2D, level, GL_RGBA8, static_cast<GLsizei>(w), static_cast<GLsizei>(h), 0, GL_RGBA,
+                         GL_UNSIGNED_BYTE, nullptr);
+            if (w == 1u && h == 1u)
+                break;
+            w = std::max(1u, w / 2u);
+            h = std::max(1u, h / 2u);
+        }
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, level);
+    }
+
+    // Copies levels from `first` on (as many as `count` texels hold, each level
+    // after the previous) into the bound texture made by allocateLevels.
+    void fillLevels(const uint32_t *data, size_t count, uint32_t width, uint32_t height, GLint first)
+    {
+        uint32_t w = width, h = height;
+        for (GLint level = 0; level < first; ++level)
+        {
+            w = std::max(1u, w / 2u);
+            h = std::max(1u, h / 2u);
+        }
+        size_t offset = 0;
+        for (GLint level = first;; ++level)
+        {
+            const size_t texels = static_cast<size_t>(w) * h;
+            if (offset + texels > count)
+                break;
+            glTexSubImage2D(GL_TEXTURE_2D, level, 0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h), GL_RGBA,
+                            GL_UNSIGNED_BYTE, data + offset);
+            offset += texels;
+            if (w == 1u && h == 1u)
+                break;
+            w = std::max(1u, w / 2u);
+            h = std::max(1u, h / 2u);
+        }
+    }
+
     // One GPU copy per picture: keyed by the content hash, so a texture the
     // game moved to another place in GS memory, or decoded again, is not
     // uploaded and mip-mapped again (in the scrapyard that was hundreds per
@@ -973,30 +1138,110 @@ void main()
             it->second.lastUse = r.updates;
             return it->second;
         }
-        if (r.textures.size() > 2000u && r.lastTextureSweep != r.updates)
+        static const size_t s_cacheLimit = []()
+        {
+            const char *text = std::getenv("PS2X_HIRES_TEXTURE_CACHE"); // tests: sweep sooner
+            return text ? static_cast<size_t>(std::strtoul(text, nullptr, 10)) : size_t{2000};
+        }();
+        if (r.textures.size() > s_cacheLimit && r.lastTextureSweep != r.updates)
         {
             r.lastTextureSweep = r.updates; // at most once per update
-            // Textures not drawn with for a while (about 10 s of window updates).
-            for (auto e = r.textures.begin(); e != r.textures.end();)
+            const double sweepStart = ps2xHostSeconds();
+            // Textures not drawn with for a while (about 10 s of window updates),
+            // at most 32 per update: a GL texture takes ~0.08 ms to delete, and
+            // dropping ~2000 at once after a long movie froze the window ~185 ms.
+            uint32_t dropped = 0;
+            for (auto e = r.textures.begin(); e != r.textures.end() && dropped < 32u;)
             {
                 if (e->second.lastUse + 600u < r.updates)
                 {
                     glDeleteTextures(1, &e->second.id);
                     e = r.textures.erase(e);
+                    ++dropped;
+                    ++g_updateStats.droppedTextures;
+                }
+                else
+                    ++e;
+            }
+            g_updateStats.dropMs += (ps2xHostSeconds() - sweepStart) * 1000.0;
+        }
+        const double uploadStart = ps2xHostSeconds();
+        GLuint id = 0;
+        glGenTextures(1, &id);
+        glBindTexture(GL_TEXTURE_2D, id);
+        allocateLevels(texture.width, texture.height); // levels below are made on the first smooth use
+        fillLevels(texture.rgba.data(), texture.rgba.size(), texture.width, texture.height, 0);
+        g_updateStats.newTextureMs += (ps2xHostSeconds() - uploadStart) * 1000.0;
+        Renderer::CachedTexture &entry = r.textures[texture.hash];
+        entry = Renderer::CachedTexture{id, r.updates, false};
+        ++g_updateStats.newTextures;
+        g_updateStats.newTextureBytes += static_cast<uint64_t>(texture.width) * texture.height * 4u;
+        return entry;
+    }
+
+    // The pack was read again (Y): pictures may have changed.
+    void syncHdGeneration(Renderer &r)
+    {
+        if (r.hdGeneration == gs_texture_pack::generation())
+            return;
+        for (auto &entry : r.hd)
+            if (entry.second.id)
+                glDeleteTextures(1, &entry.second.id);
+        r.hd.clear();
+        r.hdGeneration = gs_texture_pack::generation();
+    }
+
+    // A pack picture on the GPU for a texture of this size: the picture and the
+    // mip levels the decoder made after it in `rgba` (gs_texture_pack::lookup).
+    Renderer::HdTexture &uploadPicture(Renderer &r, uint64_t key, const std::vector<uint32_t> &rgba, uint32_t width,
+                                       uint32_t height, uint8_t minAlpha, uint32_t textureWidth, uint32_t textureHeight)
+    {
+        if (r.hd.size() > 4000u && r.lastPictureSweep != r.updates)
+        {
+            // As for textures: a few per update (deleting thousands at once stalls).
+            r.lastPictureSweep = r.updates;
+            uint32_t dropped = 0;
+            for (auto e = r.hd.begin(); e != r.hd.end() && dropped < 32u;)
+            {
+                if (e->second.lastUse + 600u < r.updates)
+                {
+                    if (e->second.id)
+                    {
+                        glDeleteTextures(1, &e->second.id);
+                        ++dropped;
+                        ++g_updateStats.droppedTextures;
+                    }
+                    e = r.hd.erase(e);
                 }
                 else
                     ++e;
             }
         }
+        const double packStart = ps2xHostSeconds();
         GLuint id = 0;
         glGenTextures(1, &id);
         glBindTexture(GL_TEXTURE_2D, id);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(texture.width), static_cast<GLsizei>(texture.height), 0,
-                     GL_RGBA, GL_UNSIGNED_BYTE, texture.rgba.data());
-        Renderer::CachedTexture &entry = r.textures[texture.hash];
-        entry = Renderer::CachedTexture{id, r.updates, false};
-        ++g_updateStats.newTextures;
-        g_updateStats.newTextureBytes += static_cast<uint64_t>(texture.width) * texture.height * 4u;
+        allocateLevels(width, height);
+        fillLevels(rgba.data(), rgba.size(), width, height, 0);
+        if (rgba.size() <= static_cast<size_t>(width) * height && (width > 1u || height > 1u))
+            glGenerateMipmap(GL_TEXTURE_2D); // a picture without its levels
+        ++g_updateStats.packPictures;
+        g_updateStats.packBytes += static_cast<uint64_t>(width) * height * 4u;
+        g_updateStats.packMs += (ps2xHostSeconds() - packStart) * 1000.0;
+        Renderer::HdTexture &entry = r.hd[key];
+        entry.id = id;
+        entry.scaleX = static_cast<float>(width) / static_cast<float>(std::max<uint32_t>(textureWidth, 1u));
+        entry.scaleY = static_cast<float>(height) / static_cast<float>(std::max<uint32_t>(textureHeight, 1u));
+        entry.minAlpha = static_cast<uint8_t>(minAlpha);
+        entry.lastUse = r.updates;
+        notePackShown(key);
+        if (std::fabs(entry.scaleX - entry.scaleY) > 0.02f * std::max(entry.scaleX, entry.scaleY))
+            std::fprintf(stderr, "[textures] %016llx: the picture is %ux%u, the texture %ux%u (other proportions)\n",
+                         static_cast<unsigned long long>(key), width, height, textureWidth, textureHeight);
+        if (++r.hdUploaded <= 3u || r.hdUploaded % 100u == 0u)
+            std::fprintf(stderr, "[textures] %llu pack pictures in use (last %016llx, %ux%u for %ux%u; %llu put on the GPU before their first draw)\n",
+                         static_cast<unsigned long long>(r.hdUploaded), static_cast<unsigned long long>(key), width,
+                         height, textureWidth, textureHeight, static_cast<unsigned long long>(r.hdAhead));
         return entry;
     }
 
@@ -1006,85 +1251,92 @@ void main()
     {
         if (!gs_texture_pack::shown())
             return nullptr;
-        if (r.hdGeneration != gs_texture_pack::generation())
-        {
-            // The pack was read again (Y): pictures may have changed.
-            for (auto &entry : r.hd)
-                if (entry.second.id)
-                    glDeleteTextures(1, &entry.second.id);
-            r.hd.clear();
-            r.hdGeneration = gs_texture_pack::generation();
-        }
-        auto it = r.hd.find(texture.hash);
+        syncHdGeneration(r);
+        const uint64_t key = gs_texture_pack::fileHash(texture.hash);
+        auto it = r.hd.find(key);
         if (it != r.hd.end())
         {
             it->second.lastUse = r.updates;
+            if (it->second.id != 0 && !it->second.drawn)
+            {
+                it->second.drawn = true; // put on the GPU ahead: drawn now
+                std::lock_guard<std::mutex> lock(g_packCoverageMutex);
+                g_packWith.insert(key);
+            }
             return it->second.id ? &it->second : nullptr;
         }
         if (r.hdBudget <= 0)
+        {
+            if (gs_texture_pack::hasPicture(key))
+                notePackWait(key);
             return nullptr; // the original this frame; the picture comes in a later one
+        }
         bool ready = false;
         std::vector<uint32_t> rgba;
         uint32_t width = 0, height = 0;
-        if (!gs_texture_pack::lookup(texture.hash, ready, rgba, width, height))
+        uint8_t minAlpha = 0;
+        if (!gs_texture_pack::lookup(key, ready, rgba, width, height, minAlpha))
         {
-            r.hd[texture.hash] = Renderer::HdTexture{0, 1.0f, 1.0f, 0, r.updates}; // none: don't ask again
-            const bool fromFiles = gs_texture_pack::inGameFiles(texture.hash) != 0;
+            r.hd[key] = Renderer::HdTexture{0, 1.0f, 1.0f, 0, r.updates}; // none: don't ask again
+            const bool fromFiles = gs_texture_pack::inGameFiles(key) != 0;
             std::lock_guard<std::mutex> lock(g_packCoverageMutex);
             if (!fromFiles)
-                g_packOthers.insert(texture.hash);
-            else if (g_packWithout.insert(texture.hash).second && g_packWithoutFirst.size() < 32u)
-                g_packWithoutFirst.push_back(texture.hash);
+                g_packOthers.insert(key);
+            else if (g_packWithout.insert(key).second && g_packWithoutFirst.size() < 32u)
+                g_packWithoutFirst.push_back(key);
             return nullptr;
         }
         {
             std::lock_guard<std::mutex> lock(g_packCoverageMutex);
-            g_packWith.insert(texture.hash);
+            g_packWith.insert(key);
         }
         if (!ready)
         {
+            notePackWait(key);
             std::lock_guard<std::mutex> lock(g_packCoverageMutex);
-            g_packWaited.insert(texture.hash);
+            g_packWaited.insert(key);
             return nullptr; // loading
         }
-        if (r.hd.size() > 4000u)
-            for (auto e = r.hd.begin(); e != r.hd.end();)
-            {
-                if (e->second.lastUse + 600u < r.updates)
-                {
-                    if (e->second.id)
-                        glDeleteTextures(1, &e->second.id);
-                    e = r.hd.erase(e);
-                }
-                else
-                    ++e;
-            }
         r.hdBudget -= static_cast<int64_t>(width) * height * 4;
-        GLuint id = 0;
-        glGenTextures(1, &id);
-        glBindTexture(GL_TEXTURE_2D, id);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(width), static_cast<GLsizei>(height), 0, GL_RGBA,
-                     GL_UNSIGNED_BYTE, rgba.data());
-        glGenerateMipmap(GL_TEXTURE_2D);
-        ++g_updateStats.packPictures;
-        g_updateStats.packBytes += static_cast<uint64_t>(width) * height * 4u;
-        uint32_t minAlpha = 255u;
-        for (const uint32_t texel : rgba)
-            minAlpha = std::min(minAlpha, texel >> 24);
-        Renderer::HdTexture &entry = r.hd[texture.hash];
-        entry.id = id;
-        entry.scaleX = static_cast<float>(width) / static_cast<float>(std::max<uint32_t>(texture.width, 1u));
-        entry.scaleY = static_cast<float>(height) / static_cast<float>(std::max<uint32_t>(texture.height, 1u));
-        entry.minAlpha = static_cast<uint8_t>(minAlpha);
-        entry.lastUse = r.updates;
-        if (std::fabs(entry.scaleX - entry.scaleY) > 0.02f * std::max(entry.scaleX, entry.scaleY))
-            std::fprintf(stderr, "[textures] %016llx: the picture is %ux%u, the texture %ux%u (other proportions)\n",
-                         static_cast<unsigned long long>(texture.hash), width, height, texture.width, texture.height);
-        if (++r.hdUploaded <= 3u || r.hdUploaded % 100u == 0u)
-            std::fprintf(stderr, "[textures] %llu pack pictures in use (last %016llx, %ux%u for %ux%u)\n",
-                         static_cast<unsigned long long>(r.hdUploaded), static_cast<unsigned long long>(texture.hash), width,
-                         height, texture.width, texture.height);
+        Renderer::HdTexture &entry = uploadPicture(r, key, rgba, width, height, minAlpha, texture.width, texture.height);
+        entry.drawn = true;
         return &entry;
+    }
+
+    // Spare time in a window update: pictures decoded ahead for the level go on
+    // the GPU before their first draw (no switch from the original then). Until
+    // `until` (host seconds); the texture binding is restored.
+    void putPicturesAhead(Renderer &r, double until)
+    {
+        if (!gs_texture_pack::shown() || ps2xHostSeconds() >= until)
+            return;
+        syncHdGeneration(r);
+        uint64_t hash = 0;
+        std::vector<uint32_t> rgba;
+        uint32_t width = 0, height = 0, textureWidth = 0, textureHeight = 0;
+        uint8_t minAlpha = 0;
+        bool saved = false;
+        GLint activeTexture = GL_TEXTURE0, boundTexture = 0;
+        while (ps2xHostSeconds() < until &&
+               gs_texture_pack::takeReadyPicture(hash, rgba, width, height, minAlpha, textureWidth, textureHeight))
+        {
+            if (r.hd.count(hash))
+                continue;
+            if (!saved)
+            {
+                saved = true;
+                glGetIntegerv(GL_ACTIVE_TEXTURE, &activeTexture);
+                glActiveTexture(GL_TEXTURE0);
+                glGetIntegerv(GL_TEXTURE_BINDING_2D, &boundTexture);
+            }
+            ++r.hdAhead;
+            uploadPicture(r, hash, rgba, width, height, minAlpha, textureWidth, textureHeight);
+        }
+        if (saved)
+        {
+            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(boundTexture));
+            glActiveTexture(static_cast<GLenum>(activeTexture));
+        }
     }
 
     // (A - B) * C + D with A, B, D in {Cs, Cd, 0} and C in {As, Ad, FIX}, as
@@ -1384,6 +1636,8 @@ void main()
         // Flat shading: the last vertex's colour (the shader takes the
         // provoking vertex, set to the last one).
         bindDraw(r, GL_FRAMEBUFFER, target.fbo);
+        if (r.haveDisplay && ctx.frame.fbp == r.displayFbp)
+            ++g_pictureGeneration;
         if (r.depth16)
         {
             const bool zte = ((ctx.test >> 16) & 1u) != 0u;
@@ -1459,7 +1713,11 @@ void main()
             {
                 if (mip && !hd && !cached->mips)
                 {
-                    glGenerateMipmap(GL_TEXTURE_2D);
+                    const double mipStart = ps2xHostSeconds();
+                    static std::vector<uint32_t> s_levels; // window thread only
+                    gs_hires::mipLevelsBelow(st.texture->rgba.data(), st.texture->width, st.texture->height, s_levels);
+                    fillLevels(s_levels.data(), s_levels.size(), st.texture->width, st.texture->height, 1);
+                    g_updateStats.mipmapMs += (ps2xHostSeconds() - mipStart) * 1000.0;
                     cached->mips = true;
                     ++g_updateStats.mipmaps;
                 }
@@ -1485,6 +1743,7 @@ void main()
         }
         glUniform1i(r.uTexMode, texMode);
         glUniform1i(r.uMip, mip ? 1 : 0);
+        bool nativeRead = false;
         {
             // A frame buffer copy read with bilinear filtering while shrinking it
             // (1.5 texels or more per pixel both ways: a lamp's visibility halved
@@ -1496,6 +1755,7 @@ void main()
                 return !(text && text[0] == '0');
             }();
             bool native = false;
+            nativeRead = false;
             if (s_nativeReduce && texMode == 2 && d.linearFilter)
             {
                 const gs_hires::Prim &p0 = stream.prims[first];
@@ -1519,6 +1779,7 @@ void main()
                     native = (u1 - u0) >= 1.5f * (x1 - x0) && (v1 - v0) >= 1.5f * (y1 - y0);
             }
             glUniform1i(r.uNative, native ? 1 : 0);
+            nativeRead = native;
         }
 
         // Tests and masks.
@@ -1560,6 +1821,18 @@ void main()
             glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(r.vertices.size() * sizeof(GlVertex)), r.vertices.data(),
                          GL_STREAM_DRAW);
             const GLsizei count = static_cast<GLsizei>(r.vertices.size());
+            if (gpuCategoriesOn())
+            {
+                const uint64_t key = static_cast<uint64_t>(target.fbo) << 16 | static_cast<uint64_t>(texMode & 3) |
+                                     (nativeRead ? 4u : 0u) | (d.prim.abe ? 8u : 0u) | (mip ? 16u : 0u) |
+                                     (testNeeded ? 32u : 0u) | (hd ? 64u : 0u) | (zWrite ? 128u : 0u);
+                if (key != r.currentCategory)
+                {
+                    endTargetQuery(r);
+                    beginTargetQuery(r, key);
+                    r.currentCategory = key;
+                }
+            }
             // Pixels that pass the alpha test (all of them without one).
             glColorMask(writeR, writeG, writeB, writeA);
             glDepthMask(zWrite ? GL_TRUE : GL_FALSE);
@@ -2412,6 +2685,41 @@ namespace gs_hires_gl
                     std::fprintf(stderr, "[hires] gpu: %.1f ms over %llu timed passes (longest %.1f ms), %llu target switches\n",
                                  r.statGpuMs, static_cast<unsigned long long>(r.statGpuPasses), r.statGpuMaxMs,
                                  static_cast<unsigned long long>(r.statTargetSwitches));
+                    if (gpuTargetsOn() && !r.targetGpu.empty())
+                    {
+                        std::vector<std::pair<uint64_t, std::pair<double, uint32_t>>> rows(r.targetGpu.begin(), r.targetGpu.end());
+                        std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) { return a.second.first > b.second.first; });
+                        double total = 0.0;
+                        for (const auto &row : rows)
+                            total += row.second.first;
+                        std::string text;
+                        for (size_t k = 0; k < rows.size() && k < (gpuCategoriesOn() ? 14u : 8u); ++k)
+                        {
+                            const uint64_t key = rows[k].first;
+                            const GLuint fbo = gpuCategoriesOn() ? static_cast<GLuint>(key >> 16) : static_cast<GLuint>(key);
+                            std::string name = "fbo " + std::to_string(fbo);
+                            for (const auto &[fbp, surface] : r.surfaces)
+                                if (surface.fbo == fbo)
+                                    name = "fbp " + std::to_string(fbp) + " " + std::to_string(surface.width * surface.scale) + "x" +
+                                           std::to_string(surface.height * surface.scale);
+                            if (gpuCategoriesOn())
+                            {
+                                const uint32_t bits = static_cast<uint32_t>(key & 0xFFFFu);
+                                if (bits == 0xFFFFu)
+                                    name += " [after a switch]";
+                                else
+                                    name += std::string(" [") + ((bits & 3u) == 0u ? "untextured" : (bits & 3u) == 1u ? "texture" : "frame read") +
+                                            ((bits & 4u) ? " native" : "") + ((bits & 8u) ? " blend" : "") + ((bits & 16u) ? " mip" : "") +
+                                            ((bits & 32u) ? " atest" : "") + ((bits & 64u) ? " pack" : "") + ((bits & 128u) ? " zwrite" : "") + "]";
+                            }
+                            char part[160];
+                            std::snprintf(part, sizeof(part), "%s%s: %.0f ms in %u passes", k ? "; " : "", name.c_str(),
+                                          rows[k].second.first, rows[k].second.second);
+                            text += part;
+                        }
+                        std::fprintf(stderr, "[hires] gpu by target (%.0f ms in all): %s\n", total, text.c_str());
+                        r.targetGpu.clear();
+                    }
                     r.statTargetSwitches = 0;
                     r.statGpuMs = r.statGpuMaxMs = 0.0;
                     r.statGpuPasses = 0;
@@ -2425,9 +2733,14 @@ namespace gs_hires_gl
                     r.statFeedbackRuns = r.statFeedbackMaxRun = 0;
                 }
         }
+        // Pictures decoded ahead go on the GPU in what is left of ~8 ms from the start of this update.
+        constexpr double kAheadSeconds = 0.008;
         std::unique_ptr<gs_hires::Stream> stream = gs_hires::recorder().take();
         if (!stream)
+        {
+            putPicturesAhead(r, start + kAheadSeconds);
             return true;
+        }
         {
             static const double s_traceAt = []()
             {
@@ -2494,7 +2807,13 @@ namespace gs_hires_gl
         glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &blendEqA);
         glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
 
-        static const bool s_gpuTimes = std::getenv("PS2X_HIRES_STATS") != nullptr;
+        static const bool s_gpuTimes = std::getenv("PS2X_HIRES_STATS") != nullptr && !gpuTargetsOn();
+        if (gpuTargetsOn())
+        {
+            collectTargetQueries(r);
+            if (r.lastDrawFbo != 0xFFFFFFFFu)
+                beginTargetQuery(r, r.lastDrawFbo); // the target bound from the last update
+        }
         int gpuQuery = -1;
         if (s_gpuTimes)
         {
@@ -2544,6 +2863,8 @@ namespace gs_hires_gl
             while (display < stream->displays.size() && stream->displays[display].beforePrim <= i)
             {
                 const gs_hires::Display &shown = stream->displays[display++];
+                if (!r.haveDisplay || r.displayFbp != shown.fbp || r.displayX != shown.x || r.displayY != shown.y)
+                    ++g_pictureGeneration;
                 r.haveDisplay = true;
                 r.displayFbp = shown.fbp;
                 r.displayX = shown.x;
@@ -2573,6 +2894,8 @@ namespace gs_hires_gl
             glEndQuery(GL_TIME_ELAPSED);
             r.gpuQueryBusy[gpuQuery] = true;
         }
+        if (gpuTargetsOn())
+            endTargetQuery(r);
         dumpIfDue(r, *stream);
         {
             const double passSeconds = ps2xHostSeconds() - start;
@@ -2645,6 +2968,7 @@ namespace gs_hires_gl
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glDepthMask(GL_TRUE);
         glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+        putPicturesAhead(r, start + kAheadSeconds);
         g_updateStats.ms = (ps2xHostSeconds() - start) * 1000.0;
         gs_hires::recorder().passDone();
         return true;
@@ -2655,6 +2979,11 @@ namespace gs_hires_gl
         return g_updateStats;
     }
 
+    uint64_t pictureGeneration()
+    {
+        return g_pictureGeneration;
+    }
+
     PackCoverage packCoverage()
     {
         std::lock_guard<std::mutex> lock(g_packCoverageMutex);
@@ -2662,6 +2991,8 @@ namespace gs_hires_gl
         c.withPicture = g_packWith.size();
         c.waited = g_packWaited.size();
         c.others = g_packOthers.size();
+        c.popped = g_packPopped;
+        c.longestWaitMs = static_cast<uint32_t>(g_packLongestWait * 1000.0);
         size_t without = 0;
         for (const uint64_t h : g_packWithout)
             without += g_packWith.count(h) ? 0u : 1u; // a picture added later (Y) counts as found

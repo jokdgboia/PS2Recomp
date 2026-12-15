@@ -160,6 +160,9 @@ namespace gs_hires
 
     // The content hash of decoded pixels. Fixed: texture packs are named by it.
     uint64_t contentHash(uint32_t width, uint32_t height, const uint32_t *rgba, size_t count);
+    // The mip levels below a width x height RGBA8 picture: 2x2 averages (as
+    // glGenerateMipmap makes them) down to 1x1, each level after the previous.
+    void mipLevelsBelow(const uint32_t *level0, uint32_t width, uint32_t height, std::vector<uint32_t> &out);
 
     Recorder &recorder();
 
@@ -186,6 +189,9 @@ namespace gs_hires_gl
     // Replays everything recorded so far. Returns false if the GPU path is
     // unavailable (then present the PS2-sized picture).
     bool update();
+    // Counts changes of the shown picture (a flip, or a draw into the shown
+    // buffer): the window presents when it moved.
+    uint64_t pictureGeneration();
     // The scaled copy of the shown frame buffer (as of the last replayed
     // display change): texture id, its size in PS2 pixels, the scale and the
     // display origin. False if there is none yet.
@@ -218,6 +224,12 @@ namespace gs_hires_gl
         uint64_t newTextureBytes = 0;
         uint64_t packBytes = 0;
         uint64_t frameUploadBytes = 0;
+        // CPU time of the window thread's uploads and allocations in this pass.
+        double newTextureMs = 0.0, mipmapMs = 0.0, packMs = 0.0;
+        uint32_t newSurfaces = 0; // render targets created (colour + depth at the scale)
+        double surfaceMs = 0.0;
+        uint32_t droppedTextures = 0; // textures deleted from the GPU (not drawn with for a while)
+        double dropMs = 0.0;
     };
     const UpdateStats &lastUpdate();
 
@@ -231,6 +243,8 @@ namespace gs_hires_gl
         size_t withPicture = 0;
         size_t waited = 0;      // first drawn as the original: the picture was still decoding
         size_t others = 0;      // not in the game files: movie frames, effects the game draws
+        size_t popped = 0;      // drawn as the original while their picture existed, then switched
+        uint32_t longestWaitMs = 0; // the longest of those waits
         std::vector<uint64_t> without; // the first 32
     };
     PackCoverage packCoverage();

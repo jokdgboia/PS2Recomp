@@ -43,6 +43,10 @@ namespace gs_texture_pack
     // the texture drawn (drawnHash) takes the pictures of the file's (fileHash).
     void addAlias(uint64_t drawnHash, uint64_t fileHash);
 
+    // Window thread: does the pack (shown) have a picture for this texture?
+    // Nothing is loaded.
+    bool hasPicture(uint64_t hash);
+
     // Window thread: is this texture in the game's files (files/index.csv)?
     // 1 yes, 0 no (a movie frame, an effect the game draws itself), -1 no index.
     int inGameFiles(uint64_t hash);
@@ -58,8 +62,18 @@ namespace gs_texture_pack
     uint64_t generation();
     // A replacement for this content hash? False: none. True and !ready: it is
     // being loaded in the background (ask again later). True and ready: the
-    // pixels (RGBA8 with the GS's alpha, 0x80 = opaque), handed over once.
-    bool lookup(uint64_t hash, bool &ready, std::vector<uint32_t> &rgba, uint32_t &width, uint32_t &height);
+    // pixels (RGBA8 with the GS's alpha, 0x80 = opaque), handed over once:
+    // width x height, then each mip level below it down to 1x1 (2x2 averages),
+    // and the lowest alpha of the picture.
+    bool lookup(uint64_t hash, bool &ready, std::vector<uint32_t> &rgba, uint32_t &width, uint32_t &height,
+                uint8_t &minAlpha);
+    // A picture decoded ahead for a level (noteDiscFile) and not drawn yet, handed
+    // over once (as lookup does), with its texture's own size: the renderer puts
+    // it on the GPU in spare time, before the texture's first draw. False: none.
+    bool takeReadyPicture(uint64_t &hash, std::vector<uint32_t> &rgba, uint32_t &width, uint32_t &height,
+                          uint8_t &minAlpha, uint32_t &textureWidth, uint32_t &textureHeight);
+    // The hash whose pictures a drawn texture takes (addAlias), else the same.
+    uint64_t fileHash(uint64_t drawnHash);
 
     void shutdown();
 }

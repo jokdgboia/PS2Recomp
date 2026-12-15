@@ -16,6 +16,9 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
 
 bool ps2xDumpTexturesSetting(); // ps2_pad.cpp: controls.txt "dump_textures"
 bool ps2xTexturePackSetting();  // ps2_pad.cpp: controls.txt "texture_pack"
@@ -208,8 +211,9 @@ namespace gs_texture_pack
                 Ready,
                 Failed
             } state = Loading;
-            std::vector<uint32_t> rgba;
+            std::vector<uint32_t> rgba; // the picture, then its mip levels (appendMipLevels)
             uint32_t width = 0, height = 0;
+            uint8_t minAlpha = 0;
             bool preload = false; // asked for by noteDiscFile, not by a draw (yet)
         };
 
@@ -232,12 +236,15 @@ namespace gs_texture_pack
             // and the pictures decoded for them and not drawn yet.
             std::deque<std::string> preloadRequests;
             std::atomic<bool> preloadPending{false};
+            std::deque<uint64_t> readyPreloads; // decoded ahead, not handed over yet (takeReadyPicture)
+            std::unordered_set<uint64_t> handedOver; // this level's pictures already given to the renderer
             std::unordered_set<uint64_t> preloaded;
             uint64_t preloadBytes = 0;
             // Window thread only: files/index.csv (texture file -> hashes, sizes).
             bool fileIndexRead = false;
             std::unordered_map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> fileHashes; // hash, bytes at 4x
             std::unordered_set<uint64_t> fileHashSet; // every texture in the game files
+            std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> textureSizes; // hash -> the texture's own size
             std::string preloadLevel; // LEVELS/<name>/ of the last preload
         };
 
@@ -269,6 +276,16 @@ namespace gs_texture_pack
                 std::fprintf(stderr, "[textures] texture pack: %zu pictures in %s\n", p.index.size(), dir.c_str());
         }
 
+        // The mip levels below a picture, appended after it: the window thread only
+        // copies them to the GPU (glGenerateMipmap there took 10-16 ms for a
+        // 2048x2048 picture, a visible hitch).
+        void appendMipLevels(std::vector<uint32_t> &rgba, uint32_t width, uint32_t height)
+        {
+            std::vector<uint32_t> below;
+            gs_hires::mipLevelsBelow(rgba.data(), width, height, below);
+            rgba.insert(rgba.end(), below.begin(), below.end());
+        }
+
         bool loadPicture(const std::string &path, Loaded &out)
         {
             int size = 0;
@@ -284,10 +301,17 @@ namespace gs_texture_pack
             out.width = static_cast<uint32_t>(image.width);
             out.height = static_cast<uint32_t>(image.height);
             out.rgba.resize(static_cast<size_t>(out.width) * out.height);
+            uint32_t minAlpha = 255u;
             for (size_t i = 0; i < out.rgba.size(); ++i)
+            {
+                const uint32_t alpha = alphaFromPng(bytes[i * 4u + 3u]);
+                minAlpha = std::min(minAlpha, alpha);
                 out.rgba[i] = bytes[i * 4u] | (static_cast<uint32_t>(bytes[i * 4u + 1u]) << 8) |
-                              (static_cast<uint32_t>(bytes[i * 4u + 2u]) << 16) | (alphaFromPng(bytes[i * 4u + 3u]) << 24);
+                              (static_cast<uint32_t>(bytes[i * 4u + 2u]) << 16) | (alpha << 24);
+            }
+            out.minAlpha = static_cast<uint8_t>(minAlpha);
             UnloadImage(image);
+            appendMipLevels(out.rgba, out.width, out.height);
             return true;
         }
 
@@ -295,11 +319,19 @@ namespace gs_texture_pack
         {
             p.started = true;
             // Several decoders: a new level brings hundreds of pictures (PNG
-            // decoding is most of the cost), and the drawn ones go first.
-            const unsigned threads = std::clamp(std::thread::hardware_concurrency() / 3u, 2u, 4u);
+            // decoding is most of the cost), and the drawn ones go first. They
+            // work mostly while a loading screen is up: half the cores (5 of an
+            // M4's 10; 7 cut the title music for ~10 ms while the menu decoded).
+            const unsigned cores = std::max(std::thread::hardware_concurrency(), 4u);
+            const unsigned threads = std::clamp(cores / 2u, 2u, 6u);
             for (unsigned t = 0; t < threads; ++t)
             p.threads.emplace_back([&p]()
                                    {
+#if defined(__APPLE__)
+                // Below the game's and the sound's threads: 7 decoders at the same
+                // level starved the sound for 8 ms while the menu's pictures decoded.
+                pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
                 for (;;)
                 {
                     std::pair<uint64_t, std::string> job;
@@ -323,8 +355,12 @@ namespace gs_texture_pack
                         slot.rgba = std::move(result.rgba);
                         slot.width = result.width;
                         slot.height = result.height;
+                        slot.minAlpha = result.minAlpha;
                         if (slot.preload)
+                        {
                             p.preloadBytes += slot.rgba.size() * 4u;
+                            p.readyPreloads.push_back(job.first);
+                        }
                     }
                     else
                         slot.state = Loaded::Failed;
@@ -379,6 +415,7 @@ namespace gs_texture_pack
                 const uint64_t bytes = std::max<uint64_t>(side * side * 4u * std::min(w, h) / std::max<uint64_t>(std::max(w, h), 1u), 4096u);
                 p.fileHashes[discKey(cols[5])].emplace_back(hash, bytes);
                 p.fileHashSet.insert(hash);
+                p.textureSizes[hash] = {static_cast<uint32_t>(w), static_cast<uint32_t>(h)};
                 ++rows;
             }
             std::fclose(f);
@@ -399,6 +436,20 @@ namespace gs_texture_pack
             }
             if (!p.fileIndexRead)
                 readFileIndex(p);
+            // A level's loading picture (LEVELS/X/PICLOAD.TXD) is read seconds
+            // before the level's own texture files: decode their pictures from then.
+            for (size_t i = 0; i < requests.size(); ++i)
+            {
+                const std::string &file = requests[i];
+                static const std::string kLoading = "/PICLOAD.TXD";
+                if (file.rfind("LEVELS/", 0) == 0 && file.size() > kLoading.size() &&
+                    file.compare(file.size() - kLoading.size(), kLoading.size(), kLoading) == 0)
+                {
+                    const std::string level = file.substr(0, file.size() - kLoading.size() + 1u);
+                    requests.insert(requests.begin() + static_cast<std::ptrdiff_t>(i) + 1, {level + "SCENE1.TXD", level + "MODELS.TXD"});
+                    i += 2;
+                }
+            }
             for (const std::string &file : requests)
             {
                 const auto it = p.fileHashes.find(file);
@@ -424,6 +475,7 @@ namespace gs_texture_pack
                                 ++h;
                         }
                         p.preloadLevel = level;
+                        p.handedOver.clear();
                     }
                 }
                 if (!p.started)
@@ -433,7 +485,7 @@ namespace gs_texture_pack
                 for (const auto &[hash, bytes] : it->second)
                 {
                     const auto picture = p.index.find(hash);
-                    if (picture == p.index.end() || p.loaded.count(hash))
+                    if (picture == p.index.end() || p.loaded.count(hash) || p.handedOver.count(hash))
                         continue;
                     if (planned + bytes > kPreloadBudget)
                         break;
@@ -564,6 +616,16 @@ namespace gs_texture_pack
         g_aliases[drawnHash] = fileHash;
     }
 
+    bool hasPicture(uint64_t hash)
+    {
+        return shown() && pack().index.count(fileHashOf(hash)) != 0u;
+    }
+
+    uint64_t fileHash(uint64_t drawnHash)
+    {
+        return fileHashOf(drawnHash);
+    }
+
     int inGameFiles(uint64_t hash)
     {
         Pack &p = pack();
@@ -592,7 +654,8 @@ namespace gs_texture_pack
         p.preloadPending.store(true);
     }
 
-    bool lookup(uint64_t hash, bool &ready, std::vector<uint32_t> &rgba, uint32_t &width, uint32_t &height)
+    bool lookup(uint64_t hash, bool &ready, std::vector<uint32_t> &rgba, uint32_t &width, uint32_t &height,
+                uint8_t &minAlpha)
     {
         ready = false;
         if (!shown())
@@ -626,9 +689,44 @@ namespace gs_texture_pack
         rgba = std::move(it->second.rgba);
         width = it->second.width;
         height = it->second.height;
+        minAlpha = it->second.minAlpha;
         p.loaded.erase(it); // asked again (after the GPU copy was dropped): loaded again
+        p.handedOver.insert(hash);
         ready = true;
         return true;
+    }
+
+    bool takeReadyPicture(uint64_t &hash, std::vector<uint32_t> &rgba, uint32_t &width, uint32_t &height,
+                          uint8_t &minAlpha, uint32_t &textureWidth, uint32_t &textureHeight)
+    {
+        if (!shown())
+            return false;
+        Pack &p = pack();
+        processPreloads(p);
+        std::lock_guard<std::mutex> lock(p.mutex);
+        while (!p.readyPreloads.empty())
+        {
+            const uint64_t h = p.readyPreloads.front();
+            p.readyPreloads.pop_front();
+            const auto it = p.loaded.find(h);
+            const auto size = p.textureSizes.find(h);
+            if (it == p.loaded.end() || it->second.state != Loaded::Ready || !it->second.preload ||
+                size == p.textureSizes.end())
+                continue; // drawn and handed over already, or dropped with its level
+            p.preloadBytes -= std::min<uint64_t>(p.preloadBytes, it->second.rgba.size() * 4u);
+            p.preloaded.erase(h);
+            hash = h;
+            rgba = std::move(it->second.rgba);
+            width = it->second.width;
+            height = it->second.height;
+            minAlpha = it->second.minAlpha;
+            textureWidth = size->second.first;
+            textureHeight = size->second.second;
+            p.loaded.erase(it);
+            p.handedOver.insert(h);
+            return true;
+        }
+        return false;
     }
 
     void shutdown()
