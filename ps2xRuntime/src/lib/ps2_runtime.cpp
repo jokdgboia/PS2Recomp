@@ -12,6 +12,7 @@
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_framelog.h"
 #include "runtime/gs/gs_hires.h"
+#include "ps2_debug_panel.h"
 #include "runtime/gs/gs_texture_pack.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
@@ -1035,6 +1036,9 @@ namespace
     }
 }
 
+// UploadFrame changed the PS2-sized picture (the window loop presents then).
+static bool g_frameTexChanged = false;
+
 static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
 {
     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
@@ -1197,6 +1201,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     {
         Image blank = GenImageColor(FB_WIDTH, FB_HEIGHT, MAGENTA);
         UpdateTexture(tex, blank.data);
+        g_frameTexChanged = true;
         UnloadImage(blank);
         outWidth = FB_WIDTH;
         outHeight = DEFAULT_DISPLAY_HEIGHT;
@@ -1271,6 +1276,7 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     }
 
     UpdateTexture(tex, s_uploadBuffer.data());
+    g_frameTexChanged = true;
 
     outWidth = width;
     outHeight = height;
@@ -4712,12 +4718,14 @@ void PS2Runtime::run()
                     const gs_hires_gl::UpdateStats &u = gs_hires_gl::lastUpdate();
                     std::fprintf(stderr,
                                  "[slowloop] t=%.1f %.0fms: present %.0f, frame %.0f, redraw %.0f, rumble %.0f, rest %.0f; "
-                                 "redraw: %u prims, %u new textures (%llu KB), %u mipmaps, %u pack pictures (%llu KB), "
+                                 "redraw: %u prims, %u new textures (%llu KB, %.0f ms), %u mipmaps (%.0f ms), %u pack pictures (%llu KB, %.0f ms), "
+                                 "%u new render targets (%.0f ms), %u textures dropped (%.0f ms), "
                                  "%u frame uploads (%llu KB), %u region copies (%.0f ms), %u frames, %u draws, widescreen %.1f ms (%u pieces)\n",
                                  now, gapMs, s_presentMs, s_uploadMs, u.ms, s_rumbleMs,
                                  gapMs - s_presentMs - s_uploadMs - u.ms - s_rumbleMs, u.prims, u.newTextures,
-                                 static_cast<unsigned long long>(u.newTextureBytes / 1024u), u.mipmaps, u.packPictures,
-                                 static_cast<unsigned long long>(u.packBytes / 1024u), u.frameUploads,
+                                 static_cast<unsigned long long>(u.newTextureBytes / 1024u), u.newTextureMs, u.mipmaps, u.mipmapMs,
+                                 u.packPictures, static_cast<unsigned long long>(u.packBytes / 1024u), u.packMs, u.newSurfaces,
+                                 u.surfaceMs, u.droppedTextures, u.dropMs, u.frameUploads,
                                  static_cast<unsigned long long>(u.frameUploadBytes / 1024u), u.regionCopies, u.copyMs, u.frames,
                                  u.draws, u.wideMs, u.widePieces);
                 }
@@ -4822,7 +4830,9 @@ void PS2Runtime::run()
                             }
                             std::cerr << "[textures] pack: " << c.drawn << " textures from the game files drawn, "
                                       << c.withPicture << " with a picture (" << c.waited
-                                      << " first drawn before theirs was decoded); " << c.others
+                                      << " first drawn before theirs was decoded; " << c.popped
+                                      << " switched to it after being drawn without, the longest wait "
+                                      << c.longestWaitMs << " ms); " << c.others
                                       << " others (movie frames, effects)"
                                       << (without.empty() ? std::string() : "; without a picture:" + without)
                                       << std::endl;
@@ -4987,6 +4997,77 @@ void PS2Runtime::run()
             EndTextureMode();
         }
 
+        // Repaint only when the picture changed. A 30 fps game on a 100-120 Hz
+        // display had the window paint the same 4K picture 3-4 times a game
+        // frame, GPU time the redraw needed (the stutter at 6x). Anything drawn
+        // over the picture (notices, the F1 panel, a window shot) or a resize
+        // repaints too, and at least 4 times a second. PS2X_PRESENT_ALWAYS=1:
+        // every pass, as before.
+        static const bool s_presentAlways = []()
+        {
+            const char *text = std::getenv("PS2X_PRESENT_ALWAYS");
+            return text && text[0] == '1';
+        }();
+        // While the scaled picture is shown, the software GS only records
+        // (no pixels drawn on the CPU); the PS2 picture (H) needs them again.
+        gs_hires::setGpuOnly(hiresShown && s_hiresView);
+        static double s_lastPresentTime = -1.0;
+        static double s_overlayUntil = 0.0;
+        {
+            const double t = GetTime();
+            std::string stateNoticeNow;
+            const bool overlay = t < s_textureNoticeUntil || t < s_hiresNoticeUntil || t < s_smoothNoticeUntil ||
+                                 ps2xSaveStateNotice(stateNoticeNow) || !g_windowShotPending.empty() ||
+                                 ps2xDebugPanelVisible() || IsKeyPressed(KEY_F1) || IsWindowResized();
+            if (overlay)
+                s_overlayUntil = t + 0.1; // and a little after, so a notice is painted away
+            static uint64_t s_presentedGeneration = ~0ull;
+            const uint64_t generation = gs_hires_gl::pictureGeneration();
+            const bool changed = (hiresShown && generation != s_presentedGeneration) || (!hiresShown && g_frameTexChanged);
+            g_frameTexChanged = false;
+            if (!s_presentAlways && !changed && t >= s_overlayUntil && s_lastPresentTime >= 0.0 &&
+                t - s_lastPresentTime < 0.25)
+            {
+                // The same picture: no repaint. Input is still read; a short sleep
+                // stands in for the swap's wait.
+                PollInputEvents();
+                std::this_thread::sleep_for(std::chrono::microseconds(1500));
+                if (WindowShouldClose())
+                {
+                    RUNTIME_LOG("[run] window close requested, breaking out of loop");
+                    requestStop();
+                    break;
+                }
+                continue;
+            }
+            s_lastPresentTime = t;
+            s_presentedGeneration = generation;
+            // [present] every 2 s: how evenly new pictures reached the screen
+            // (a 30 fps game: ~33 ms apart; over 45 ms is a frame shown late).
+            static double s_lastNewPicture = -1.0, s_intervalWindow = -1.0, s_maxInterval = 0.0;
+            static uint32_t s_newPictures = 0u, s_late = 0u;
+            if (changed)
+            {
+                if (s_lastNewPicture >= 0.0)
+                {
+                    const double interval = (t - s_lastNewPicture) * 1000.0;
+                    s_maxInterval = std::max(s_maxInterval, interval);
+                    s_late += interval > 45.0 ? 1u : 0u;
+                }
+                s_lastNewPicture = t;
+                ++s_newPictures;
+            }
+            if (s_intervalWindow < 0.0)
+                s_intervalWindow = t;
+            else if (t - s_intervalWindow >= 2.0)
+            {
+                std::fprintf(stderr, "[present] t=%.1f %u new pictures, the longest %.0f ms apart, %u over 45 ms\n",
+                             ps2xHostSeconds(), s_newPictures, s_maxInterval, s_late);
+                s_intervalWindow = t;
+                s_newPictures = s_late = 0u;
+                s_maxInterval = 0.0;
+            }
+        }
         const double presentStart = ps2xHostSeconds();
         BeginDrawing();
         ClearBackground(BLACK);
@@ -5032,9 +5113,6 @@ void PS2Runtime::run()
             (screenHeight - dstHeight) * 0.5f,
             dstWidth,
             dstHeight};
-        // While the scaled picture is shown, the software GS only records
-        // (no pixels drawn on the CPU); the PS2 picture (H) needs them again.
-        gs_hires::setGpuOnly(hiresShown && s_hiresView);
         if (hiresShown)
         {
             // The scaled copy: opaque (its alpha is the GS's, not coverage),
