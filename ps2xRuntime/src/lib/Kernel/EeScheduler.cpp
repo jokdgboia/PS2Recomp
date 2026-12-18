@@ -23,8 +23,12 @@ std::atomic<uint64_t> g_eeVblankWaitNs{0}, g_eeIdleWaitNs{0};
 #include <cstdio>
 #include <chrono>
 #include <thread>
-#include <dlfcn.h>
+#if defined(__APPLE__) || defined(__linux__)
+#include <dlfcn.h> // host function names in [loopprofile]
+#endif
+#if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#endif
 #include <unordered_map>
 #include "Syscalls/IopRpcLink.h"
 #include <fstream>
@@ -318,11 +322,19 @@ void ps2xPrintLoopProfile()
             total += entry.second;
         std::fprintf(stderr, "[loopprofile] about %llu passes with no EE context, %llu on another host thread; image slide 0x%llx\n",
                      static_cast<unsigned long long>(total * 16u), static_cast<unsigned long long>(s_loopProfileOtherThread * 16u),
+#if defined(__APPLE__)
                      static_cast<unsigned long long>(_dyld_get_image_vmaddr_slide(0)));
+#else
+                     0ull);
+#endif
         for (size_t i = 0; i < host.size() && i < 12u; ++i)
         {
+            const char *name = "?";
+#if defined(__APPLE__) || defined(__linux__)
             Dl_info info{};
-            const char *name = dladdr(reinterpret_cast<void *>(host[i].first), &info) && info.dli_sname ? info.dli_sname : "?";
+            if (dladdr(reinterpret_cast<void *>(host[i].first), &info) && info.dli_sname)
+                name = info.dli_sname;
+#endif
             std::fprintf(stderr, "[loopprofile] host 0x%llx passes~%llu %s\n", static_cast<unsigned long long>(host[i].first),
                          static_cast<unsigned long long>(host[i].second * 16u), name);
         }

@@ -1039,6 +1039,20 @@ namespace
 // UploadFrame changed the PS2-sized picture (the window loop presents then).
 static bool g_frameTexChanged = false;
 
+// The debug panel (F1, ps2_debug_panel.cpp) is open: the window repaints every
+// pass. Here rather than in the panel, which only some builds include.
+static std::atomic<bool> g_debugPanelVisible{false};
+
+bool ps2xDebugPanelVisible()
+{
+    return g_debugPanelVisible.load(std::memory_order_relaxed);
+}
+
+void ps2xSetDebugPanelVisible(bool visible)
+{
+    g_debugPanelVisible.store(visible, std::memory_order_relaxed);
+}
+
 static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint32_t &outHeight)
 {
     static uint64_t s_lastPresentationTick = std::numeric_limits<uint64_t>::max();
