@@ -237,13 +237,18 @@ namespace
         if (when == 0)
         {
             struct stat st{};
-            if (::stat(statePath(slot).c_str(), &st) == 0)
+            if (::stat(statePath(slot).string().c_str(), &st) == 0)
                 when = st.st_mtime;
         }
         std::tm at{}, today{};
         const std::time_t now = std::time(nullptr);
+#if defined(_WIN32)
+        localtime_s(&at, &when);
+        localtime_s(&today, &now);
+#else
         localtime_r(&when, &at);
         localtime_r(&now, &today);
+#endif
         char clock[16];
         std::strftime(clock, sizeof(clock), "%H:%M", &at);
         const int days = (today.tm_year - at.tm_year) * 366 + (today.tm_yday - at.tm_yday);

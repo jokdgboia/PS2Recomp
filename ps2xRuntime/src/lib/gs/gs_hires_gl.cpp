@@ -11,8 +11,10 @@
 #include "runtime/gs/gs_hires.h"
 #include "runtime/gs/gs_texture_pack.h"
 
-#define GL_SILENCE_DEPRECATION
-#include <OpenGL/gl3.h>
+// OpenGL 3.3 through raylib's loader (glad), on every system: InitWindow loads
+// the functions before the first redraw. macOS's own <OpenGL/gl3.h> would only
+// exist there; Windows and Linux need a loader.
+#include "external/glad.h"
 #ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
 #define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
 #endif

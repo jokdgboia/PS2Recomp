@@ -135,7 +135,7 @@ namespace gs_texture_pack
                 return;
             const std::string name = hashName(t.hash) + ".png";
             const fs::path temp = dir / (name + ".part");
-            if (std::FILE *file = std::fopen(temp.c_str(), "wb"))
+            if (std::FILE *file = std::fopen(temp.string().c_str(), "wb"))
             {
                 const bool ok = std::fwrite(png, 1, static_cast<size_t>(size), file) == static_cast<size_t>(size);
                 std::fclose(file);
@@ -146,14 +146,14 @@ namespace gs_texture_pack
                     fs::remove(temp, ec);
             }
             MemFree(png);
-            if (std::FILE *index = std::fopen((dir / "index.csv").c_str(), "a"))
+            if (std::FILE *index = std::fopen((dir / "index.csv").string().c_str(), "a"))
             {
                 std::fprintf(index, "%s,%u,%u,%u\n", hashName(t.hash).c_str(), t.width, t.height, maxAlpha);
                 std::fclose(index);
             }
             if (++d.written % 100u == 0u)
                 std::fprintf(stderr, "[textures] %llu textures saved to %s\n", static_cast<unsigned long long>(d.written),
-                             dir.c_str());
+                             dir.string().c_str());
         }
 
         void startDumper(Dumper &d)
@@ -164,14 +164,14 @@ namespace gs_texture_pack
             fs::create_directories(dir, ec);
             if (ec)
             {
-                std::fprintf(stderr, "[textures] cannot create %s: %s (not saving textures)\n", dir.c_str(),
+                std::fprintf(stderr, "[textures] cannot create %s: %s (not saving textures)\n", dir.string().c_str(),
                              ec.message().c_str());
                 d.stop = true;
                 return;
             }
             const bool newIndex = !fs::exists(dir / "index.csv");
             if (newIndex)
-                if (std::FILE *index = std::fopen((dir / "index.csv").c_str(), "a"))
+                if (std::FILE *index = std::fopen((dir / "index.csv").string().c_str(), "a"))
                 {
                     std::fprintf(index, "hash,width,height,max_alpha\n");
                     std::fclose(index);
@@ -182,7 +182,7 @@ namespace gs_texture_pack
                 if (lowerExtensionIs(entry.path(), ".png") && hashFromName(entry.path().filename().string(), hash))
                     d.onDisk.insert(hash);
             }
-            std::fprintf(stderr, "[textures] saving the game's textures to %s (%zu there already)\n", dir.c_str(),
+            std::fprintf(stderr, "[textures] saving the game's textures to %s (%zu there already)\n", dir.string().c_str(),
                          d.onDisk.size());
             d.thread = std::thread([&d]()
                                    {
@@ -273,7 +273,7 @@ namespace gs_texture_pack
                     p.index[hash] = entry.path().string();
             }
             if (!p.index.empty())
-                std::fprintf(stderr, "[textures] texture pack: %zu pictures in %s\n", p.index.size(), dir.c_str());
+                std::fprintf(stderr, "[textures] texture pack: %zu pictures in %s\n", p.index.size(), dir.string().c_str());
         }
 
         // The mip levels below a picture, appended after it: the window thread only

@@ -1,4 +1,3 @@
-#include <atomic>
 #include "ps2_debug_panel.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -2197,21 +2196,6 @@ void PS2DebugPanel::shutdown()
         m_initialized = false;
     }
 #endif
-}
-
-namespace
-{
-    std::atomic<bool> g_debugPanelVisible{false};
-}
-
-bool ps2xDebugPanelVisible()
-{
-    return g_debugPanelVisible.load(std::memory_order_relaxed);
-}
-
-void ps2xSetDebugPanelVisible(bool visible)
-{
-    g_debugPanelVisible.store(visible, std::memory_order_relaxed);
 }
 
 void PS2DebugPanel::draw(PS2Runtime &runtime)
