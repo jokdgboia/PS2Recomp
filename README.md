@@ -4,6 +4,21 @@
 
 Also check our [WIKI](https://github.com/ran-j/PS2Recomp/wiki)
 
+### About this fork
+
+This fork adds runtime work done while bringing a full game up on macOS (Apple
+silicon); it also builds on Windows and Linux.
+
+* `main`: upstream PS2Recomp (from commit `e563698`) plus general fixes and features
+  any game can use: a higher-resolution GPU redraw, VU1 ahead-of-time translation,
+  texture packs, save-state slots, controller vibration, and timing, DMA, sound and
+  movie fixes.
+* One branch per game (for example `manhunt-recomp`): `main` plus that game's override
+  file in `ps2xRuntime/src/runner/`, registered with `PS2_REGISTER_GAME_OVERRIDE`.
+* General fixes land on `main` first and are merged into each game branch. A new game
+  starts as a branch from `main`.
+* No game content (generated code, VU1 translations, textures, disc images) is committed.
+
 
 This project statically recompiles PS2 ELF binaries into C++ and provides a runtime to execute the generated code.
 
