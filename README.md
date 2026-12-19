@@ -16,7 +16,7 @@ silicon); it also builds on Windows and Linux.
 * One branch per game (for example `manhunt-recomp`): `main` plus that game's override
   file in `ps2xRuntime/src/runner/`, registered with `PS2_REGISTER_GAME_OVERRIDE`.
 * General fixes land on `main` first and are merged into each game branch. A new game
-  starts as a branch from `main`.
+  starts as a branch from `main`: see [NEW_GAME.md](NEW_GAME.md).
 * No game content (generated code, VU1 translations, textures, disc images) is committed.
 
 
