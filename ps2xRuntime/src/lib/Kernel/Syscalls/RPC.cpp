@@ -777,18 +777,6 @@ namespace ps2_syscalls
                     std::lock_guard<std::mutex> seenLock(s_rpcSeenMutex);
                     first = s_rpcSeen.size() < 80u && s_rpcSeen.insert(key).second;
                 }
-                static uint32_t s_streamCalls = 0u;
-                if (sid == 0x65686577u && s_streamCalls++ < 600u)
-                {
-                    // Diagnostic: every call to Manhunt's streaming service, raw request words.
-                    uint32_t words[4] = {};
-                    for (uint32_t i = 0; i < 4u; ++i)
-                        if (const uint8_t *b = getConstMemPtr(rdram, sendBuf + i * 4u))
-                            std::memcpy(&words[i], b, 4u);
-                    std::cerr << "[rpc:stream] fn=" << rpcNum << " ra=0x" << std::hex << getRegU32(ctx, 31)
-                              << " send=" << words[0] << " " << words[1] << " " << words[2] << " " << words[3]
-                              << " recvBuf=0x" << receiveBuffer << std::dec << " recv=" << receiveSize << std::endl;
-                }
                 if (first)
                 {
                     std::string text;
