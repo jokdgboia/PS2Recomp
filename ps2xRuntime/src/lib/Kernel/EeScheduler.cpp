@@ -566,22 +566,6 @@ void EeScheduler::run()
             }
             regs << " path3Masked=" << memory.m_path3Masked;
             std::cerr << regs.str() << std::endl;
-            // The game's double-buffered drawing-list state (Manhunt: gp-0x42b0..gp-0x4240).
-            if (const GuestThread *main = thread(kMainThreadId))
-            {
-                const uint32_t gp = getRegU32(&main->context, 28);
-                std::ostringstream words;
-                words << std::hex << "[freeze] gp=0x" << gp << " words from gp-0x42b0:";
-                for (uint32_t offset = 0x42B0u; offset >= 0x4240u; offset -= 4u)
-                {
-                    const uint32_t physical = (gp - offset) & 0x1FFFFFFFu;
-                    uint32_t value = 0u;
-                    if (m_rdram && physical + 4u <= PS2_RAM_SIZE)
-                        std::memcpy(&value, m_rdram + physical, sizeof(value));
-                    words << " " << value;
-                }
-                std::cerr << words.str() << std::endl;
-            }
         }
         if (!asyncHeldBy(diContext(), m_eeCycle))
         {

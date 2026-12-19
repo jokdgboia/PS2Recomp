@@ -115,24 +115,6 @@ namespace ps2_stubs
         uint32_t size = getRegU32(ctx, 6);     // $a2
         size = sanitizeMemTransferSize(size, "memcpy");
         guardProgramImage("memcpy", destAddr, size, ctx);
-        {
-            // Diagnostic: copies made by RenderWare's stream read (Manhunt 0x41cf70).
-            const uint32_t ra = getRegU32(ctx, 31);
-            static uint32_t s_rwReadTrace = 0u;
-            if (ra >= 0x41cf70u && ra < 0x41d140u && s_rwReadTrace++ < 24u)
-            {
-                std::string text;
-                for (uint32_t i = 0; i < std::min<uint32_t>(size, 40u); ++i)
-                {
-                    const uint8_t *b = getConstMemPtr(rdram, srcAddr + i);
-                    const uint8_t c = b ? *b : 0u;
-                    text += (c >= 0x20u && c < 0x7Fu) ? static_cast<char>(c) : '.';
-                }
-                std::cerr << "[memcpy:rwread] dst=0x" << std::hex << destAddr << " src=0x" << srcAddr
-                          << " size=0x" << size << " ra=0x" << ra << std::dec << " src=[" << text << "]" << std::endl;
-            }
-        }
-
         uint32_t copied = 0u;
         uint32_t curDst = destAddr;
         uint32_t curSrc = srcAddr;
@@ -416,17 +398,6 @@ namespace ps2_stubs
             result = (hostStr1 == nullptr) - (hostStr2 == nullptr);
             if (result == 0 && hostStr1 == nullptr)
                 result = 1; // Both null -> treat as different? Or 0? Let's say different.
-        }
-        if (getRegU32(ctx, 31) == 0x33ac7cu)   // Manhunt's movie open routine: device prefix check
-        {
-            static uint32_t s_movieTrace = 0u;
-            if (s_movieTrace++ < 4u)
-            {
-                RUNTIME_LOG("[strcmp:movie] a=\"" << (hostStr1 ? hostStr1 : "<null>") << "\" b=\""
-                                                  << (hostStr2 ? hostStr2 : "<null>") << "\" result=" << result
-                                                  << " a0=0x" << std::hex << str1Addr << " a1=0x" << str2Addr
-                                                  << std::dec << std::endl);
-            }
         }
         setReturnS32(ctx, result);
     }
